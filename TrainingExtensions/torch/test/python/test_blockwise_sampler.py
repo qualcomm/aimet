@@ -328,3 +328,115 @@ def test_blockwise_sampler_with_disabled_caching(num_blocks, disable_cache_until
             # All non-block modules should be on cuda
             for layer in sim.model.postprocessing:
                 assert _get_device_type(layer) == "cuda"
+
+
+def _tiny_qwen3_with_layer_types(layer_types):
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(0)
+    config = transformers.Qwen3Config(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=len(layer_types),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+        sliding_window=2,
+        use_sliding_window=True,
+        use_cache=False,
+        layer_types=layer_types,
+    )
+    config._attn_implementation = "eager"
+    return transformers.Qwen3Model(config).eval()
+
+
+def _verify_sampled_inputs_match_parent_forward(
+    device,
+    layer_types,
+    start_block,
+    cache_activations_on_disk,
+    keep_unused_blocks_on_cpu,
+):
+    model = _tiny_qwen3_with_layer_types(layer_types).to(device)
+    sample = torch.tensor([[1, 2, 3, 4, 5, 6]], device=device)
+
+    expected = []
+
+    def capture(_, args, kwargs):
+        expected.append((args, kwargs))
+
+    hooks = [
+        block.register_forward_pre_hook(capture, with_kwargs=True)
+        for block in model.layers
+    ]
+    with torch.no_grad():
+        model(sample)
+    for hook in hooks:
+        hook.remove()
+
+    # The sampler only needs sim.model; a plain HF model has no quantizers to toggle.
+    sampler = BlockwiseSampler(
+        sim=type("Sim", (), {"model": model})(),
+        blocks=list(model.layers),
+        dataloader=[sample],
+        cache_activations_on_disk=cache_activations_on_disk,
+        keep_unused_blocks_on_cpu=keep_unused_blocks_on_cpu,
+    )
+
+    yielded = 0
+    for block_idx, (_, fp_block_inputs, qt_block_inputs) in enumerate(
+        sampler.sample(device=device, start_block=start_block), start=start_block
+    ):
+        yielded += 1
+        args, kwargs = expected[block_idx]
+        for block_input in fp_block_inputs + qt_block_inputs:
+            with block_input.load():
+                block_input.to(device)
+                torch.testing.assert_close(block_input.args[0], args[0])
+                assert torch.equal(
+                    block_input.kwargs["attention_mask"], kwargs["attention_mask"]
+                )
+    assert yielded == len(layer_types) - start_block
+
+
+_LAYER_TYPES = [
+    ["full_attention", "sliding_attention", "full_attention"],
+    ["sliding_attention", "full_attention", "sliding_attention"],
+    ["full_attention", "full_attention", "full_attention"],
+]
+
+
+@pytest.mark.parametrize("layer_types", _LAYER_TYPES)
+@pytest.mark.parametrize("start_block", [0, 1])
+@pytest.mark.parametrize("cache_activations_on_disk", [True, False])
+def test_blockwise_sampler_mixed_attention(
+    layer_types, start_block, cache_activations_on_disk
+):
+    """
+    Blocks of a model with mixed config.layer_types receive layer-specific attention masks from the parent forward.
+    Sampled inputs must match the parent forward for every block, rather than reusing the preceding block's kwargs.
+    """
+    _verify_sampled_inputs_match_parent_forward(
+        torch.device("cpu"),
+        layer_types,
+        start_block,
+        cache_activations_on_disk,
+        keep_unused_blocks_on_cpu=False,
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("layer_types", _LAYER_TYPES)
+@pytest.mark.parametrize("start_block", [0, 2])
+def test_blockwise_sampler_mixed_attention_offloaded(layer_types, start_block):
+    """
+    Resuming a mixed attention model with CPU-offloaded blocks must place the replayed prefix on the execution device.
+    """
+    _verify_sampled_inputs_match_parent_forward(
+        torch.device("cuda"),
+        layer_types,
+        start_block,
+        cache_activations_on_disk=True,
+        keep_unused_blocks_on_cpu=True,
+    )

@@ -304,6 +304,10 @@ class BlockwiseSampler:
             config = getattr(module, "config", None)
             layer_types = getattr(config, "layer_types", None)
             if layer_types and len(set(layer_types)) > 1:
+                logger.info(
+                    "Found mixed layer types %s; disabling activation caching for all blocks",
+                    sorted(set(layer_types)),
+                )
                 self.disable_caching_until_block = len(self.blocks) - 1
                 break
 
