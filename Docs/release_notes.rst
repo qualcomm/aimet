@@ -8,6 +8,88 @@
 Release notes
 #############
 
+2.45.0
+======
+
+* New Features
+    * ONNX
+        * Support AdaScale and ``analyze_llm_topology`` for Qwen3-MoE and Qwen3.5-MoE models (`f49cc8e`_)
+
+    * Common
+        * Add W8A16 quantization of Stable Diffusion (UNet, text encoder and VAE) to GenAI Lab (`da57f40`_, `dd670ff`_)
+        * Add FLEURS multilingual speech recognition evaluation to GenAI Lab (`b74662f`_)
+        * Publish GenAI Lab configs that reproduce the documented LLM quantization recipe results (`28f368a`_)
+        * Add AdaScale speedup options and early stopping to GenAI Lab recipes (`b2b3dfe`_)
+
+* Bug fixes and Improvements
+    * ONNX
+        * Speed up AdaScale and reduce its memory usage, especially on mixture-of-experts blocks (`beae619`_, `96d86c0`_, `a58cc34`_, `206b13f`_)
+        * Reduce SeqMSE memory usage by caching only the activations that later layers consume (`8b273d4`_)
+        * Fix SeqMSE crash on activations that exceed cuDNN's int32 indexing limit (`87f6781`_)
+        * Speed up ``QuantizationSimModel`` creation and build its ORT session only when first needed (`9fd213d`_, `9c3f8b0`_)
+        * Quantize broadcast ``Gemm``/``MatMul`` biases (e.g. shape ``[M, N]``) as bias parameters instead of failing in ``compute_encodings`` (`a1ab85f`_)
+        * Fix cross-layer equalization for grouped ``ConvTranspose`` (`e3bb2dd`_)
+        * ``ConnectedGraph`` is now built on ``onnx_ir``: it takes an ``onnx_ir.Model``, and ``Op.get_module()`` returns an ``onnx_ir.Node`` (`f16df93`_)
+
+    * Torch
+        * Fix SpinQuant double-counting a fused ``LayerNorm`` bias (`66cf151`_)
+        * Skip disabled adapters in quantizable LoRA layers (`a4f3c7a`_)
+
+    * Common
+        * Don't assign activation encodings to integer tensors such as ``TopK`` indices during export (`4cb4881`_)
+        * Fix KV-cache length when exporting at the full context length in GenAI Lab (`6e6f108`_)
+        * Fix cached attention mask alignment in the GenAI Lab generator (`6bf0602`_)
+        * Calibrate every expert of MoE models in GenAI Lab, and make MoE export time scale linearly with the number of experts (`5cafe84`_, `ca8919f`_, `3bc03b5`_)
+        * Reduce GPU memory usage of ONNX runs in GenAI Lab (`90eabfa`_, `a36f889`_)
+        * Remove legacy ``setup.py`` packaging and ship onnxruntime headers in the source tree, so source builds no longer download onnxruntime (`79b124a`_, `ea52ed4`_)
+        * Redesign the documentation landing page and "What is AIMET?" overview (`92e52ba`_, `ed0ad94`_, `0ea8a99`_, `dbaee3b`_)
+        * Clarify ONNX and PyTorch wheel ABI compatibility in the install docs (`d452ad6`_)
+        * Fix broken links and API references in docs (`6cf204b`_, `88a621e`_, `a47cb8e`_)
+
+* Deprecations
+    * ONNX
+        * Remove ``aimet_onnx.sequential_mse.dependency_graph`` and the ``SequentialMse.dependency_graph`` and ``data_loader`` attributes (`8b273d4`_)
+        * The deprecated ``aimet_onnx.experimental`` import paths for ``adascale``, ``spinquant``, ``llm_topology`` and ``llm_configurator`` will now be removed in AIMET 2.46 instead of 2.45; import them from top-level ``aimet_onnx`` (`94a2319`_)
+
+.. _f49cc8e: https://github.com/qualcomm/aimet/commit/f49cc8eddf4608355b6c41e36139ba119238b3f3
+.. _da57f40: https://github.com/qualcomm/aimet/commit/da57f407cc1ce7d01ad2222ebb10f6d89f40feed
+.. _dd670ff: https://github.com/qualcomm/aimet/commit/dd670ffb0d3fa346572ca24e425954a5237ae535
+.. _b74662f: https://github.com/qualcomm/aimet/commit/b74662f4330d1044bb4cbf329f7cd29e9913f9ba
+.. _28f368a: https://github.com/qualcomm/aimet/commit/28f368aa92e8020490067c3c8831705d858f199c
+.. _b2b3dfe: https://github.com/qualcomm/aimet/commit/b2b3dfea56e8fc55ebe20d2365a6eab95107814a
+.. _beae619: https://github.com/qualcomm/aimet/commit/beae619f1953d7dced62e925193eca2726700935
+.. _96d86c0: https://github.com/qualcomm/aimet/commit/96d86c0cf5a9a7ec55815917954eace878fa689d
+.. _a58cc34: https://github.com/qualcomm/aimet/commit/a58cc3408f191f7407f7adf5ce7e33d8d460c805
+.. _206b13f: https://github.com/qualcomm/aimet/commit/206b13fc5b1c861058dda9a298ba5741d9377c56
+.. _8b273d4: https://github.com/qualcomm/aimet/commit/8b273d4f477e28173f7c68483f30c86dc1f58e22
+.. _87f6781: https://github.com/qualcomm/aimet/commit/87f67814a6f5f5d55bbe61a15e1371656d534470
+.. _9fd213d: https://github.com/qualcomm/aimet/commit/9fd213d777dcbf9599836af6c95187e68aa45b5c
+.. _9c3f8b0: https://github.com/qualcomm/aimet/commit/9c3f8b06f56d372d635008859fe012cdda68938b
+.. _a1ab85f: https://github.com/qualcomm/aimet/commit/a1ab85fd6af516535dcbf4afac6273c2b20ec441
+.. _e3bb2dd: https://github.com/qualcomm/aimet/commit/e3bb2dd8df4baed13ee8a6c4bc264c1337d73683
+.. _f16df93: https://github.com/qualcomm/aimet/commit/f16df936be5a281827a5b197a574124313fb0a19
+.. _66cf151: https://github.com/qualcomm/aimet/commit/66cf1515d99f132911b2d9a55205d881341a809c
+.. _a4f3c7a: https://github.com/qualcomm/aimet/commit/a4f3c7a9b5fa1f583de9fc5480928e9f604a6105
+.. _4cb4881: https://github.com/qualcomm/aimet/commit/4cb4881ff3a826bb0b93f900dcb40d3d1a895131
+.. _6e6f108: https://github.com/qualcomm/aimet/commit/6e6f1088071cc0413ac3e9bf1dbaa098c419a9a0
+.. _6bf0602: https://github.com/qualcomm/aimet/commit/6bf06024d4bd10930f289e9f70a95e709871b1d4
+.. _5cafe84: https://github.com/qualcomm/aimet/commit/5cafe8466cb98e77a474efc2b3aa918f268acb13
+.. _ca8919f: https://github.com/qualcomm/aimet/commit/ca8919f6575c005de380132ffe92da0ee2fce220
+.. _3bc03b5: https://github.com/qualcomm/aimet/commit/3bc03b5d4a871cbd6ef6c3cd8cb191df5c88d0fa
+.. _90eabfa: https://github.com/qualcomm/aimet/commit/90eabfa34e762d695d13c5cf1e46b9cbbf4d6b55
+.. _a36f889: https://github.com/qualcomm/aimet/commit/a36f889b4958cde4a25cff91181324e4835c0009
+.. _79b124a: https://github.com/qualcomm/aimet/commit/79b124a8c4856a1af8555561059ba8f4f02d1f13
+.. _ea52ed4: https://github.com/qualcomm/aimet/commit/ea52ed458c58e1f0730ffd653e317f4924576cbb
+.. _92e52ba: https://github.com/qualcomm/aimet/commit/92e52badca64e442a651754fb65788e26a71503f
+.. _ed0ad94: https://github.com/qualcomm/aimet/commit/ed0ad94652c8e073a53fc696465f8bb99951f519
+.. _0ea8a99: https://github.com/qualcomm/aimet/commit/0ea8a990065a9e45c37917f38f4947cebd890297
+.. _dbaee3b: https://github.com/qualcomm/aimet/commit/dbaee3b16bd25672827fb00359eede362d6a9a80
+.. _d452ad6: https://github.com/qualcomm/aimet/commit/d452ad6da73914230df198f3bbd8b32ef2070f8e
+.. _6cf204b: https://github.com/qualcomm/aimet/commit/6cf204b43936a9a1bc50d61d3f08e01099e83caa
+.. _88a621e: https://github.com/qualcomm/aimet/commit/88a621e4c93556c0d8b27c047999a3890893994a
+.. _a47cb8e: https://github.com/qualcomm/aimet/commit/a47cb8e4219afcd7440ef295801e089c42c4ac0e
+
+
 2.44.0
 ======
 

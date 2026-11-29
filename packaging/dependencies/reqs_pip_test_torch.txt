@@ -1,3 +1,4 @@
-deepspeed!=0.19.8
+# deepspeed 0.20.2 breaks aimet ZeRO-3 tests; drop the <0.20.2 cap once #8454 is fixed
+deepspeed!=0.19.8,<0.20.2
 onnxruntime
 spconv; sys_platform != "darwin"

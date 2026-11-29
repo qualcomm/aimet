@@ -35,7 +35,7 @@ def test_deprecated_alias(fresh_alias, submodule):
     old_name = f"aimet_onnx.experimental.{fresh_alias}"
     new_name = f"aimet_onnx.{fresh_alias}"
 
-    with pytest.warns(DeprecationWarning, match="AIMET 2.45"):
+    with pytest.warns(DeprecationWarning, match="AIMET 2.46"):
         old_pkg = importlib.import_module(old_name)
 
     assert old_pkg is importlib.import_module(new_name)
