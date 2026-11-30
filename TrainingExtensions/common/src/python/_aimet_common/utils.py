@@ -174,6 +174,7 @@ class AimetLogger(metaclass=SingletonType):
         FPTQuant = "FPTQuant"
         SpinQuant = "SpinQuant"
         LlmTopology = "LlmTopology"
+        PassRunner = "PassRunner"
 
     def __init__(self):
         self._logger = logging.getLogger()

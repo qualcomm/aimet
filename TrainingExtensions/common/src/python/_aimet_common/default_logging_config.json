@@ -136,6 +136,12 @@
             "level": "INFO",
             "handlers": ["console"],
             "propagate": false
+        },
+
+        "PassRunner": {
+            "level": "INFO",
+            "handlers": ["console"],
+            "propagate": false
         }
     }
 }
