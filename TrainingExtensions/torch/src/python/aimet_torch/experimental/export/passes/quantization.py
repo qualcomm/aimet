@@ -4,7 +4,8 @@
 Collection of quantization-related graph passes
 """
 
-import itertools
+from dataclasses import dataclass
+from operator import getitem
 import torch
 from aimet_torch.quantization.affine import QuantizeDequantize
 from .._utils import _get_aimet_qdq_module
@@ -103,7 +104,8 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
         reverse: If True, the graph is traversed in reverse topological order.
 
     Preconditions:
-        Every qdq node should be in the following form:
+        The graph is in "canonical form" representation,
+        where every qdq node is in the following form:
             input_provider -> qdq -> user
 
         where exactly one of the following is true:
@@ -112,12 +114,16 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
 
         e.g. (graph_in) -> qdq1 -> conv2d -> qdq2 -> qdq3 -> softmax -> qdq4 -> (graph_out)
     """
-    # Build mapping table from nn.Module to its associated fx.Node
     module_to_nodes: dict[QuantizeDequantize, set[torch.fx.Node]] = {}
-
     for node in gm.graph.nodes:
         if qdq := _get_aimet_qdq_module(node):
             module_to_nodes.setdefault(qdq, set()).add(node)
+
+    encoding_domains: dict[QuantizeDequantize, EncodingDomain] = {
+        qdq: EncodingDomain.from_qdq_nodes(qdq_nodes)
+        for qdq, qdq_nodes in module_to_nodes.items()
+    }
+    del module_to_nodes
 
     node_qdq1: torch.fx.Node
     node_qdq2: torch.fx.Node
@@ -145,260 +151,146 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
         if _get_setting(qdq1) != _get_setting(qdq2):
             continue
 
-        # Users of qdq1. String indicates graph output
-        qdq1_users: set[QuantizeDequantize | str] = {
-            user_module or user_node.name
-            for qdq1_node in module_to_nodes[qdq1]
-            for user_node in qdq1_node.users
-            if (user_module := _get_aimet_qdq_module(user_node))
-            or user_node is gm.graph.output_node()
-        }
-        # Input providers of qdq2. String indicates graph input
-        qdq2_input_providers: set[QuantizeDequantize | str] = {
-            provider_module or provider_node.name
-            for qdq2_node in module_to_nodes[qdq2]
-            for provider_node in qdq2_node.all_input_nodes[:1]
-            if (provider_module := _get_aimet_qdq_module(provider_node))
-            or provider_node.op == "placeholder"
-        }
-        qdq1_is_fixed = _is_fixed(qdq1)
-        qdq2_is_fixed = _is_fixed(qdq2)
-        qdq1_is_tied = len(module_to_nodes[qdq1]) > 1
-        qdq2_is_tied = len(module_to_nodes[qdq2]) > 1
+        # GLOSSARY
+        #   "range-preserving op"
+        #     A function f is a range-preserving op <-> Range(f(x)) ⊆ Range(x)
+        #     e.g. relu, maxpool, reshape, concat, split, etc.
+        #
+        #   "encoding domain"
+        #     Encoding domain is a subgraph that is governed by one encoding
+        #     and only consists of zero or more range-preserving ops.
+        #     For example:
+        #
+        #             qdq_i's encoding domain
+        #           ┌─────────────────────────┐
+        #           │                +-> qdq_i│-> ...
+        #     ... ->│qdq_i -> split -+        │
+        #           │                +-> qdq_i│-> ...
+        #           └─────────────────────────┘
+        #
+        #   "encoding switch"
+        #     An encoding switch occurs at the boundary of two encoding domains.
+        #
+        #      qdq1's encoding domain
+        #     ┌────────────────────────┐
+        #     │                +-> qdq1│           qdq2's encoding domain
+        #     │qdq1 -> split -+        │          ┌────────────────────────┐
+        #     │                +-> qdq1│─────────>│qdq2 -+                 │
+        #     └────────────────────────┘ (switch) │      +-> concat -> qdq2│
+        #                                         │qdq2 -+                 │
+        #                                         └────────────────────────┘
+        #
+        # OPTIMIZATION GOAL
+        #   Remove unnecessary encoding switches wherever possible.
+        #   Removing unnecessary encoding switches is strictly good for both
+        #   accuracy and performance, as (qdq2∘qdq1)(x) will only increase
+        #   quantization error and runtime cost compared to qdq1(x) or qdq2(x).
+        qdq1_domain = encoding_domains[qdq1]
+        qdq2_domain = encoding_domains[qdq2]
+        winner = None
 
-        match qdq1_is_fixed, qdq2_is_fixed, qdq1_is_tied, qdq2_is_tied:
-            case False, False, _, _:
-                # Case 0-3. qdq1 not fixed / qdq2 not fixed
-                if qdq2_input_providers == {qdq1}:
-                    # qdq1 is the only input provider of qdq2.
-                    # Replace qdq2 with qdq1
-                    #
-                    # Case 0a. qdq1 unconstrained / qdq2 unconstrained
-                    #
-                    #   conv2d -> qdq1 -> qdq2 -> softmax
-                    #
-                    # Case 1a. qdq1 unconstrained / qdq2 tied
-                    #
-                    #                   +-> ...
-                    #                   |                  +-> qdq2
-                    #   conv2d -> qdq1 -+-> qdq2 -> split -+
-                    #                                      +-> qdq2
-                    #
-                    # Case 2a. qdq1 tied / qdq2 unconstrained
-                    #
-                    #                  +-> qdq1 -> ...
-                    #   qdq1 -> split -+
-                    #                  +-> qdq1 -> qdq2 -> conv2d
-                    #
-                    # Case 3a. qdq1 tied / qdq2 tied
-                    #
-                    #                                             +-> qdq2
-                    #   qdq1 -> maxpool -> qdq1 -> qdq2 -> split -+
-                    #                                             +-> qdq2
-                    winner = qdq1
-                elif qdq1_users == {qdq2}:
-                    # qdq2 is the only user of qdq1.
-                    # Replace qdq1 with qdq2
-                    #
-                    # Case 0a. qdq1 unconstrained / qdq2 unconstrained
-                    #
-                    #   conv2d -> qdq1 -> qdq2 -> softmax
-                    #
-                    # Case 1b. qdq1 unconstrained / qdq2 tied
-                    #
-                    #   conv2d -> qdq1 -> qdq2 -+
-                    #                           +-> cat -> qdq2
-                    #              ... -> qdq2 -+
-                    #
-                    # Case 2b. qdq1 tied / qdq2 unconstrained
-                    #
-                    #   qdq1 -+
-                    #         +-> cat -> qdq1 -> qdq2 -> conv2d
-                    #   qdq1 -+
-                    #
-                    # Case 3b. qdq1 tied / qdq2 tied
-                    #   qdq1 -> maxpool -> qdq1 -> qdq2 -+
-                    #                                    +-> cat -> qdq2 ->
-                    #                       ... -> qdq2 -+
-                    winner = qdq2
-                else:
-                    # Otherwise, can't merge
-                    #
-                    # Case 0a. qdq1 unconstrained / qdq2 unconstrained
-                    #
-                    #   (impossible)
-                    #
-                    # Case 1c. qdq1 unconstrained / qdq2 tied
-                    #
-                    #                   +-> qdq3 -> softmax
-                    #                   |
-                    #   conv2d -> qdq1 -+-> qdq2 -+
-                    #                             +-> cat -> qdq2
-                    #                ... -> qdq2 -+
-                    #
-                    # Case 2c. qdq1 tied / qdq2 unconstrained
-                    #
-                    #   (impossible)
-                    #
-                    # Case 3c. qdq1 tied / qdq2 tied
-                    #
-                    #                  +-> qdq1 -> ...
-                    #   qdq1 -> split -+
-                    #                  +-> qdq1 -> qdq2 -+
-                    #                                    +-> cat -> qdq2 ->
-                    #                       ... -> qdq2 -+
-                    winner = None
-            case False, True, _, _:
-                # Case 4-7. qdq1 not fixed / qdq2 fixed
-                if all(
-                    isinstance(user, QuantizeDequantize) and _are_equal(user, qdq2)
-                    for user in qdq1_users
-                ):
-                    # All users of qdq1 are fixed to the same range as qdq2.
-                    # Replace qdq1 with qdq2
-                    #
-                    # Case 4a. qdq1 unconstrained / qdq2 fixed
-                    #
-                    #                      [-1, 1]
-                    #                   +-> qdq3 -> asin -> ...
-                    #   conv2d -> qdq1 -+-> qdq2 -> asin -> ...
-                    #                      [-1, 1]
-                    #
-                    # Case 5a. qdq1 unconstrained / qdq2 fixed & tied
-                    #
-                    #                      [0, ?]
-                    #                   +-> qdq3 -> relu -> ...
-                    #   conv2d -> qdq1 -+-> qdq2 -> relu -> qdq2 -> ...
-                    #                      [0, ?]          [0, ?]
-                    #
-                    # Case 6a. qdq1 tied / qdq2 fixed
-                    #
-                    #                               [-1, 1]
-                    #   qdq1 -+                   +-> qdq3 -> asin
-                    #         +-> concat -> qdq1 -+-> qdq2 -> asin
-                    #   qdq1 -+                     [-1, 1]
-                    #
-                    # Case 7a. qdq1 tied / qdq2 fixed & tied
-                    #
-                    #                                [0, ?]
-                    #   qdq1 -+                   +-> qdq3 -> relu
-                    #         +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
-                    #   qdq1 -+                      [0, ?]          [0, ?]
-                    winner = qdq2
-                else:
-                    # Otherwise, can't merge
-                    #
-                    # Case 4b. qdq1 unconstrained / qdq2 fixed
-                    #
-                    #                   +-> qdq3 -> softmax
-                    #                   |
-                    #   conv2d -> qdq1 -+-> qdq2 -> asin
-                    #                      [-1, 1]
-                    #
-                    # Case 5b. qdq1 unconstrained / qdq2 fixed & tied
-                    #
-                    #                   +-> qdq3 -> softmax
-                    #                   |
-                    #   conv2d -> qdq1 -+-> qdq2 -> relu -> qdq2 -> ...
-                    #                      [0, ?]          [0, ?]
-                    #
-                    # Case 6b. qdq1 tied / qdq2 fixed
-                    #
-                    #   qdq1 -+                   +-> qdq3 -> softmax
-                    #         +-> concat -> qdq1 -+-> qdq2 -> asin
-                    #   qdq1 -+                      [-1, 1]
-                    #
-                    # Case 7b. qdq1 tied / qdq2 fixed & tied
-                    #
-                    #   qdq1 -+                   +-> qdq3 -> softmax
-                    #         +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
-                    #   qdq1 -+                      [0, ?]          [0, ?]
-                    winner = None
-            case True, False, _, _:
-                # Case 8-11. qdq1 fixed / qdq2 not fixed
-                if all(
-                    isinstance(provider, QuantizeDequantize)
-                    and _are_equal(provider, qdq1)
-                    for provider in qdq2_input_providers
-                ):
-                    # All input providers of qdq2 are fixed to the same range as qdq1.
-                    # Replace qdq2 with qdq1
-                    #
-                    # Case 8a. qdq1 fixed / qdq2 unconstrained
-                    #
-                    #   softmax -> qdq1 -> qdq2 -> conv
-                    #             [0, 1]
-                    #
-                    # Case 9a. qdq1 fixed / qdq2 tied
-                    #
-                    #             [0, 1]
-                    #   softmax -> qdq1 -> qdq2 -+
-                    #                            +-> cat -> qdq2 -> ...
-                    #   sigmoid -> qdq3 -> qdq2 -+
-                    #             [0, 1]
-                    #
-                    # Case 10a. qdq1 fixed & tied / qdq2 unconstrained
-                    #
-                    #    qdq1 -> relu -> qdq1 -> qdq2 -> conv
-                    #   [0, ?]          [0, ?]
-                    #
-                    # Case 11a. qdq1 fixed & tied / qdq2 tied
-                    #
-                    #  [0, 1]             [0, 1]
-                    #   qdq1 -> maxpool -> qdq1 -> qdq2 -+
-                    #                                    +-> cat -> qdq2 -> ...
-                    #   qdq3 -> maxpool -> qdq3 -> qdq2 -+
-                    #  [0, 1]             [0, 1]
-                    winner = qdq1
-                else:
-                    # Otherwise, can't merge
-                    #
-                    # Case 8b. qdq1 fixed / qdq2 unconstrained
-                    #
-                    #   (impossible)
-                    #
-                    # Case 9b. qdq1 fixed / qdq2 tied
-                    #
-                    #             [0, 1]
-                    #   softmax -> qdq1 -> qdq2 -+
-                    #                            +-> cat -> qdq2 -> ...
-                    #    conv2d -> qdq3 -> qdq2 -+
-                    #
-                    # Case 10b. qdq1 fixed & tied / qdq2 unconstrained
-                    #
-                    #  (impossible)
-                    #
-                    # Case 11b. qdq1 fixed & tied / qdq2 tied
-                    #
-                    #   [0, ?]          [0, ?]
-                    #    qdq1 -> relu -> qdq1 -> qdq2 -+
-                    #                                  +-> cat -> qdq2 -> ...
-                    #    qdq3 -> relu -> qdq3 -> qdq2 -+
-                    #   [0, ?]          [0, ?]
-                    winner = None
-            case True, True, _, _:
-                # Case 12-15. Both qdq1 and qdq2 are fixed.
+        if not _is_fixed(qdq2):
+            if all(
+                (provider_module := _get_aimet_qdq_module(input_provider_node))
+                and _are_equal(encoding_domains[provider_module], qdq1_domain)
+                for qdq2_domain_input_node in qdq2_domain.input_nodes
+                for input_provider_node in qdq2_domain_input_node.all_input_nodes
+            ):
+                # Encoding switch to qdq2 only occurs in the form of (qdq2∘qdq1)
+                # In other words, qdq2's only role is adding more quantization error
+                # to the output of qdq1.
                 #
-                #   softmax -> qdq1 --> qdq2 -> asin -> ...
-                #             [0, 1]  [-1, 1]
+                #   qdq1 domain        qdq2 domain
+                # ┌─────────────┐    ┌─────────────┐
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # │qdq1 ... qdq1│─┐  └───────┐ qdq2│
+                # └─────────────┘ └─> ...    └─────┘
                 #
-                # qdq1 and qdq2 can be merged if and only if
-                # they are fixed to the same encoding range
-                winner = qdq1 if _are_equal(qdq1, qdq2) else None
-            case _:
-                raise AssertionError("This case is unreachable")
+                # Decision: Absorb qdq2 domain into qdq1 domain
+                #
+                #             qdq1 domain
+                # ┌────────────────────────────────┐
+                # │qdq1 ...                ... qdq1│
+                # │qdq1 ...     ┌────┐     ... qdq1│
+                # │qdq1 ... qdq1│─┐  └───────┐ qdq1│
+                # └─────────────┘ └─> ...    └─────┘
+                winner = qdq1
+            else:
+                # Otherwise, can't merge.
+                # The effect of replacing qdq1 with qdq2 or vice versa
+                # stretches beyond the connections between qdq1 and qdq2.
+                #
+                #   qdq1 domain
+                # ┌─────────────┐ ┌─> qdq3
+                # │qdq1 ... qdq1│─┘  ┌─────────────┐
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # └─────────────┘ ┌─>│qdq2 ... qdq2│
+                #           qdq4 ─┘  └─────────────┘
+                #                      qdq2 domain
+                pass
+
+        if not winner and not _is_fixed(qdq1):
+            if all(
+                (user_module := _get_aimet_qdq_module(user_node))
+                and _are_equal(encoding_domains[user_module], qdq2_domain)
+                for qdq1_domain_output_node in qdq1_domain.output_nodes
+                for user_node in qdq1_domain_output_node.users
+            ):
+                # Encoding switch from qdq1 only occurs in the form of (qdq2∘qdq1)
+                # In other words, qdq1's only role is adding quantization error
+                # only to be overwritten by qdq2.
+                #
+                #   qdq1 domain        qdq2 domain
+                # ┌─────────────┐    ┌─────────────┐
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # └─────────────┘ ┌─>│qdq2 ... qdq2│
+                #             ... ┘  └─────────────┘
+                #
+                # Decision: Absorb qdq1 domain into qdq2 domain
+                #
+                #            qdq2 domain
+                # ┌────────────────────────────────┐
+                # │qdq2                        qdq2│
+                # │qdq2         ┌────┐         qdq2│
+                # └─────────────┘ ┌─>│qdq2 ... qdq2│
+                #             ... ┘  └─────────────┘
+                winner = qdq2
+            else:
+                # Otherwise, can't merge.
+                # The effect of replacing qdq1 with qdq2 or vice versa
+                # stretches beyond the connections between qdq1 and qdq2.
+                #
+                #   qdq1 domain
+                # ┌─────────────┐ ┌─> qdq3
+                # │qdq1 ... qdq1│─┘  ┌─────────────┐
+                # │qdq1 ... qdq1│───>│qdq2 ... qdq2│
+                # └─────────────┘ ┌─>│qdq2 ... qdq2│
+                #           qdq4 ─┘  └─────────────┘
+                #                      qdq2 domain
+                pass
+
+        if not winner:
+            # If qdq1 and qdq2 are already fixed to the same encoding,
+            # we can always trivially replace one with the other
+            if _are_equal(qdq1_domain, qdq2_domain):
+                winner = qdq1
 
         if not winner:
             continue
 
-        target_module_name = node_qdq1.target if winner is qdq1 else node_qdq2.target
-        qdq1_nodes = module_to_nodes.pop(qdq1)
-        qdq2_nodes = module_to_nodes.pop(qdq2)
+        del encoding_domains[qdq1]
+        del encoding_domains[qdq2]
 
-        for node in itertools.chain(qdq1_nodes, qdq2_nodes):
+        target_module_name = node_qdq1.target if winner is qdq1 else node_qdq2.target
+
+        for node in (
+            all_qdq_nodes := qdq1_domain.all_qdq_nodes | qdq2_domain.all_qdq_nodes
+        ):
             node.target = target_module_name
 
-        module_to_nodes[winner] = qdq1_nodes | qdq2_nodes
+        encoding_domains[winner] = EncodingDomain.from_qdq_nodes(all_qdq_nodes)
 
     gm.graph.eliminate_dead_code()
     gm.recompile()
@@ -448,10 +340,13 @@ def _get_setting(qdq: QuantizeDequantize):
     )
 
 
-def _are_equal(qdq1: QuantizeDequantize, qdq2: QuantizeDequantize) -> bool:
+def _are_equal(qdq1_domain: "EncodingDomain", qdq2_domain: "EncodingDomain") -> bool:
     """
-    Return True if qdq1 and qdq2 have the same encoding.
+    Return True if qdq1 domain and qdq2 domain have the same encoding.
     """
+    qdq1 = qdq1_domain.module
+    qdq2 = qdq2_domain.module
+
     # Edge case: if qdq1 and qdq2 are the same object, they are equal
     # even if they are not initialized yet
     if qdq1 is qdq2:
@@ -467,3 +362,97 @@ def _are_equal(qdq1: QuantizeDequantize, qdq2: QuantizeDequantize) -> bool:
         and torch.allclose(qdq1_encoding.scale, qdq2_encoding.scale)
         and torch.equal(qdq1_encoding.offset, qdq2_encoding.offset)
     )
+
+
+@dataclass(frozen=True)
+class EncodingDomain:
+    module: QuantizeDequantize
+    input_nodes: frozenset[torch.fx.Node]
+    output_nodes: frozenset[torch.fx.Node]
+    all_qdq_nodes: frozenset[torch.fx.Node]
+
+    @classmethod
+    def from_qdq_nodes(
+        cls, qdq_nodes: set[torch.fx.Node] | frozenset[torch.fx.Node]
+    ) -> "EncodingDomain":
+        """
+        Return the input and output nodes of qdq's encoding domain.
+
+        For example, given an encoding domain as below:
+
+                     ┌─────────────┐
+        provider_0 ->│q0 ...     q2│-> user_0
+        provider_1 ->│q1 ...     q3│-> user_1
+                     └───────┐   q4│-> user_2
+                             └─────┘
+
+        q0, q1 are the input nodes of the encoding domain
+        q2, q3, q4 are the output nodes of the encoding domain
+
+        Args:
+            qdq_nodes: A set of qdq nodes that belong to the same encoding domain
+        """
+        if not qdq_nodes:
+            raise ValueError("qdq_nodes must not be empty")
+
+        qdq_modules = {_get_aimet_qdq_module(qdq_node) for qdq_node in qdq_nodes}
+
+        if len(qdq_modules) != 1:
+            raise ValueError(
+                "qdq_nodes must belong to the same QuantizeDequantize module"
+            )
+
+        (qdq_module,) = qdq_modules
+
+        if not qdq_module:
+            raise ValueError(
+                "qdq_nodes must be associated with a QuantizeDequantize module"
+            )
+
+        # all_input_providers = {provider_0-1} U {all nodes in the encoding domain}
+        all_input_providers: set[torch.fx.Node] = {
+            input_provider
+            for qdq_node in qdq_nodes
+            for input_provider in qdq_node.all_input_nodes
+        }
+        all_input_providers |= qdq_nodes
+
+        # NOTE: Ops that return tuple of tensors, such as split, are followed by
+        # getitem nodes to unpack the tuple into individual tensors. In this case,
+        # the getitem nodes should also be treated as input providers of qdq
+        #
+        # qdq -> split -+-> getitem_0 -> qdq
+        #               +-> getitem_1 -> qdq
+        all_input_providers |= {
+            input_provider.all_input_nodes[0]
+            for input_provider in all_input_providers
+            if input_provider.target == getitem
+        }
+
+        # all_users = {user_0-2} U {all nodes in the encoding domain}
+        all_users: set[torch.fx.Node] = {
+            user for provider in all_input_providers for user in provider.users
+        }
+
+        leaf_input_providers = all_input_providers - all_users  # == {provider_0-1}
+        leaf_users = all_users - all_input_providers  # == {user_0-2}
+
+        # All qdq nodes that directly consume leaf inputs are domain input nodes
+        domain_input_nodes = {
+            qdq_node
+            for qdq_node in qdq_nodes
+            if qdq_node.all_input_nodes[0] in leaf_input_providers
+        }
+        # All qdq nodes that provide input to consume leaf outputs are domain output nodes
+        domain_output_nodes = {
+            qdq_node
+            for qdq_node in qdq_nodes
+            if any(user in leaf_users for user in qdq_node.users)
+        }
+
+        return EncodingDomain(
+            module=qdq_module,
+            input_nodes=frozenset(domain_input_nodes),
+            output_nodes=frozenset(domain_output_nodes),
+            all_qdq_nodes=frozenset(qdq_nodes),
+        )
