@@ -156,7 +156,6 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         # Run supergroup passes if specified in config
         supergroup_pass_list = self._get_supergroup_pass_list()
         apply_graph_passes(
-            model.model,
             conn_graph,
             self._quant_ops_dict,
             supergroup_pass_list,
@@ -332,7 +331,6 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         :param supergroups_configs: Configurations for supergroups
         """
         matched_by_graph_pass = find_all_matches(
-            self._model.model,
             self._conn_graph,
             self._get_supergroup_pass_list(),
         )

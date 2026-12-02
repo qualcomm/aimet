@@ -6,12 +6,11 @@
 from typing import List, Optional, Tuple
 import numpy as np
 from aimet_onnx.common.connected_graph.operation import Op, Product
-from aimet_onnx.utils import ModelProto
+from aimet_onnx.ir_utils import get_value_shape
 
 from aimet_onnx.graph_passes.utils import (
     _get_numpy_array,
     check_consecutive_ops,
-    get_shape,
     is_constant_scalar,
     is_unidirectionally_broadcastable,
     match_pow_2_pattern,
@@ -19,7 +18,7 @@ from aimet_onnx.graph_passes.utils import (
 )
 
 
-def match_rms_norm_pattern(op: Op, model: ModelProto) -> Tuple[List[Op], bool]:
+def match_rms_norm_pattern(op: Op) -> Tuple[List[Op], bool]:
     """
     Common pattern for RMSNormalization which can be re-used
 
@@ -28,7 +27,7 @@ def match_rms_norm_pattern(op: Op, model: ModelProto) -> Tuple[List[Op], bool]:
         if a scale Mul is matched (empty if no match), and whether the RMSNorm is
         elementwise affine, i.e. whether a scale Mul is matched
     """
-    norm_ops = _match_rms_norm_without_scale(op, model)
+    norm_ops = _match_rms_norm_without_scale(op)
     if not norm_ops:
         return [], False
 
@@ -43,12 +42,12 @@ def match_rms_norm_pattern(op: Op, model: ModelProto) -> Tuple[List[Op], bool]:
         return norm_ops, False
 
     consumer_op = last_op.output_ops[0]
-    if _is_rms_norm_scale_mul(norm_ops, last_op.outputs[0], consumer_op, model):
+    if _is_rms_norm_scale_mul(norm_ops, last_op.outputs[0], consumer_op):
         return norm_ops + cast_ops + [consumer_op], True
     return norm_ops, False
 
 
-def _match_rms_norm_without_scale(op: Op, model: ModelProto) -> List[Op]:
+def _match_rms_norm_without_scale(op: Op) -> List[Op]:
     """
     Match a fused RMSNormalization, or the decomposed RMSNorm ops up to the normalized
     output, without the scale Mul
@@ -57,7 +56,7 @@ def _match_rms_norm_without_scale(op: Op, model: ModelProto) -> List[Op]:
         return [op]
 
     # Match Mul(x, x) or Pow(x, 2)
-    match = match_pow_2_pattern(op, model)
+    match = match_pow_2_pattern(op)
     if not match or len(op.output_ops) != 1:
         return []
 
@@ -80,14 +79,14 @@ def _match_rms_norm_without_scale(op: Op, model: ModelProto) -> List[Op]:
 
     # Sqrt form: Div(x, Sqrt(E(Pow(x, 2)) + ε))
     if next_op.type == "Sqrt" and len(next_op.output_ops) == 1:
-        div_ops = match_a_div_b_pattern(op.inputs[0], next_op.outputs[0], model)
+        div_ops = match_a_div_b_pattern(op.inputs[0], next_op.outputs[0])
         if div_ops:
             return all_ops + [next_op] + div_ops
 
     # rsqrt form: Mul(x, Pow(E(Pow(x, 2)) + ε, -0.5))
     if (
         next_op.type == "Pow"
-        and is_constant_scalar(model, next_op.inputs[1], -0.5)
+        and is_constant_scalar(next_op.inputs[1], -0.5)
         and len(next_op.output_ops) == 1
     ):
         mul_op = next_op.output_ops[0]
@@ -101,7 +100,7 @@ def _match_rms_norm_without_scale(op: Op, model: ModelProto) -> List[Op]:
 
 
 def _is_rms_norm_scale_mul(
-    norm_ops: List[Op], norm_output: Product, consumer_op: Op, model: ModelProto
+    norm_ops: List[Op], norm_output: Product, consumer_op: Op
 ) -> bool:
     """
     Check if ``consumer_op`` is the scale Mul of an elementwise affine RMSNorm, i.e. it
@@ -118,7 +117,7 @@ def _is_rms_norm_scale_mul(
         return False
 
     norm_start_op = norm_ops[0]
-    input_shape = get_shape(model, norm_start_op.inputs[0].name)
+    input_shape = get_value_shape(norm_start_op.inputs[0].value)
     # The shape of the input is unknown, or the input is a scalar that cannot be normalized
     if not input_shape:
         return False
@@ -131,20 +130,18 @@ def _is_rms_norm_scale_mul(
         norm_axis = norm_start_op.get_module().attributes.get_int("axis")
         norm_axis = norm_axis if norm_axis is not None else -1
     else:
-        norm_axis = _get_rms_norm_axis(norm_ops[1], len(input_shape), model)
+        norm_axis = _get_rms_norm_axis(norm_ops[1], len(input_shape))
         if norm_axis is None:
             return False
 
     if not -len(input_shape) <= norm_axis < len(input_shape):
         return False
 
-    scale_shape = get_shape(model, scale_inputs[0].name)
+    scale_shape = get_value_shape(scale_inputs[0].value)
     return is_unidirectionally_broadcastable(scale_shape, input_shape[norm_axis:])
 
 
-def _get_rms_norm_axis(
-    reduce_mean_op: Op, rank: int, model: ModelProto
-) -> Optional[int]:
+def _get_rms_norm_axis(reduce_mean_op: Op, rank: int) -> Optional[int]:
     """
     Returns the first normalization axis of RMSNorm from its ReduceMean, or None if the
     ReduceMean does not reduce over a single trailing range of axes [axis, ..., rank - 1]
@@ -152,7 +149,7 @@ def _get_rms_norm_axis(
     if len(reduce_mean_op.inputs) > 1:
         if not reduce_mean_op.inputs[1].is_const:
             return None
-        reduce_axes = _get_numpy_array(model, reduce_mean_op.inputs[1].name)
+        reduce_axes = _get_numpy_array(reduce_mean_op.inputs[1])
     else:
         reduce_axes = reduce_mean_op.get_module().attributes.get_ints("axes")
         if reduce_axes is None:

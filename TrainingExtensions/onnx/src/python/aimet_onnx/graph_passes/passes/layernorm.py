@@ -13,7 +13,6 @@ from aimet_onnx.graph_passes.utils import (
     get_op_from_outputs,
     match_and_get_next_op,
 )
-from aimet_onnx.utils import ModelProto
 
 
 @register_pass("LayerNormalization")
@@ -49,7 +48,7 @@ class LayerNormalization(SupergroupGraphPass):
     """
 
     # pylint: disable=too-many-branches, too-many-return-statements
-    def match_pattern(self, op: Op, _: ModelProto) -> List[Op]:
+    def match_pattern(self, op: Op) -> List[Op]:
         """
         Match LayerNormalization pattern and collect ops to disable output quantizers
         """

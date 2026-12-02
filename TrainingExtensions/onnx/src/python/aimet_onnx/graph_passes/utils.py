@@ -3,38 +3,33 @@
 
 # pylint: disable=missing-module-docstring
 
-import itertools
-
 from aimet_onnx.common.connected_graph.operation import Op, Product
-from aimet_onnx.utils import ParamUtils, ModelProto
-from aimet_onnx.common.onnx._utils import to_array, _iterate_graphs_recursive
+from aimet_onnx.ir_utils import get_constant_value, static_tensor
 
 import numpy as np
 from typing import List, Tuple, Optional, Union
 
 
-def _get_numpy_array(model: ModelProto, param_name: str) -> Optional[np.ndarray]:
+def _get_numpy_array(op_input: Product) -> Optional[np.ndarray]:
     """
-    returns param value as a numpy array from model if present, otherwise None.
+    returns op_input's constant value as a numpy array if present, otherwise None.
 
     Args:
-        model (ModelProto): source Model
-        param_name (str): parameter name to fetch value for
+        op_input (Product): input to fetch the constant value for
 
     Returns:
-        Optional[nd.array]: returns nd.array if parameter exists. Otherwise, None.
+        Optional[nd.array]: returns nd.array if the input is constant. Otherwise, None.
     """
-    return to_array(ParamUtils.get_param_by_name(model, param_name))
+    value = get_constant_value(op_input.value)
+    tensor = static_tensor(value) if value is not None else None
+    return tensor.numpy() if tensor is not None else None
 
 
-def is_constant_scalar(
-    model: ModelProto, op_input: Product, expected_value: Union[int | float]
-) -> bool:
+def is_constant_scalar(op_input: Product, expected_value: Union[int | float]) -> bool:
     """
     Returns True if provided input is constant with scalar value equal to expected value.
 
     Args:
-        model (ModelProto): source Model
         op_input (Product): input to check for constant value for
         expected_value (Union[int | float]): expected value
 
@@ -44,17 +39,16 @@ def is_constant_scalar(
     if not op_input.is_const:
         return False
 
-    value = _get_numpy_array(model, op_input.name)
+    value = _get_numpy_array(op_input)
     return value.ndim == 0 and value == expected_value
 
 
-def match_pow_2_pattern(op: Op, model: ModelProto) -> bool:
+def match_pow_2_pattern(op: Op) -> bool:
     """
     Check if Op is equivalent to pow(x, 2)
 
     Args:
         op (Op): Op to check for
-        model (ModelProto): source model
 
     Returns:
         bool: Return True if Op is either pow(x, 2) or mul(x, x)
@@ -62,13 +56,11 @@ def match_pow_2_pattern(op: Op, model: ModelProto) -> bool:
     if op.type == "Mul":
         return op.inputs[0] == op.inputs[1]
     if op.type == "Pow":
-        return is_constant_scalar(model, op.inputs[1], 2)
+        return is_constant_scalar(op.inputs[1], 2)
     return False
 
 
-def match_a_div_b_pattern(
-    input_a: Product, input_b: Product, model: ModelProto
-) -> List:
+def match_a_div_b_pattern(input_a: Product, input_b: Product) -> List:
     """
     Check for Div(a, b) pattern that can be represented as
         Pattern 1: Div(a, b)
@@ -78,7 +70,6 @@ def match_a_div_b_pattern(
     Args:
         input_a (Product): Numerator input for Div op
         input_b (Product): Denominator input for Div op
-        model (ModelProto): source model
 
     Returns:
         bool: Return True if Div(a, b) pattern is matched
@@ -100,7 +91,7 @@ def match_a_div_b_pattern(
     # Sub-Pattern 2/3: Div(1/b) or Reciprocal(b)
     if (
         op.type == "Div"
-        and is_constant_scalar(model, op.inputs[0], 1)
+        and is_constant_scalar(op.inputs[0], 1)
         and op.inputs[1] == input_b
     ):
         # Pattern 2: Div(1, b)
@@ -223,34 +214,6 @@ def get_const_input_names(op_list: List[Op]) -> List[str]:
         input.name for op in op_list for input in op.inputs if input.is_const
     ]
     return const_input_names
-
-
-def get_shape(model: ModelProto, name: str) -> Optional[list]:
-    """
-    Returns the shape of a tensor from the value infos of the model and its subgraphs,
-    or from the tensor itself if it is a constant
-
-    Args:
-        model (ModelProto): source Model
-        name (str): name of the tensor
-
-    Returns:
-        Optional[list]: Shape with each dim as an int, a symbolic dim name, or None if
-        the dim is unknown. None if the shape is unknown.
-    """
-    for graph in _iterate_graphs_recursive(model.graph, include_if=True):
-        for value_info in itertools.chain(graph.input, graph.value_info, graph.output):
-            tensor_type = value_info.type.tensor_type
-            if value_info.name == name and tensor_type.HasField("shape"):
-                return [
-                    dim.dim_value
-                    if dim.HasField("dim_value")
-                    else dim.dim_param or None
-                    for dim in tensor_type.shape.dim
-                ]
-
-    param = ParamUtils.get_param_by_name(model, name)
-    return list(param.dims) if param is not None else None
 
 
 def is_unidirectionally_broadcastable(

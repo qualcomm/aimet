@@ -9,7 +9,6 @@ from aimet_onnx.graph_passes.graph_pass import SupergroupGraphPass
 from aimet_onnx.graph_passes.utils import get_const_input_names, get_output_names
 import onnx_ir
 from aimet_onnx.meta.connectedgraph import ConnectedGraph
-from aimet_onnx.utils import ModelProto
 from aimet_onnx.quantsim import QuantizationSimModel, QuantScheme
 
 import numpy as np
@@ -50,7 +49,7 @@ def _generate_quantsim_config(supergroup_pass_name: str, file_path: str) -> dict
 
 @register_pass("DummyTestGraphPass")
 class DummyTestGraphPass(SupergroupGraphPass):
-    def match_pattern(self, op: Op, _: ModelProto):
+    def match_pattern(self, op: Op):
         self.disable_quantizers = get_const_input_names(
             op_list=[op]
         ) + get_output_names(op_list=[op])

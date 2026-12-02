@@ -8,7 +8,6 @@ from aimet_onnx.graph_passes.graph_pass import GraphPass
 from typing import Dict, List, TypeVar, Generic
 from aimet_onnx.meta.connectedgraph import ConnectedGraph
 from aimet_onnx.qc_quantize_op import QcQuantizeOp
-from aimet_onnx.utils import ModelProto
 from ..meta.operations import Op
 
 
@@ -89,7 +88,6 @@ def register_pass(name: str, override: bool = False):
 
 
 def apply_graph_passes(
-    model: ModelProto,
     connected_graph: ConnectedGraph,
     op_to_quantizers: Dict[str, QcQuantizeOp],
     passes_to_run: List[str],
@@ -107,13 +105,12 @@ def apply_graph_passes(
     """
     for p in passes_to_run:
         if p in PASS_REGISTRY:
-            PASS_REGISTRY[p](model, connected_graph, op_to_quantizers)
+            PASS_REGISTRY[p](connected_graph, op_to_quantizers)
         else:
             raise ValueError(f"Graph pass requested but not found: {p}")
 
 
 def find_all_matches(
-    model: ModelProto,
     connected_graph: ConnectedGraph,
     passes_to_run: List[str],
 ) -> List[List[Op]]:
@@ -133,7 +130,7 @@ def find_all_matches(
         for op in connected_graph.ordered_ops:
             if p in PASS_REGISTRY:
                 graph_pass = PASS_REGISTRY[p]
-                match = graph_pass.match_pattern(op, model)
+                match = graph_pass.match_pattern(op)
                 if match:
                     matches.append(match)
             else:

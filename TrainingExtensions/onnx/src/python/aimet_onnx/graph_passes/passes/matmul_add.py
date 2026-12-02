@@ -10,7 +10,6 @@ from aimet_onnx.graph_passes.pass_registry import register_pass
 from aimet_onnx.meta.operations import Op
 from aimet_onnx.meta.product import Product
 from aimet_onnx.qc_quantize_op import QcQuantizeOp
-from onnx import ModelProto
 
 
 @register_pass("MatmulAdd")
@@ -24,7 +23,7 @@ class MatmulAdd(GraphPass):
     """
 
     # pylint: disable=too-many-branches, too-many-return-statements
-    def match_pattern(self, op: Op, model: ModelProto):
+    def match_pattern(self, op: Op):
         """
         Match RMSNormalization pattern and collect ops to disable output quantizers
         """
@@ -39,9 +38,7 @@ class MatmulAdd(GraphPass):
 
         return [matmul_op, add_op]
 
-    def apply_on_op(
-        self, op: Op, model: ModelProto, op_quantizers: Dict[str, QcQuantizeOp]
-    ):
+    def apply_on_op(self, op: Op, op_quantizers: Dict[str, QcQuantizeOp]):
         """
         Check for pattern match for given Matmul+Add op.
         If pattern matches, then disable quantization for intermediate outputs.
@@ -50,7 +47,7 @@ class MatmulAdd(GraphPass):
             op (Op): Op to check for pattern match
             op_quantizers (Dict[str, QcQuantizeOp]): Global map of QcQuantizeOp
         """
-        if not self.match_pattern(op, model):
+        if not self.match_pattern(op):
             return
 
         matmul_output: Product = op.outputs[0]

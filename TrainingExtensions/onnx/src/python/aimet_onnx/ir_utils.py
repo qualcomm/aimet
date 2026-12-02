@@ -310,6 +310,29 @@ def get_constant_value(value: Optional[onnx_ir.Value]) -> Optional[onnx_ir.Value
     return None
 
 
+def get_value_shape(value: Optional[onnx_ir.Value]) -> Optional[list]:
+    """
+    Returns the shape of ``value`` from its declared type, or from the tensor itself if it is
+    a constant.
+
+    :param value: the value to get the shape of
+    :return: Shape with each dim as an int, a symbolic dim name, or None if the dim is
+        unknown. None if ``value`` or its shape is unknown.
+    """
+    if value is None:
+        return None
+
+    if value.shape is not None:
+        return [
+            dim.value if isinstance(dim, onnx_ir.SymbolicDim) else dim
+            for dim in value.shape
+        ]
+
+    constant_value = get_constant_value(value)
+    tensor = static_tensor(constant_value) if constant_value is not None else None
+    return list(tensor.shape) if tensor is not None else None
+
+
 def outer_scope_values(node: onnx_ir.Node, graph: onnx_ir.Graph) -> List[onnx_ir.Value]:
     """
     Values of ``graph`` that the subgraph attributes of ``node`` (Scan/Loop/If bodies)

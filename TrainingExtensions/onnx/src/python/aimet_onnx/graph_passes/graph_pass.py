@@ -9,7 +9,6 @@ from aimet_onnx.common.connected_graph.operation import Op
 from aimet_onnx.meta.connectedgraph import ConnectedGraph
 from aimet_onnx.qc_quantize_op import QcQuantizeOp
 from aimet_onnx.graph_passes.utils import get_const_input_names, get_output_names
-from aimet_onnx.utils import ModelProto
 from typing import Callable, Dict, List
 
 
@@ -19,16 +18,14 @@ class GraphPass:
     """
 
     @abstractmethod
-    def match_pattern(self, op: Op, model: ModelProto) -> List[Op]:
+    def match_pattern(self, op: Op) -> List[Op]:
         """
         Pattern match and collect ops starting from given Op.
         """
         raise NotImplementedError
 
     @abstractmethod
-    def apply_on_op(
-        self, op: Op, model: ModelProto, op_quantizers: Dict[str, QcQuantizeOp]
-    ):
+    def apply_on_op(self, op: Op, op_quantizers: Dict[str, QcQuantizeOp]):
         """
         Operate on given op.
         """
@@ -36,7 +33,6 @@ class GraphPass:
 
     def apply_on_graph(
         self,
-        model: ModelProto,
         graph: ConnectedGraph,
         op_quantizers: Dict[str, QcQuantizeOp],
     ):
@@ -48,11 +44,10 @@ class GraphPass:
             op_quantizers (Dict[str, QcQuantizeOp]): Activation or param name to QuantizeOp mapping
         """
         for op in graph.ordered_ops:
-            self.apply_on_op(op, model, op_quantizers)
+            self.apply_on_op(op, op_quantizers)
 
     def __call__(
         self,
-        model: ModelProto,
         graph: ConnectedGraph,
         op_quantizers: Dict[str, QcQuantizeOp],
     ):
@@ -62,7 +57,7 @@ class GraphPass:
             graph (ConnectedGraph): Input ConnectedGraph
             op_quantizers (Dict[str, QcQuantizeOp]): Global map of QcQuantizeOp
         """
-        self.apply_on_graph(model, graph, op_quantizers)
+        self.apply_on_graph(graph, op_quantizers)
 
 
 class SupergroupGraphPass(GraphPass):
@@ -95,15 +90,13 @@ class SupergroupGraphPass(GraphPass):
         self._callbacks: List[Callable[[str, QcQuantizeOp], None]] = []
 
     @abstractmethod
-    def match_pattern(self, op: Op, model: ModelProto) -> List[Op]:
+    def match_pattern(self, op: Op) -> List[Op]:
         """
         Pattern match and collect ops starting from given Op.
         """
         raise NotImplementedError
 
-    def apply_on_op(
-        self, op: Op, model: ModelProto, op_quantizers: Dict[str, QcQuantizeOp]
-    ):
+    def apply_on_op(self, op: Op, op_quantizers: Dict[str, QcQuantizeOp]):
         """
         Check for pattern match for given Op.
         If pattern matches, then invoke disable_quantizers with collected candidate nodes.
@@ -112,7 +105,7 @@ class SupergroupGraphPass(GraphPass):
             op (Op): Op to check for pattern match
             op_quantizers (Dict[str, QcQuantizeOp]): Global map of QcQuantizeOp
         """
-        if self.match_pattern(op, model):
+        if self.match_pattern(op):
             self.update_quantizers(op_quantizers)
 
     def disable_output_quantizers(self, op_list: List[Op]):

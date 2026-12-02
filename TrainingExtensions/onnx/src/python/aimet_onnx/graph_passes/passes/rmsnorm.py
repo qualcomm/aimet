@@ -8,7 +8,6 @@ from aimet_onnx.common.connected_graph.operation import Op
 from aimet_onnx.graph_passes.graph_pass import SupergroupGraphPass
 from aimet_onnx.graph_passes.pass_registry import register_pass
 from aimet_onnx.graph_passes.passes.common_patterns import match_rms_norm_pattern
-from aimet_onnx.utils import ModelProto
 
 
 @register_pass("RMSNormalization")
@@ -56,11 +55,11 @@ class RMSNormalization(SupergroupGraphPass):
                 Mul (if elementwise_affine=True)
     """
 
-    def match_pattern(self, op: Op, model: ModelProto) -> List[Op]:
+    def match_pattern(self, op: Op) -> List[Op]:
         """
         Match RMSNormalization pattern and collect ops to disable output quantizers
         """
-        all_ops, elementwise_affine = match_rms_norm_pattern(op, model)
+        all_ops, elementwise_affine = match_rms_norm_pattern(op)
         if not all_ops:
             return []
 
