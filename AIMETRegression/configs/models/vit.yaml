@@ -9,7 +9,6 @@ tests:
     activation_type: int8
     config_file: htp_v79
     max_accuracy_drop_torch: 1.4
-    apply_experimental_static_aten_calibration: true
     skip_onnx: true
 
   - name: quantsim_w4a16

@@ -8,3 +8,6 @@ tests:
     param_type: int8
     activation_type: int16
     config_file: htp_v79
+    # Reason: beit contains _scaled_dot_product_efficient_attention which isn't
+    # properly decomposed by core ATen decomposition
+    apply_experimental_static_aten_calibration: false

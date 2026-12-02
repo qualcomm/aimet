@@ -87,7 +87,7 @@ def run_quantsim(
     apply_prepare_model = config.get("apply_prepare_model", False)
     apply_bn_fold = config.get("apply_bn_fold", True)
     apply_experimental_static_aten_calibration = config.get(
-        "apply_experimental_static_aten_calibration", False
+        "apply_experimental_static_aten_calibration", True
     )
     use_cuda = torch.cuda.is_available()
 
@@ -175,6 +175,7 @@ def run_quantsim(
             default_output_bw,
             calibration_callback,
         )
+        torch.export.save(ep, export_dir / f"{model_name}.pt2")
         static_aten_acc = eval_pytorch_model(
             ep.module(),
             model,

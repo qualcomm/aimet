@@ -10,7 +10,6 @@ tests:
     config_file: htp_v79
     max_accuracy_drop_torch: 4.5
     max_accuracy_drop_onnx: 4.1
-    apply_experimental_static_aten_calibration: true
 
   - name: amp_int8_int16
     feature: mixed_precision

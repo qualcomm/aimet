@@ -30,7 +30,6 @@ tests:
     config_file: htp_v79
     max_accuracy_drop_onnx: 5.1
     max_accuracy_drop_torch: 7.1
-    apply_experimental_static_aten_calibration: true
     skip_onnx: true
 
   - name: quantsim_int8_int16
@@ -41,4 +40,3 @@ tests:
     config_file: htp_v81
     max_accuracy_drop_onnx: 1.5
     max_accuracy_drop_torch: 4.0
-    apply_experimental_static_aten_calibration: true

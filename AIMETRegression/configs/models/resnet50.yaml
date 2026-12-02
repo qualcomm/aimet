@@ -24,7 +24,6 @@ tests:
     param_type: int8
     activation_type: int8
     config_file: htp_v79
-    apply_experimental_static_aten_calibration: true
 
   # --------------------------------------------------------------------------
   # Test 2: INT8/INT16 Mixed Precision
@@ -36,7 +35,6 @@ tests:
     param_type: int8
     activation_type: int16
     config_file: htp_v81
-    apply_experimental_static_aten_calibration: true
 
   # --------------------------------------------------------------------------
   # Test 3: Lite Mixed-Precision (25% FP16)
