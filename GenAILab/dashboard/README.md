@@ -30,6 +30,7 @@ public **Application Load Balancer**.
 | `queries/llm_results/` | LLM torch / onnx / cross-framework accuracy tables |
 | `queries/vlm_results/` | VLM torch / onnx / cross-framework accuracy tables |
 | [`lambda/ingest/`](./lambda/ingest/) | Ingest Lambda source + build script |
+| [`lambda/cleanup/`](./lambda/cleanup/) | Cleanup Lambda (expires old exports) source + build script |
 | [`diagrams/`](./diagrams/) | SVG source for the diagram embedded above |
 | [`ops/`](./ops/) | Operations runbook (Metabase upgrade, backup, recovery) |
 
@@ -41,6 +42,10 @@ public **Application Load Balancer**.
    each model zip to the artifacts bucket and its results zip to the results
    bucket (both under `exports/`).
 4. **Serve** → Metabase queries Postgres; the ALB exposes the dashboards.
+5. **Clean up** → a scheduled cleanup Lambda deletes export zips from the
+   artifacts bucket (regression and acceptance runs' after 30 days, every
+   run's after 180 days) and marks their rows `export_expired_at`, which the dashboard shows
+   as "expired". Results zips are kept.
 
 ## Common tasks
 
@@ -49,6 +54,9 @@ public **Application Load Balancer**.
 - **Build / deploy the ingest Lambda:** build with `lambda/ingest/build.sh`, then
   upload the zip via the Lambda web console — see
   [`lambda/ingest/README.md`](./lambda/ingest/README.md).
+- **Build / deploy the cleanup Lambda:** same flow with
+  `lambda/cleanup/build.sh` — see
+  [`lambda/cleanup/README.md`](./lambda/cleanup/README.md).
 - **Operate Metabase (upgrade, backup, recover):** see
   [`ops/operations-runbook.md`](./ops/operations-runbook.md).
 - **Refresh the infrastructure inventory:** see the internal infrastructure
@@ -57,6 +65,7 @@ public **Application Load Balancer**.
 ## Related
 
 - Ingest Lambda source: `lambda/ingest/`
+- Cleanup Lambda source: `lambda/cleanup/`
 - Checkpoint download helper: `aimet/scripts/all/download_genai_checkpoint.sh`
 - CI that uploads results: the `genai-test` GitHub Actions path
 

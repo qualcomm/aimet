@@ -244,7 +244,11 @@ SELECT
        t.environment->'commit_sha'  AS "commit SHA",
        t.run_group                  AS "run_group",
 
-	   o.export 					AS "export",
+	   -- Model export zip. "expired <date>" once the cleanup Lambda has
+	   -- deleted it (the URL stays in the export column as a record).
+	   CASE WHEN o.export_expired_at IS NULL THEN o.export
+	        ELSE 'expired ' || TO_CHAR(o.export_expired_at, 'YYYY-MM-DD')
+	   END AS "export",
 	   -- Results zip (config, profiling data, analysis report; no model data).
 	   -- NULL when the row has no export or predates the results bucket.
 	   NULLIF(o.report, '')                   AS "report"
