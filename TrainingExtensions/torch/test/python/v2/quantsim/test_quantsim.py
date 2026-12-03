@@ -2599,6 +2599,33 @@ class TestEncodingPropagation:
         assert qsim2.model.conv.param_quantizers["weight"].zero_point_shift == 0.5
         assert torch.allclose(out_1, out_2)
 
+    @pytest.mark.parametrize(
+        "load_encodings_fn",
+        [
+            QuantizationSimModel.load_encodings,
+            load_encodings_to_sim,
+            QuantizationSimModel.load_and_freeze_encodings,
+            QuantizationSimModel.set_and_freeze_param_encodings,
+        ],
+    )
+    def test_load_2_0_0_encodings_raises(self, tmp_path, load_encodings_fn):
+        """
+        Given: 2.0.0 encodings exported with sim.onnx.export()
+        When: Load them into an aimet-torch sim
+        Then: A clear error says that 2.0.0 encodings aren't supported
+        """
+        dummy_input = torch.randn(1, 3, 4, 4)
+        sim = QuantizationSimModel(ConvModel(), dummy_input)
+        sim.compute_encodings(lambda m: m(dummy_input))
+        sim.onnx.export(
+            (dummy_input,), str(tmp_path / "model.onnx"), encoding_version="2.0.0"
+        )
+
+        with pytest.raises(
+            RuntimeError, match="Encoding version 2.0.0 can't be loaded"
+        ):
+            load_encodings_fn(sim, str(tmp_path / "model.encodings"))
+
     def test_dynamo_export(self, tmp_path):
         model = test_models.BasicConv2d(kernel_size=3)
         dummy_input = torch.rand(1, 64, 16, 16)

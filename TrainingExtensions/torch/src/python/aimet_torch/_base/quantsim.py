@@ -1997,6 +1997,22 @@ class _QuantizationSimModelBase(ABC):
         requires_grad: Optional[bool],
         allow_overwrite: bool,
     ):
+        if (
+            "param_encodings" not in encodings
+            and "version" in encodings
+            and isinstance(encodings.get("encodings"), list)
+        ):
+            # Raise RuntimeError, as the generic name check below did for these files
+            raise RuntimeError(
+                f"Encoding version {encodings['version']} can't be loaded into an "
+                "aimet-torch QuantizationSimModel. These encodings are keyed by ONNX "
+                "tensor names, such as those exported by sim.onnx.export(). To load them, "
+                "use aimet_onnx.QuantizationSimModel.from_onnx_qdq() or "
+                "aimet_onnx.quantsim.load_encodings_to_sim(). To save and load "
+                "aimet-torch encodings, use QuantizationSimModel.save_encodings_to_json() "
+                "or QuantizationSimModel.quantizer_state_dict()."
+            )
+
         if "param_encodings" not in encodings:
             param_encodings = encodings
             activation_encodings = {}
