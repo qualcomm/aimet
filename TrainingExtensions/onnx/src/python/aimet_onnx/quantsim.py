@@ -4157,6 +4157,42 @@ def _to(encoding: dict, signed: bool) -> dict:
     return encoding
 
 
+def _undo_force_activation_as(encoding: dict, qtzr: QcQuantizeOp) -> dict:
+    """
+    Cast a 2.0.0 activation encoding back to the signedness ``qtzr`` would export it with.
+
+    2.0.0 encodings express symmetry only through the signedness of ``output_dtype``, and
+    ``force_activation_as`` changes that signedness at export time without changing the grid
+    (e.g. symmetric int8/zp=0 becomes uint8/zp=128). Without undoing the cast, a symmetric
+    quantizer can't reload its own export.
+
+    The cast is only undone when it agrees with the grid: an encoding is made signed only if
+    its grid is symmetric, and unsigned only if its grid is asymmetric. A symmetric encoding
+    therefore never becomes asymmetric, which would be invalid for ops that require
+    symmetric inputs (e.g. the second input of a 16x16 MatMul).
+    """
+    output_dtype = encoding.get("output_dtype", "")
+
+    if (
+        qtzr.data_type != QuantizationDataType.int
+        or not output_dtype.startswith(("int", "uint"))
+        or "per_block_int_scale" in encoding
+        or np.any(np.asarray(encoding.get("y_zero_point", 0)) % 1 != 0)
+    ):
+        return encoding
+
+    signed_encoding = _to_signed_encoding(encoding)
+    is_symmetric_grid = np.all(np.asarray(signed_encoding.get("y_zero_point", 0)) == 0)
+
+    if qtzr.use_symmetric_encodings and is_symmetric_grid:
+        return signed_encoding
+
+    if not qtzr.use_symmetric_encodings and not is_symmetric_grid:
+        return _to_unsigned_encoding(encoding)
+
+    return encoding
+
+
 def _remove_delegatable_excess_encodings(
     sim: QuantizationSimModel, encodings: Dict[str, dict]
 ):
@@ -5219,6 +5255,31 @@ def load_encodings_to_sim(
 
     _validate_encodings_to_load(quant_sim_model, all_encodings.keys())
 
+    if encoding_version == "2.0.0":
+        param_names = set(quant_sim_model.param_names)
+        for name, qtzr in all_quantizers.items():
+            if name in all_encodings and name not in param_names:
+                all_encodings[name] = _undo_force_activation_as(
+                    all_encodings[name], qtzr
+                )
+
+    bias_names = set(
+        bias.name
+        for op in quant_sim_model.connected_graph.get_all_ops().values()
+        for _, bias in [quant_sim_model._get_weight_and_bias(op)]
+        if bias is not None
+    )
+
+    # As in from_onnx_qdq, int32 bias encodings aren't loaded. Bias quantizers with
+    # bitwidth >= 32 are disabled assuming lossless quantization, and sim.export or
+    # sim.to_onnx_qdq regenerates the encodings when called with export_int32_bias=True.
+    int32_bias_names = set()
+    for name in bias_names & all_encodings.keys():
+        encoding = EncodingBase.from_qnn_encoding_dict(all_encodings[name])
+        if getattr(encoding, "bitwidth", 0) >= 32:
+            int32_bias_names.add(name)
+            del all_encodings[name]
+
     # First pass through quantizers to check for mismatched encodings
     missing_quantizers = all_encodings.keys() - all_quantizers.keys()
 
@@ -5228,6 +5289,9 @@ def load_encodings_to_sim(
         )
 
     for quantizer_name, quantizer in all_quantizers.items():
+        if quantizer_name in int32_bias_names:
+            continue
+
         e = all_encodings.get(quantizer_name, None)
 
         if not e:
@@ -5298,15 +5362,12 @@ def load_encodings_to_sim(
                 f"Encodings were provided for missing quantizers: {missing_quantizers}. "
             )
 
-    bias_names = set(
-        bias.name
-        for op in quant_sim_model.connected_graph.get_all_ops().values()
-        for _, bias in [quant_sim_model._get_weight_and_bias(op)]
-        if bias is not None
-    )
-
     # Second pass through quantizers to set quantizer settings
     for quantizer_name, quantizer in all_quantizers.items():
+        if quantizer_name in int32_bias_names:
+            quantizer.enabled = False
+            continue
+
         e = all_encodings.get(quantizer_name, None)
 
         if not e:
@@ -5315,12 +5376,6 @@ def load_encodings_to_sim(
             continue
 
         quantizer._load_encodings_dict(e, allow_overwrite=allow_overwrite)
-
-        if quantizer.bitwidth >= 32 and quantizer_name in bias_names:
-            # Disable bias quantizers with bitwidth >= 32 assuming lossless quantization.
-            # The loaded int32 bias encoding won't be simulated but will be exported
-            # if sim.export or sim.to_onnx_qdq is called with export_int32_bias=True
-            quantizer.enabled = False
 
     return mismatched_encodings
 

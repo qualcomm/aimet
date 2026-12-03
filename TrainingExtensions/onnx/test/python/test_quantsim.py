@@ -1886,11 +1886,8 @@ class TestQuantSim:
                     if q in reconfigured_quantizers
                 ]
 
-                if encoding_version in ("0.6.1", "1.0.0"):
-                    assert len(mismatched_encodings) == len(reconfigured_tensors)
-                else:
-                    # mismatched_encodings contains 2 extra entries for int32 bias encodings
-                    assert len(mismatched_encodings) == len(reconfigured_tensors) + 2
+                # int32 bias encodings exported with 2.0.0 aren't mismatches
+                assert len(mismatched_encodings) == len(reconfigured_tensors)
 
                 assert np.allclose(
                     out2,
@@ -11815,3 +11812,142 @@ class TestFp8OnnxQdqExport:
 
         (actual,) = reloaded.session.run(None, dummy_input)
         assert np.array_equal(actual, expected)
+
+
+def _activation_quantizers(sim: QuantizationSimModel) -> dict:
+    param_names = set(sim.param_names)
+    return {
+        name: qtzr
+        for name, qtzr in sim.qc_quantize_op_dict.items()
+        if name not in param_names and qtzr.enabled
+    }
+
+
+@pytest.mark.parametrize("force_activation_as", ["unsigned", "signed", None])
+@pytest.mark.parametrize("act_symmetry", ["asymmetric", "symmetric"])
+def test_reload_own_2_0_0_export_strict(tmp_path, force_activation_as, act_symmetry):
+    """
+    Given: A sim with int16 activations of the given symmetry and int32 bias export (the
+           2.0.0 default), exported with encoding_version 2.0.0
+    When: Load the encodings into an identically configured sim with strict=True
+    Then: The load succeeds without mismatches, activation quantizers keep their symmetry
+          settings, and the reloaded sim reproduces the original output exactly
+    """
+    with _seeded_rng():
+        model = single_residual_model().model
+        dummy_input = make_dummy_input(model)
+
+    def build():
+        sim = QuantizationSimModel(
+            copy.deepcopy(model),
+            activation_type="int16",
+            quant_scheme="min_max",
+            providers=CPU_PROVIDERS,
+        )
+        for qtzr in _activation_quantizers(sim).values():
+            qtzr.use_symmetric_encodings = act_symmetry == "symmetric"
+        return sim
+
+    sim = build()
+    sim.compute_encodings([dummy_input])
+    (expected,) = sim.session.run(None, dummy_input)
+    sim.export(
+        tmp_path,
+        "model",
+        encoding_version="2.0.0",
+        force_activation_as=force_activation_as,
+    )
+
+    reloaded = build()
+    mismatches = load_encodings_to_sim(
+        reloaded, str(tmp_path / "model.encodings"), strict=True
+    )
+    assert not mismatches
+
+    for name, qtzr in _activation_quantizers(sim).items():
+        reloaded_qtzr = reloaded.qc_quantize_op_dict[name]
+        assert reloaded_qtzr.use_symmetric_encodings == qtzr.use_symmetric_encodings, (
+            name
+        )
+
+    (actual,) = reloaded.session.run(None, dummy_input)
+    assert np.array_equal(actual, expected)
+
+
+def test_reload_2_0_0_asymmetric_into_symmetric_reports_mismatch(tmp_path):
+    """
+    Given: Asymmetric uint activation encodings exported with encoding_version 2.0.0
+    When: Load them into a sim with symmetric activation quantizers
+    Then: Quantizers whose grid isn't symmetric are reported as mismatched
+    """
+    with _seeded_rng():
+        model = single_residual_model().model
+        dummy_input = make_dummy_input(model)
+
+    sim = QuantizationSimModel(
+        copy.deepcopy(model), quant_scheme="min_max", providers=CPU_PROVIDERS
+    )
+    sim.compute_encodings([dummy_input])
+    sim.export(tmp_path, "model", encoding_version="2.0.0")
+
+    with open(tmp_path / "model.encodings") as f:
+        encodings = {e["name"]: e for e in json.load(f)["encodings"]}
+
+    symmetric_sim = QuantizationSimModel(
+        copy.deepcopy(model), quant_scheme="min_max", providers=CPU_PROVIDERS
+    )
+    expected = set()
+    for name, qtzr in _activation_quantizers(symmetric_sim).items():
+        qtzr.use_symmetric_encodings = True
+        zero_point = encodings[name].get("y_zero_point", 0)
+        if zero_point not in (2**7, [2**7]):
+            expected.add(name)
+    assert expected
+
+    mismatches = load_encodings_to_sim(
+        symmetric_sim, str(tmp_path / "model.encodings"), strict=False
+    )
+    assert {
+        info.quantizer_name for info in mismatches if info.is_symmetric_mismatch
+    } == expected
+
+
+@pytest.mark.parametrize("force_activation_as", ["signed", None])
+def test_load_2_0_0_symmetric_into_asymmetric_stays_symmetric(
+    tmp_path, force_activation_as
+):
+    """
+    Given: Symmetric int16 activation encodings exported with encoding_version 2.0.0
+    When: Load them with strict=False into an int8 sim with asymmetric activation quantizers
+    Then: The quantizers become symmetric int16, since some ops (e.g. the second input of a
+          16x16 MatMul) require symmetric int16 inputs
+    """
+    with _seeded_rng():
+        model = single_residual_model().model
+        dummy_input = make_dummy_input(model)
+
+    sim = QuantizationSimModel(
+        copy.deepcopy(model),
+        activation_type="int16",
+        quant_scheme="min_max",
+        providers=CPU_PROVIDERS,
+    )
+    for qtzr in _activation_quantizers(sim).values():
+        qtzr.use_symmetric_encodings = True
+    sim.compute_encodings([dummy_input])
+    sim.export(
+        tmp_path,
+        "model",
+        encoding_version="2.0.0",
+        force_activation_as=force_activation_as,
+    )
+
+    int8_sim = QuantizationSimModel(
+        copy.deepcopy(model), quant_scheme="min_max", providers=CPU_PROVIDERS
+    )
+    load_encodings_to_sim(int8_sim, str(tmp_path / "model.encodings"), strict=False)
+
+    for name in _activation_quantizers(sim):
+        qtzr = int8_sim.qc_quantize_op_dict[name]
+        assert qtzr.use_symmetric_encodings, name
+        assert qtzr.bitwidth == 16, name
