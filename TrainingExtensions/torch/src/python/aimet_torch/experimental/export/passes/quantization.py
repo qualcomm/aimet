@@ -189,7 +189,7 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
         qdq2_domain = encoding_domains[qdq2]
         winner = None
 
-        if not _is_fixed(qdq2):
+        if not _is_value_constrained(qdq2):
             if all(
                 (provider_module := _get_aimet_qdq_module(input_provider_node))
                 and _are_equal(encoding_domains[provider_module], qdq1_domain)
@@ -230,7 +230,7 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
                 #                      qdq2 domain
                 pass
 
-        if not winner and not _is_fixed(qdq1):
+        if not winner and not _is_value_constrained(qdq1):
             if all(
                 (user_module := _get_aimet_qdq_module(user_node))
                 and _are_equal(encoding_domains[user_module], qdq2_domain)
@@ -297,46 +297,38 @@ def resolve_aimet_qdq_constraints(gm: torch.fx.GraphModule, reverse: bool = Fals
     gm.delete_all_unused_submodules()
 
 
-def _is_fixed(qdq: QuantizeDequantize) -> bool:
+def _is_value_constrained(qdq: QuantizeDequantize) -> bool:
     """
-    Return True if qdq is fixed to a specific encoding range.
+    Return True if qdq's encoding is fully or partially constrained.
+
+    An encoding is partially constrained if one of (min, max, scale, or offset) is fixed.
+    An encoding is fully constrained if two of (min, max, scale, and offset) are fixed.
+    Note that vector (min, max, scale, offset) has only 2 degrees of freedom;
+    once any two elements are fixed, the other two are automatically determined.
     """
     min_fixed = qdq.is_initialized("min") and not qdq.is_overwrite_allowed("min")
     max_fixed = qdq.is_initialized("max") and not qdq.is_overwrite_allowed("max")
-    return min_fixed or max_fixed
+
+    # Currently, there is no way to fix scale in AIMET.
+    scale_fixed = False
+    # Symmetry is a constraint on zero_point, where
+    #   zero_point == 0                ... if signed
+    #   zero_point == 2^(bitwidth-1)   ... if unsigned
+    offset_fixed = qdq.symmetric
+
+    return min_fixed or max_fixed or scale_fixed or offset_fixed
 
 
 def _get_setting(qdq: QuantizeDequantize):
     """
     Return a tuple of settings that determine the encoding of qdq
     """
-    # TODO: Treat symmetry as a constraint, not as quantizer setting.
-    #
-    # Technically, symmetry is just a constraint on zero_point, where
-    #   zero_point == 0                ... if signed
-    #   zero_point == 2^(bitwidth-1)   ... if unsigned
-    #
-    # This should be properly handled by resolve_aimet_qdq_constraints.
-    # For example:
-    #
-    #     Before:
-    #                              ... ->
-    #                                    matmul
-    #         conv2d -> qdq1 ---> qdq2 ->
-    #                           [zp=128]
-    #
-    #     After:
-    #                              ... ->
-    #                                    matmul
-    #         conv2d -> qdq2 ---> qdq2 ->
-    #                 [zp=128]  [zp=128]
     return (
         qdq.shape,
         qdq.qmin,
         qdq.qmax,
         qdq.block_size,
         qdq.zero_point_shift,
-        qdq.symmetric,
     )
 
 
@@ -356,12 +348,119 @@ def _are_equal(qdq1_domain: "EncodingDomain", qdq2_domain: "EncodingDomain") -> 
     if _get_setting(qdq1) != _get_setting(qdq2):
         return False
 
-    return bool(
+    # qdq1 and qdq2 are set to the same encoding
+    if bool(
         (qdq1_encoding := qdq1.get_encodings())
         and (qdq2_encoding := qdq2.get_encodings())
         and torch.allclose(qdq1_encoding.scale, qdq2_encoding.scale)
         and torch.equal(qdq1_encoding.offset, qdq2_encoding.offset)
+    ):
+        return True
+
+    qdq1_is_fixed = _is_value_constrained(qdq1)
+    qdq2_is_fixed = _is_value_constrained(qdq2)
+
+    if qdq1_is_fixed != qdq2_is_fixed:
+        # Only one of qdq1 and qdq2 is constrained; not equal
+        return False
+
+    if qdq1_is_fixed and qdq2_is_fixed and not _are_equally_constrained(qdq1, qdq2):
+        # qdq1 and qdq2 are both partially constrained with different constraints; not equal
+        return False
+
+    qdq1_domain_input_providers: set[QuantizeDequantize | torch.fx.Node] = {
+        qdq_module
+        if (qdq_module := _get_aimet_qdq_module(input_provider))
+        else input_provider
+        for qdq1_domain_input_node in qdq1_domain.input_nodes
+        for input_provider in qdq1_domain_input_node.all_input_nodes
+    }
+    qdq2_domain_input_providers: set[QuantizeDequantize | torch.fx.Node] = {
+        qdq_module
+        if (qdq_module := _get_aimet_qdq_module(input_provider))
+        else input_provider
+        for qdq2_domain_input_node in qdq2_domain.input_nodes
+        for input_provider in qdq2_domain_input_node.all_input_nodes
+    }
+
+    # At this point, qdq1 and qdq2 are either
+    #   a) both unconstrained or
+    #   b) both partially constrained under the same constraint (e.g. min=0 or symmetric=True)
+    #
+    # In this case, qdq1 and qdq2 will get the same encoding if one of the following is true:
+    return (
+        # 1. qdq1 and qdq2 take inputs from the exactly same set of nodes
+        #
+        #            [symm]
+        #         +-> qdq1
+        #   qdq3 -+
+        #         +-> qdq2
+        #            [symm]
+        qdq1_domain_input_providers == qdq2_domain_input_providers
+        # 2. qdq1 is the only input provider of qdq2, or vice versa
+        #
+        #   qdq1 -> qdq2   or   qdq2 -> qdq1
+        #  [symm]  [symm]      [symm]  [symm]
+        or qdq2_domain_input_providers == {qdq1}
+        or qdq1_domain_input_providers == {qdq2}
     )
+
+
+def _are_equally_constrained(
+    qdq1: QuantizeDequantize, qdq2: QuantizeDequantize
+) -> bool:
+    # Encodings are only comparable if qdq1 and qdq2 have the same settings
+    if _get_setting(qdq1) != _get_setting(qdq2):
+        return False
+
+    if qdq1.symmetric != qdq2.symmetric:
+        return False
+
+    qdq1_fixed_min = (
+        qdq1.min
+        if qdq1.is_initialized("min") and not qdq1.is_overwrite_allowed("min")
+        else None
+    )
+    qdq2_fixed_min = (
+        qdq2.min
+        if qdq2.is_initialized("min") and not qdq2.is_overwrite_allowed("min")
+        else None
+    )
+
+    match qdq1_fixed_min, qdq2_fixed_min:
+        case None, None:
+            pass
+        case _, None:
+            return False
+        case None, _:
+            return False
+        case _, _:
+            if not torch.allclose(qdq1_fixed_min, qdq2_fixed_min):
+                return False
+
+    qdq1_fixed_max = (
+        qdq1.max
+        if qdq1.is_initialized("max") and not qdq1.is_overwrite_allowed("max")
+        else None
+    )
+    qdq2_fixed_max = (
+        qdq2.max
+        if qdq2.is_initialized("max") and not qdq2.is_overwrite_allowed("max")
+        else None
+    )
+
+    match qdq1_fixed_max, qdq2_fixed_max:
+        case None, None:
+            pass
+        case _, None:
+            return False
+        case None, _:
+            return False
+        case _, _:
+            if not torch.allclose(qdq1_fixed_max, qdq2_fixed_max):
+                return False
+
+    return True
 
 
 @dataclass(frozen=True)

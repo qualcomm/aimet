@@ -12,6 +12,10 @@ from aimet_torch.experimental.export.passes import (
     cleanup_duplicate_aimet_qdq_nodes,
     resolve_aimet_qdq_constraints,
 )
+from aimet_torch.experimental.export.passes.quantization import (
+    _are_equal,
+    EncodingDomain,
+)
 
 
 def make_qdq(
@@ -670,6 +674,44 @@ class TestResolveAimetQdqConstraints:
         _, _, qdq1_0, qdq2_0, _, qdq3_0, _, _ = gm.graph.nodes
         assert qdq1_0.target == qdq2_0.target == qdq3_0.target == "qdq2"
 
+        """
+        Given:
+          - qdq2 fixed
+          - All other constraints are same as above
+
+                               [symm]
+                            +-> qdq3 -> asin -> ...
+            conv2d -> qdq1 -+-> qdq2 -> asin -> ...
+                     [symm]    [symm]
+
+        Then:
+                               [symm]
+                            +-> qdq2 -> asin -> ...
+            conv2d -> qdq2 ---> qdq2 -> asin -> ...
+                     [symm]    [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
+                "qdq3": make_qdq(symmetric=True),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="conv2d", target="conv2d", inputs=["x"]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["conv2d"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                call_function(name="asin_0", target=torch.asin, inputs=["qdq2_0"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_0"]),
+                call_function(name="asin_1", target=torch.asin, inputs=["qdq3_0"]),
+                output(["asin_0", "asin_1"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq2_0, _, qdq3_0, _, _ = gm.graph.nodes
+        assert qdq1_0.target == qdq2_0.target == qdq3_0.target == "qdq2"
+
     def test_case_4b(self):
         """
         Given:
@@ -710,6 +752,47 @@ class TestResolveAimetQdqConstraints:
         )
         resolve_aimet_qdq_constraints(gm)
         _, _, qdq1_0, qdq3_0, _, qdq2_0, _, _ = gm.graph.nodes
+        assert qdq1_0.target == qdq3_0.target == "qdq1"
+        assert qdq2_0.target == "qdq2"
+
+        """
+        Given:
+          - qdq2 symmetric
+          - All other conditions are same as above
+
+                            +-> qdq3 -> softmax
+                            |
+            conv2d -> qdq1 -+-> qdq2
+                               [symm]
+
+        Then: Nothing changes
+
+                            +-> qdq1 -> softmax
+                            |
+            conv2d -> qdq1 -+-> qdq2
+                               [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
+                "qdq3": make_qdq(),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="conv2d", target="conv2d", inputs=["x"]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["conv2d"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_0"]),
+                call_function(
+                    name="softmax", target=torch.softmax, inputs=["qdq3_0", -1]
+                ),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                output(["softmax", "qdq2_0"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq3_0, _, qdq2_0, _ = gm.graph.nodes
         assert qdq1_0.target == qdq3_0.target == "qdq1"
         assert qdq2_0.target == "qdq2"
 
@@ -755,6 +838,46 @@ class TestResolveAimetQdqConstraints:
             qdq1_0.target == qdq2_2.target == qdq2_0.target == qdq2_1.target == "qdq2"
         )
 
+        """
+        Given:
+          - qdq2 symmetric & tied
+          - All other conditions are same as above
+
+                               [symm]
+                            +-> qdq2 -> relu -> ...
+            conv2d -> qdq2 -+-> qdq2 -> relu -> qdq2 -> ...
+                               [symm]          [symm]
+
+        Then:
+                               [symm]
+                            +-> qdq2 -> relu -> ...
+            conv2d -> qdq2 -+-> qdq2 -> relu -> qdq2 -> ...
+                     [symm]    [symm]          [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="conv2d", target="conv2d", inputs=["x"]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["conv2d"]),
+                call_module(name="qdq2_2", target="qdq2", inputs=["qdq1_0"]),
+                call_function(name="relu_0", target=torch.relu, inputs=["qdq2_2"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                call_function(name="relu_1", target=torch.relu, inputs=["qdq2_0"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["relu_1"]),
+                output(["relu_0", "qdq2_1"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq2_2, _, qdq2_0, _, qdq2_1, _ = gm.graph.nodes
+        assert (
+            qdq1_0.target == qdq2_2.target == qdq2_0.target == qdq2_1.target == "qdq2"
+        )
+
     def test_case_5b(self):
         """
         Given:
@@ -777,6 +900,48 @@ class TestResolveAimetQdqConstraints:
             modules={
                 "qdq1": make_qdq(),
                 "qdq2": make_qdq(fixed_range=(0.0, None)),
+                "qdq3": make_qdq(),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="conv2d", target="conv2d", inputs=["x"]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["conv2d"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_0"]),
+                call_function(
+                    name="softmax", target=torch.softmax, inputs=["qdq3_0", -1]
+                ),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                call_function(name="relu", target=torch.relu, inputs=["qdq2_0"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["relu"]),
+                output(["softmax", "qdq2_1"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq3_0, _, qdq2_0, _, qdq2_1, _ = gm.graph.nodes
+        assert qdq1_0.target == qdq3_0.target == "qdq1"
+        assert qdq2_0.target == qdq2_1.target == "qdq2"
+
+        """
+        Given:
+          - qdq2 symmetric & tied
+          - All other conditions are same as above
+
+                            +-> qdq3 -> softmax
+                            |
+            conv2d -> qdq1 -+-> qdq2 -> relu -> qdq2 -> ...
+                               [symm]          [symm]
+
+        Then:
+                            +-> qdq1 -> softmax
+                            |
+            conv2d -> qdq1 -+-> qdq2 -> relu -> qdq2 -> ...
+                               [symm]          [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
                 "qdq3": make_qdq(),
                 "conv2d": torch.nn.Conv2d(1, 1, 1),
             },
@@ -899,6 +1064,52 @@ class TestResolveAimetQdqConstraints:
         )
         assert qdq2_0.target == "qdq2"
 
+        """
+        Given:
+          - qdq2 symmetric
+          - All other conditions are same as above
+
+            qdq1 -+                   +-> qdq3 -> softmax
+                  +-> concat -> qdq1 -+-> qdq2 -> asin
+            qdq1 -+                      [symm]
+
+        Then: Nothing changes
+
+            qdq1 -+                   +-> qdq1 -> softmax
+                  +-> concat -> qdq1 -+-> qdq2 -> asin
+            qdq1 -+                      [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
+                "qdq3": make_qdq(),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["y"]),
+                call_function(
+                    name="concat", target=torch.cat, inputs=[["qdq1_0", "qdq1_1"]]
+                ),
+                call_module(name="qdq1_2", target="qdq1", inputs=["concat"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_2"]),
+                call_function(
+                    name="softmax", target=torch.softmax, inputs=["qdq3_0", -1]
+                ),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_2"]),
+                call_function(name="asin", target=torch.asin, inputs=["qdq2_0"]),
+                output(["softmax", "asin"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq1_1, _, qdq1_2, qdq3_0, _, qdq2_0, _, _ = gm.graph.nodes
+        assert (
+            qdq1_0.target == qdq1_1.target == qdq1_2.target == qdq3_0.target == "qdq1"
+        )
+        assert qdq2_0.target == "qdq2"
+
     def test_case_7a(self):
         """
         Given:
@@ -907,13 +1118,13 @@ class TestResolveAimetQdqConstraints:
           - All users of qdq1 are fixed to the same range as qdq2 (case 7a)
 
                                          [0, ?]
-            qdq1 -+                   +-> qdq3 -> relu
+            qdq1 -+                   +-> qdq2 -> relu
                   +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
             qdq1 -+                      [0, ?]          [0, ?]
 
         Then:
                                          [0, ?]
-            qdq2 -+                   +-> qdq2 -> relu -> ...
+            qdq2 -+                   +-> qdq2 -> relu
                   +-> concat -> qdq2 -+-> qdq2 -> relu -> qdq2
             qdq2 -+                      [0, ?]          [0, ?]
         """
@@ -921,6 +1132,58 @@ class TestResolveAimetQdqConstraints:
             modules={
                 "qdq1": make_qdq(),
                 "qdq2": make_qdq(fixed_range=(0.0, None)),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["y"]),
+                call_function(
+                    name="concat", target=torch.cat, inputs=[["qdq1_0", "qdq1_1"]]
+                ),
+                call_module(name="qdq1_2", target="qdq1", inputs=["concat"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_2"]),
+                call_function(name="relu_0", target=torch.relu, inputs=["qdq2_0"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["relu_0"]),
+                call_module(name="qdq2_2", target="qdq2", inputs=["qdq1_2"]),
+                call_function(name="relu_1", target=torch.relu, inputs=["qdq2_2"]),
+                output(["qdq2_1", "relu_1"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq1_1, _, qdq1_2, qdq2_0, _, qdq2_1, qdq2_2, _, _ = (
+            gm.graph.nodes
+        )
+        assert (
+            qdq1_0.target
+            == qdq1_1.target
+            == qdq1_2.target
+            == qdq2_0.target
+            == qdq2_1.target
+            == qdq2_2.target
+            == "qdq2"
+        )
+
+        """
+        Given:
+          - qdq2 symmetric & tied
+          - All other conditions are same as above
+
+                                         [symm]
+            qdq1 -+                   +-> qdq2 -> relu
+                  +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
+            qdq1 -+                      [symm]          [symm]
+
+        Then:
+                                         [symm]
+            qdq2 -+                   +-> qdq2 -> relu
+                  +-> concat -> qdq2 -+-> qdq2 -> relu -> qdq2
+            qdq2 -+                      [symm]          [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
             },
             nodes=[
                 placeholder("x"),
@@ -1004,6 +1267,55 @@ class TestResolveAimetQdqConstraints:
         )
         assert qdq2_0.target == qdq2_1.target == "qdq2"
 
+        """
+        Given:
+          - qdq2 symmetric & tied
+          - All other conditions are same as above
+
+            qdq1 -+                   +-> qdq3 -> softmax
+                  +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
+            qdq1 -+                      [symm]          [symm]
+
+        Then: Nothing changes
+
+            qdq1 -+                   +-> qdq1 -> softmax
+                  +-> concat -> qdq1 -+-> qdq2 -> relu -> qdq2
+            qdq1 -+                      [symm]          [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(),
+                "qdq2": make_qdq(symmetric=True),
+                "qdq3": make_qdq(),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["y"]),
+                call_function(
+                    name="concat", target=torch.cat, inputs=[["qdq1_0", "qdq1_1"]]
+                ),
+                call_module(name="qdq1_2", target="qdq1", inputs=["concat"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_2"]),
+                call_function(
+                    name="softmax", target=torch.softmax, inputs=["qdq3_0", -1]
+                ),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_2"]),
+                call_function(name="relu", target=torch.relu, inputs=["qdq2_0"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["relu"]),
+                output(["softmax", "qdq2_1"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq1_1, _, qdq1_2, qdq3_0, _, qdq2_0, _, qdq2_1, _ = (
+            gm.graph.nodes
+        )
+        assert (
+            qdq1_0.target == qdq1_1.target == qdq1_2.target == qdq3_0.target == "qdq1"
+        )
+        assert qdq2_0.target == qdq2_1.target == "qdq2"
+
     def test_case_8a(self):
         """
         Given: qdq1 fixed / qdq2 unconstrained (case 8)
@@ -1018,6 +1330,37 @@ class TestResolveAimetQdqConstraints:
         gm = build_graph_module(
             modules={
                 "qdq1": make_qdq(fixed_range=(0.0, 1.0)),
+                "qdq2": make_qdq(),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_function(name="softmax", target=torch.softmax, inputs=["x", -1]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["softmax"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                call_module(name="conv2d", target="conv2d", inputs=["qdq2_0"]),
+                output(["conv2d"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, qdq2_0, _, _ = gm.graph.nodes
+        assert qdq1_0.target == qdq2_0.target == "qdq1"
+
+        """
+        Given:
+          - qdq1 symmetric
+          - All other conditions are same as above
+
+            softmax -> qdq1 -> qdq2 -> conv
+                      [symm]
+
+        Then:
+            softmax -> qdq1 -> qdq2 -> conv
+                      [symm]  [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(symmetric=True),
                 "qdq2": make_qdq(),
                 "conv2d": torch.nn.Conv2d(1, 1, 1),
             },
@@ -1137,6 +1480,54 @@ class TestResolveAimetQdqConstraints:
         assert qdq1_0.target == "qdq1"
         assert qdq2_0.target == qdq2_1.target == qdq2_2.target == "qdq2"
 
+        """
+        Given:
+          - qdq1 and qdq3 symmetric, calibrated to different ranges
+          - All other conditions are same as above
+
+                        [symm]
+              softmax -> qdq1 -> qdq2 -+
+                                       +-> cat -> qdq2 -> ...
+               conv2d -> qdq3 -> qdq2 -+
+                        [symm]
+
+        Then: Nothing changes, since qdq1 and qdq3 have different encodings
+
+                        [symm]
+              softmax -> qdq1 -> qdq2 -+
+                                       +-> cat -> qdq2 -> ...
+               conv2d -> qdq3 -> qdq2 -+
+                        [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(symmetric=True),
+                "qdq2": make_qdq(),
+                "qdq3": make_qdq(symmetric=True),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_function(name="softmax", target=torch.softmax, inputs=["x", -1]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["softmax"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_0"]),
+                call_module(name="conv2d", target="conv2d", inputs=["y"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["conv2d"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["qdq3_0"]),
+                call_function(
+                    name="cat", target=torch.cat, inputs=[["qdq2_0", "qdq2_1"]]
+                ),
+                call_module(name="qdq2_2", target="qdq2", inputs=["cat"]),
+                output(["qdq2_2"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, _, qdq1_0, qdq2_0, _, qdq3_0, qdq2_1, _, qdq2_2, _ = gm.graph.nodes
+        assert qdq1_0.target == "qdq1"
+        assert qdq3_0.target == "qdq3"
+        assert qdq2_0.target == qdq2_1.target == qdq2_2.target == "qdq2"
+
     def test_case_10a(self):
         """
         Given: qdq1 tied & fixed / qdq2 unconstrained (case 10)
@@ -1145,12 +1536,44 @@ class TestResolveAimetQdqConstraints:
            [0, ?]          [0, ?]
 
         Then:
-            qdq1 -> relu -> qdq1 -> qdq2 -> conv
+            qdq1 -> relu -> qdq1 -> qdq1 -> conv
            [0, ?]          [0, ?]  [0, ?]
         """
         gm = build_graph_module(
             modules={
                 "qdq1": make_qdq(fixed_range=(0.0, None)),
+                "qdq2": make_qdq(),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_function(name="relu", target=torch.relu, inputs=["qdq1_0"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["relu"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_1"]),
+                call_module(name="conv2d", target="conv2d", inputs=["qdq2_0"]),
+                output(["conv2d"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, qdq1_0, _, qdq1_1, qdq2_0, _, _ = gm.graph.nodes
+        assert qdq1_0.target == qdq1_1.target == qdq2_0.target == "qdq1"
+
+        """
+        Given:
+          - qdq1 symmetric & tied
+          - All other conditions are same as above
+
+            qdq1 -> relu -> qdq1 -> qdq2 -> conv
+           [symm]          [symm]
+
+        Then:
+            qdq1 -> relu -> qdq1 -> qdq1 -> conv
+           [symm]          [symm]  [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(symmetric=True),
                 "qdq2": make_qdq(),
                 "conv2d": torch.nn.Conv2d(1, 1, 1),
             },
@@ -1299,6 +1722,57 @@ class TestResolveAimetQdqConstraints:
         assert qdq1_0.target == qdq1_1.target == "qdq1"
         assert qdq2_0.target == qdq2_1.target == qdq2_2.target == "qdq2"
 
+        """
+        Given:
+          - qdq1 and qdq3 symmetric & tied, calibrated to different ranges
+          - All other conditions are same as above
+
+             [symm]          [symm]
+              qdq1 -> relu -> qdq1 -> qdq2 -+
+                                            +-> cat -> qdq2 -> ...
+              qdq3 -> relu -> qdq3 -> qdq2 -+
+             [symm]          [symm]
+
+        Then: Nothing changes
+
+             [symm]          [symm]
+              qdq1 -> relu -> qdq1 -> qdq2 -+
+                                            +-> cat -> qdq2 -> ...
+              qdq3 -> relu -> qdq3 -> qdq2 -+
+             [symm]          [symm]
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(symmetric=True),
+                "qdq2": make_qdq(),
+                "qdq3": make_qdq(symmetric=True),
+                "conv2d": torch.nn.Conv2d(1, 1, 1),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_function(name="relu", target=torch.relu, inputs=["qdq1_0"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["relu"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_1"]),
+                call_module(name="conv2d", target="conv2d", inputs=["y"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["conv2d"]),
+                call_module(name="qdq2_1", target="qdq2", inputs=["qdq3_0"]),
+                call_function(
+                    name="cat", target=torch.cat, inputs=[["qdq2_0", "qdq2_1"]]
+                ),
+                call_module(name="qdq2_2", target="qdq2", inputs=["cat"]),
+                output(["qdq2_2"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        _, _, qdq1_0, _, qdq1_1, qdq2_0, _, qdq3_0, qdq2_1, _, qdq2_2, _ = (
+            gm.graph.nodes
+        )
+        assert qdq1_0.target == qdq1_1.target == "qdq1"
+        assert qdq3_0.target == "qdq3"
+        assert qdq2_0.target == qdq2_1.target == qdq2_2.target == "qdq2"
+
     def test_case_12(self):
         """
         Given: qdq1 fixed / qdq2 fixed (case 12)
@@ -1401,9 +1875,8 @@ class TestResolveAimetQdqConstraints:
               qdq1 -> relu -> qdq1 --> qdq2 -> relu -> qdq2
              [0, ?]          [0, ?]   [0, ?]          [0, ?]
 
-        Then: Nothing changes, since qdq1 and qdq2 are fixed to different ranges
-
-              qdq1 -> relu -> qdq1 --> qdq2 -> relu -> qdq2
+        Then:
+              qdq1 -> relu -> qdq1 --> qdq1 -> relu -> qdq1
              [0, ?]          [0, ?]   [0, ?]          [0, ?]
         """
         gm = build_graph_module(
@@ -1424,5 +1897,322 @@ class TestResolveAimetQdqConstraints:
         )
         resolve_aimet_qdq_constraints(gm)
         _, qdq1_0, _, qdq1_1, qdq2_0, _, qdq2_1, _ = gm.graph.nodes
-        assert qdq1_0.target == qdq1_1.target == "qdq1"
-        assert qdq2_0.target == qdq2_1.target == "qdq2"
+        assert (
+            qdq1_0.target == qdq1_1.target == qdq2_0.target == qdq2_1.target == "qdq1"
+        )
+
+    def test_case_16(self):
+        """
+        Given: qdq1 tied / qdq2-3 symmetirc / qdq4 unconstrained
+
+                             +-> qdq1 -> qdq2 [symmetric]
+              qdq1 -> split -+-> qdq1 -> qdq3 [symmetric]
+                             +-> qdq1 -> qdq4
+
+        Then: qdq4 should be merged to qdq1, but not qdq2 or qdq3
+
+                             +-> qdq1 -> qdq2 [symmetric]
+              qdq1 -> split -+-> qdq1 -> qdq3 [symmetric]
+                             +-> qdq1 -> qdq1
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(fixed_range=(0.0, 1.0)),
+                "qdq2": make_qdq(symmetric=True),
+                "qdq3": make_qdq(symmetric=True),
+                "qdq4": make_qdq(),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq1_0", target="qdq1", inputs=["x"]),
+                call_function(name="split", target=torch.split, inputs=["qdq1_0", 1]),
+                call_function(name="split_0", target=getitem, inputs=["split", 0]),
+                call_function(name="split_1", target=getitem, inputs=["split", 1]),
+                call_function(name="split_2", target=getitem, inputs=["split", 2]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["split_0"]),
+                call_module(name="qdq1_2", target="qdq1", inputs=["split_1"]),
+                call_module(name="qdq1_3", target="qdq1", inputs=["split_2"]),
+                call_module(name="qdq2_0", target="qdq2", inputs=["qdq1_1"]),
+                call_module(name="qdq3_0", target="qdq3", inputs=["qdq1_2"]),
+                call_module(name="qdq4_0", target="qdq4", inputs=["qdq1_3"]),
+                output(["qdq2_0", "qdq3_0", "qdq4_0"]),
+            ],
+        )
+        resolve_aimet_qdq_constraints(gm)
+        (
+            _,
+            qdq1_0,
+            _,
+            _,
+            _,
+            _,
+            qdq1_1,
+            qdq1_2,
+            qdq1_3,
+            qdq2_0,
+            qdq3_0,
+            qdq4_0,
+            _,
+        ) = gm.graph.nodes
+        assert (
+            qdq1_0.target == qdq1_1.target == qdq1_2.target == qdq1_3.target == "qdq1"
+        )
+        assert qdq2_0.target == "qdq2"
+        assert qdq3_0.target == "qdq3"
+        assert qdq4_0.target == "qdq1"
+
+
+class TestEncodingDomainEquality:
+    def test_fully_constrained_qdq_domains(self):
+        """
+        Given:
+                  [0, 1]
+               +-> qdq1
+            x -+
+               +-> qdq2
+                  [0, 1]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(fixed_range=(0.0, 1.0)),
+                "qdq2": make_qdq(fixed_range=(0.0, 1.0)),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq1", target="qdq1", inputs=["x"]),
+                call_module(name="qdq2", target="qdq2", inputs=["x"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        _, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+                [0, 1]
+            x -> qdq1
+            y -> qdq2
+                [0, 1]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(fixed_range=(0.0, 1.0)),
+                "qdq2": make_qdq(fixed_range=(0.0, 1.0)),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1", target="qdq1", inputs=["x"]),
+                call_module(name="qdq2", target="qdq2", inputs=["y"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        _, _, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+                     [0, 1]
+            conv2d -> qdq1
+            conv2d -> qdq2
+                     [0, 1]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(fixed_range=(0.0, 1.0)),
+                "qdq2": make_qdq(fixed_range=(0.0, 1.0)),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("w"),
+                call_function(name="conv2d_0", target=F.conv2d, inputs=["x", "w"]),
+                call_function(name="conv2d_1", target=F.conv2d, inputs=["x", "w"]),
+                call_module(name="qdq1", target="qdq1", inputs=["conv2d_0"]),
+                call_module(name="qdq2", target="qdq2", inputs=["conv2d_1"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        *_, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+    @pytest.mark.parametrize(
+        "constraint",
+        [{}, {"fixed_range": (0.0, None)}, {"symmetric": True}],
+        ids=["unconstrained", "partially_fixed_range", "symmetric"],
+    )
+    def test_partially_constrained_qdq_domains(self, constraint):
+        """
+        Given:
+                  [0, ?]
+               +-> qdq1
+            x -+
+               +-> qdq2
+                  [0, ?]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq1", target="qdq1", inputs=["x"]),
+                call_module(name="qdq2", target="qdq2", inputs=["x"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        _, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+                [0, ?]
+            x -> qdq1
+            y -> qdq2
+                [0, ?]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns False
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("y"),
+                call_module(name="qdq1", target="qdq1", inputs=["x"]),
+                call_module(name="qdq2", target="qdq2", inputs=["y"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        _, _, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert not _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+                     [0, ?]
+            conv2d -> qdq1
+            conv2d -> qdq2
+                     [0, ?]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns False
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                placeholder("w"),
+                call_function(name="conv2d_0", target=F.conv2d, inputs=["x", "w"]),
+                call_function(name="conv2d_1", target=F.conv2d, inputs=["x", "w"]),
+                call_module(name="qdq1", target="qdq1", inputs=["conv2d_0"]),
+                call_module(name="qdq2", target="qdq2", inputs=["conv2d_1"]),
+                output(["qdq1", "qdq2"]),
+            ],
+        )
+        *_, qdq1_node, qdq2_node, _ = gm.graph.nodes
+        qdq1_domain = EncodingDomain.from_qdq_nodes({qdq1_node})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({qdq2_node})
+        assert not _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+             qdq1 -> qdq2
+            [0, ?]  [0, ?]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq1", target="qdq1", inputs=["x"]),
+                call_module(name="qdq2", target="qdq2", inputs=["qdq1"]),
+                output(["qdq2"]),
+            ],
+        )
+        nodes = {node.name: node for node in gm.graph.nodes}
+        qdq1_domain = EncodingDomain.from_qdq_nodes({nodes["qdq1"]})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({nodes["qdq2"]})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+             qdq2 -> qdq1
+            [0, ?]  [0, ?]
+
+        Then: _are_equal(qdq1_domain, qdq2_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                call_module(name="qdq2", target="qdq2", inputs=["x"]),
+                call_module(name="qdq1", target="qdq1", inputs=["qdq2"]),
+                output(["qdq1"]),
+            ],
+        )
+        nodes = {node.name: node for node in gm.graph.nodes}
+        qdq1_domain = EncodingDomain.from_qdq_nodes({nodes["qdq1"]})
+        qdq2_domain = EncodingDomain.from_qdq_nodes({nodes["qdq2"]})
+        assert _are_equal(qdq1_domain, qdq2_domain)
+
+        """
+        Given:
+                            [0, ?]
+                 +-> qdq1 -> qdq2
+          split -+
+                 +-> qdq1 -> qdq3
+                            [0, ?]
+
+        Then: _are_equal(qdq2_domain, qdq3_domain) returns True
+        """
+        gm = build_graph_module(
+            modules={
+                "qdq1": make_qdq(**constraint),
+                "qdq2": make_qdq(**constraint),
+                "qdq3": make_qdq(**constraint),
+            },
+            nodes=[
+                placeholder("x"),
+                call_function(name="split", target=torch.split, inputs=["x", 1]),
+                call_function(name="getitem_0", target=getitem, inputs=["split", 0]),
+                call_function(name="getitem_1", target=getitem, inputs=["split", 1]),
+                call_module(name="qdq1_0", target="qdq1", inputs=["getitem_0"]),
+                call_module(name="qdq1_1", target="qdq1", inputs=["getitem_1"]),
+                call_module(name="qdq2", target="qdq2", inputs=["qdq1_0"]),
+                call_module(name="qdq3", target="qdq3", inputs=["qdq1_1"]),
+                output(["qdq2", "qdq3"]),
+            ],
+        )
+        nodes = {node.name: node for node in gm.graph.nodes}
+        qdq2_domain = EncodingDomain.from_qdq_nodes({nodes["qdq2"]})
+        qdq3_domain = EncodingDomain.from_qdq_nodes({nodes["qdq3"]})
+        assert _are_equal(qdq2_domain, qdq3_domain)
