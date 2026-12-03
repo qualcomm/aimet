@@ -2,21 +2,18 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 # pylint: disable=protected-access
-import operator
+from aimet_torch.common.utils import AimetLogger
 from contextlib import ExitStack, contextmanager
 from typing import Optional, Callable
 import torch
-from torch._C import _fx_map_arg
 from torch.export.graph_signature import TensorArgument
 from torch.export import ExportedProgram
 from aimet_torch.quantization.affine import QuantizeDequantize, AffineEncoding
 from aimet_torch.experimental.export.export import _post_process
 from aimet_torch.experimental.export._utils import (
-    _is_grid_preserving_op,
     _remove_dangling_nodes,
     _eval_node,
     _insert_placeholder,
-    _is_multi_output_op,
     _refresh_output_specs,
     _refresh_output_specs_ctx,
     _is_torch_ao_qdq_node,
@@ -25,6 +22,9 @@ from aimet_torch.experimental.export._utils import (
 )
 from aimet_torch.experimental.export.qnn import _qnn_decompositions
 from aimet_torch.experimental.backends import BackendDescription
+
+
+logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.Quant)
 
 
 class AIMETExportedProgram(ExportedProgram):
@@ -55,6 +55,8 @@ class AIMETExportedProgram(ExportedProgram):
                                    V
                                  (...)
     """
+
+    backend_description: Optional[BackendDescription]
 
     @classmethod
     def from_exported_program(cls, ep: ExportedProgram) -> "AIMETExportedProgram":
@@ -103,80 +105,78 @@ class AIMETExportedProgram(ExportedProgram):
 
         new_ep = cls.__new__(cls)  # pylint: disable=no-value-for-parameter
         new_ep.__dict__ = ep.__dict__
+        new_ep.backend_description = None
         return new_ep
 
-    @contextmanager
-    def compute_encodings(
+    def configure(
         self,
-        param_bw: int,
-        activation_bw: int,
-        target_backend: str | None = None,
-    ):
+        qtzn_profile: str | dict[str, list[str]],
+        target_backends: str | set[str] = "htp_v69",
+    ) -> "AIMETExportedProgram":
         """
-        Add missing output quantizers and compute encodings.
+        Configure AIMETExportedProgram for quantization with the given
+        quantization profile and target backends.
+        This method modifies the graph in-place.
 
         Args:
-            param_bw: Bitwidth for weight quantization
-            activation_bw: Bitwidth for activation quantization
-            target_backends: Target backend(s) for the quantized model.
-                The model will be configured for the specified backend(s).
+            qtzn_profile: Quantization profile, which can be either:
+
+                1. Name of a predefined quantization profile
+                   e.g. "w4a16", "w8a16", ...
+
+                2. Mapping from op types to desired kernel tags
+                   e.g. {
+                     "aten::linear": ["w4a16"],
+                     "*":            ["w16a16", "a16"],
+                   }
+
+            target_backends: Target backends for the quantized model.
+                The model will be configured to be portable across all specified backends.
 
         Example:
-
-            >>> # *Partially* quantized aten graph
-            >>> ep = aimet_torch.experimental.export.export(sim.model, (dummy_input,))
-            >>> torch.export.save(ep, "partially_quantized_model.pt2")
-            >>> # Add missing quantizers and compute encodings
-            >>> with ep.compute_encodings(param_bw=8, activation_bw=16):
-            ...     for inp in calibration_dataloader:
-            ...         ep.module()(inp)
-            ...
-            >>> # *Fully* quantized aten graph
-            >>> torch.export.save(ep, "fully_quantized_model.pt2")
+            >>> ep.configure("w4a16", target_backends="htp_v69")
         """
-        # Step 1. Add missing quantizers
+        if isinstance(target_backends, str):
+            target_backends = {target_backends}
+
+        target_backends = set(target_backends)
+
+        if target_backends != {"htp_v69"}:
+            raise NotImplementedError(
+                "Currently only 'htp_v69' backend is supported. "
+                f"Got {sorted(target_backends)}"
+            )
+
         # Add QuantizeDequantize module after
-        # every floating-point op doesn't have quantized outputs.
-        if target_backend:
-            backend_description = BackendDescription.from_backend_id(target_backend)
-            with _refresh_output_specs_ctx(self):
-                backend_description.configure(
-                    self.graph_module, param_bw, activation_bw
-                )
-        else:
-            # If target backend is not specified, fall back to legacy behavior
-            # This is only to keep CI happy. In the future, we will require target backend to be specified.
-            self._add_missing_quantizers(param_bw, activation_bw)
+        # every floating-point op whose output isn't already quantized.
+        self.backend_description = BackendDescription.from_backend_id(
+            target_backends.pop()
+        )
+        with _refresh_output_specs_ctx(self):
+            self.backend_description.configure(self.graph_module, qtzn_profile)
 
-        # Step 2. Enter compute_encodings mode and yield control back to user to
-        # calibrate encodings of the newly added quantizers. While the control
-        # flow is yielded, the user is expected to run forward passes with
-        # calibration dataset
-        with self._compute_encodings():
-            yield
-
+        # TODO: Replace the following logging with more detailed diagnostics
         newly_added_qtzrs = [
             node.name
             for node in self.graph_module.graph.nodes
             if _is_aimet_qdq_node(node)
         ]
 
-        # Step 3. Inline QuantizeDequantize modules into torch.ao Q/DQ operators
-        # (torch.ops.quantized_decomposed.(de)quantize_per_*)
-        self._inline_qdq()
-
-        # Step 4. Post-processing
-        _post_process(self)
-        self._fold_param_qantizers()
-        _remove_dangling_nodes(self)
-
-        print(
-            "Added and calibrated encodings for the following missing quantizers:"
-            f"\n{newly_added_qtzrs}"
+        logger.info(
+            "Added and calibrated encodings for the following missing quantizers: %s",
+            newly_added_qtzrs,
         )
 
+        return self
+
     @contextmanager
-    def _compute_encodings(self):
+    def compute_encodings(self):
+        """
+        Observe input/output of each quantized node and
+        compute quantization encoding based on the observed statistics.
+        While the control flow is yielded to the user,
+        the user is expected to run forward passes with calibration dataset
+        """
         # Quantizers that take static inputs (e.g. weight, bias)
         static_quantizers: dict[QuantizeDequantize, list[torch.Tensor]] = {}
         # Quantizers that take dynamic inputs (e.g. activation)
@@ -219,99 +219,20 @@ class AIMETExportedProgram(ExportedProgram):
                 stack.enter_context(qdq._compute_encodings(passthrough=True))
             yield
 
-    @_refresh_output_specs
-    def _add_missing_quantizers(self, param_bw: int, activation_bw: int):
-        graph_module = self.graph_module
-        graph = graph_module.graph
+    def finalize(self) -> "AIMETExportedProgram":
+        """
+        Finalize AIMETExportedProgram for export, inlining QuantizeDequantize.
+        This method modifies the graph in-place.
+        """
+        # Inline QuantizeDequantize modules into torch.ao Q/DQ operators
+        # (torch.ops.quantized_decomposed.(de)quantize_per_*)
+        self._inline_qdq()
 
-        def replace(args, old: torch.fx.Node, new: torch.fx.Node):
-            return _fx_map_arg(args, lambda arg: new if arg is old else arg)
-
-        for node in graph.nodes:
-            # Exclude multi-output ops which returns tuple of tensors.
-            # QDQ for each output will be attached to the the succeeding getitem node
-            #
-            #                                      ┌─ getitem -> y0 -> QDQ
-            # ... -> QDQ -> split -> (y0, y1, y2) ─┼─ getitem -> y1 -> QDQ
-            #                                      └─ getitem -> y2 -> QDQ
-            if _is_multi_output_op(node):
-                continue
-
-            # getitem output will inherit the previous node's input encoding
-            # if the previous node is a grid-preserving op (aka data movement op)
-            if node.target is operator.getitem and _is_grid_preserving_op(
-                node.all_input_nodes[0]
-            ):
-                continue
-
-            # Exclude grid-preserving ops (aka data movement ops) if its input is already quantized.
-            # This is to avoid redundant quantize-dequantize pairs around data movement ops.
-            if _is_grid_preserving_op(node) and node.target.overloadpacket not in (
-                torch.ops.aten.relu,
-                torch.ops.aten.relu_,
-            ):
-                continue
-
-            # Nodes followed by relu will inherit output encoding from relu
-            if all(
-                isinstance(user.target, torch._ops.OpOverload)
-                and user.target.overloadpacket
-                in (torch.ops.aten.relu, torch.ops.aten.relu_)
-                for user in node.users
-            ):
-                continue
-
-            val = node.meta.get("val", None)
-
-            # Exclude non-tensors from quantization
-            if not isinstance(val, torch.Tensor):
-                continue
-
-            # Exclude non-floating point tensors from quantization
-            if not val.dtype.is_floating_point:
-                continue
-
-            if _is_aimet_qdq_node(node):
-                continue
-
-            if _is_torch_ao_qdq_node(node):
-                continue
-
-            if all(_is_torch_ao_qdq_node(user) for user in node.users):
-                continue
-
-            if self._is_static_tensor(node):
-                # TODO: Skip bias encoding calibration and derive it analytically
-                #       from weight and activation encodings
-                if _is_bias(node):  # bias
-                    bitwidth = 32
-                    symmetric = True
-                else:  # weight
-                    bitwidth = param_bw
-                    symmetric = True
-            else:  # activation
-                bitwidth = activation_bw
-                symmetric = False
-
-            output_qdq = QuantizeDequantize((), bitwidth=bitwidth, symmetric=symmetric)
-            output_qdq.to(node.meta["val"].device)
-            graph_module.add_module(f"{node.name}_qdq", output_qdq)
-
-            with graph.inserting_after(node):
-                output_qdq_node = graph.call_module(f"{node.name}_qdq", args=(node,))
-
-            for user in list(node.users):
-                if user is output_qdq_node:
-                    continue
-
-                if _is_torch_ao_qdq_node(user):
-                    continue
-
-                user.args = replace(user.args, old=node, new=output_qdq_node)
-                user.kwargs = replace(user.kwargs, old=node, new=output_qdq_node)
-
-        # Recompile the graph
-        graph_module.recompile()
+        # Post-processing
+        _post_process(self)
+        self._fold_param_qantizers()
+        _remove_dangling_nodes(self)
+        return self
 
     @torch.no_grad()
     @_refresh_output_specs
@@ -503,7 +424,3 @@ class AIMETExportedProgram(ExportedProgram):
             consumers=[dq],
         )
         q.replace_all_uses_with(Wq_placeholder)
-
-
-def _is_bias(node: torch.fx.Node) -> bool:
-    return node.name.endswith("bias")  # TODO

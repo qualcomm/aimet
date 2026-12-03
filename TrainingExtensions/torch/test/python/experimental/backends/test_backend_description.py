@@ -268,8 +268,12 @@ def test_fully_quantized(tmp_path, module, example_inputs, w8a16_op_schemas):
     """
     ep = torch.export.export(module, example_inputs)
     ep = AIMETExportedProgram.from_exported_program(ep)
+    ep.configure(
+        qtzn_profile={"*": ["w8a16", "a16", "a16xa8"]},
+        target_backends="htp_v69",
+    )
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         outputs = ep.module()(*example_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -277,6 +281,8 @@ def test_fully_quantized(tmp_path, module, example_inputs, w8a16_op_schemas):
 
         for output in outputs:
             assert not output.isnan().any()
+
+    ep.finalize()
 
     # Make sure ExportedProgram object can be saved and loaded correctly
     torch.export.save(ep, tmp_path / "ep.pt2")
@@ -429,10 +435,12 @@ def test_skip_already_quantized_input():
     example_inputs = (torch.randn(1, 3, 10, 10),)
 
     ep = torch.export.export(module, example_inputs)
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         ep.module()(*example_inputs)
+
+    ep.finalize()
 
     (conv,) = [n for n in ep.graph.nodes if n.target == torch.ops.aten.conv2d.default]
 

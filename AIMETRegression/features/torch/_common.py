@@ -576,12 +576,9 @@ def run_static_aten_calibration(
         ],
     )
     ep = AIMETExportedProgram.from_exported_program(ep)
+    ep.configure(f"w{param_bw}a{activation_bw}", "htp_v69")
 
-    with ep.compute_encodings(
-        param_bw=param_bw,
-        activation_bw=activation_bw,
-        target_backend="htp_v69",
-    ):
+    with ep.compute_encodings():
         calibration_callback(ep.module())
 
-    return ep
+    return ep.finalize()

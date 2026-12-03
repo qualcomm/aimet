@@ -149,11 +149,15 @@ def test_qnn_ir_alignment(tmp_path: Path, op: torch._ops.OpOverload):
     for out_, expected_ in zip(tree_iter(out), tree_iter(expected)):
         assert torch.allclose(out_, expected_, rtol=1e-3)
 
-    with ep.compute_encodings(param_bw=8, activation_bw=8, target_backend="htp_v69"):
+    ep.configure("w8a8", "htp_v69")
+
+    with ep.compute_encodings():
         out = ep.module()(*args, **kwargs)
 
     for out_ in tree_iter(out):
         assert not out_.isnan().any()
+
+    ep.finalize()
 
     torch.export.save(ep, tmp_path / f"{op.__name__}.pt2")
 

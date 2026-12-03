@@ -5,6 +5,7 @@
 import itertools
 from functools import lru_cache
 from dataclasses import dataclass
+from typing import Callable
 from pathlib import Path
 import yaml
 import torch
@@ -398,43 +399,29 @@ class BackendDescription:
     def configure(
         self,
         graph_module: torch.fx.GraphModule,
-        weight_bw: int,
-        activation_bw: int,
+        qtzn_profile: str | dict[str, list[str]],
     ):
         """
         Configure graph module for quantization according to the backend description.
+
+        Args:
+            graph_module: The graph module to be configured.
+            qtzn_profile: Quantization profile, which can be either:
+
+                1. Name of a predefined quantization profile
+                   e.g. "w8a8", "w8a16", "w16a16", ...
+
+                2. Mapping from op types to desired kernel tags
+                   e.g. {
+                     "aten::linear": ["w8a16"],
+                     "*":            ["w16a16", "a16"],
+                   }
+
+            target_backends: Target backends for the quantized model.
+                The model will be configured to be portable across all specified backends.
         """
-        match (weight_bw, activation_bw):
-            case (4, 16):
-                qtzn_profile = {
-                    # If w4a16 kernel doesn't exist, fallback to w16a16 or w8a16
-                    "*": ["w4a16", "w16a16", "w8a16", "a16"],
-                    "aten::mm": ["a16xa16", "a16xa8"],
-                    "aten::bmm": ["a16xa16", "a16xa8"],
-                }
-            case (8, 8):
-                qtzn_profile = {
-                    "*": ["w8a8", "a8"],
-                    "aten::mm": ["a8xa8"],
-                    "aten::bmm": ["a8xa8"],
-                }
-            case (8, 16):
-                qtzn_profile = {
-                    "*": ["w8a16", "a16"],
-                    "aten::mm": ["a16xa16", "a16xa8"],
-                    "aten::bmm": ["a16xa16", "a16xa8"],
-                }
-            case (16, 16):
-                # If w16a16 kernel doesn't exist, fallback to w8a16
-                qtzn_profile = {
-                    "*": ["w16a16", "w8a16", "a16"],
-                    "aten::mm": ["a16xa16", "a16xa8"],
-                    "aten::bmm": ["a16xa16", "a16xa8"],
-                }
-            case _:
-                raise NotImplementedError(
-                    f"Quantization profile for weight_bw={weight_bw}, activation_bw={activation_bw} is not implemented."
-                )
+        if isinstance(qtzn_profile, str):
+            qtzn_profile = get_qtzn_profile(qtzn_profile)
 
         matched_schemas: dict[torch.fx.Node, OpSchema] = {}
         op_not_found: set[torch._ops.OpOverload | str] = set()
@@ -510,3 +497,72 @@ def _as_tuple_of_nodes(arg: torch.fx.node.Argument) -> tuple[torch.fx.Node, ...]
     ):
         return tuple(arg)
     return None
+
+
+_qtzn_profile_registry: dict[str, Callable[[], dict[str, list[str]]]] = {}
+
+
+def register_qtzn_profile(name: str):
+    """
+    Decorator to register quantization profile.
+
+    Args:
+        name (str): Name of the quantization profile.
+    """
+
+    def decorator(func: Callable[[], dict[str, list[str]]]):
+        if name in _qtzn_profile_registry:
+            raise ValueError(f"Quantization profile '{name}' is already registered.")
+        _qtzn_profile_registry[name] = func
+        return func
+
+    return decorator
+
+
+def get_qtzn_profile(name: str) -> dict[str, list[str]]:
+    """
+    Get quantization profile by name.
+
+    Args:
+        name (str): Name of the quantization profile.
+
+    Returns:
+        dict[str, list[str]]: Quantization profile.
+    """
+    if name not in _qtzn_profile_registry:
+        raise ValueError(f"Quantization profile '{name}' is not registered.")
+    return _qtzn_profile_registry[name]()
+
+
+@register_qtzn_profile("w8a8")
+def w8a8():
+    return {
+        "*": ["w8a8", "a8", "a8xa8"],
+    }
+
+
+@register_qtzn_profile("w8a16")
+def w8a16():
+    return {
+        "aten::conv1d": ["w8a16"],
+        "aten::conv2d": ["w8a16"],
+        "aten::conv3d": ["w8a16"],
+        "aten::conv_transpose1d": ["w8a16"],
+        "aten::conv_transpose2d": ["w8a16"],
+        "aten::conv_transpose3d": ["w8a16"],
+        "aten::linear": ["w8a16"],
+        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        "aten::mm": ["a16xa16", "a16xa8"],
+        "aten::bmm": ["a16xa16", "a16xa8"],
+        "*": ["w16a16", "a16"],
+    }
+
+
+@register_qtzn_profile("w16a16")
+def w16a16():
+    return {
+        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        "aten::mm": ["a16xa16", "a16xa8"],
+        "aten::bmm": ["a16xa16", "a16xa8"],
+        "*": ["w16a16", "a16"],
+    }

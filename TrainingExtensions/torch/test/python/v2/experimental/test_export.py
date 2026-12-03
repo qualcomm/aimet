@@ -343,10 +343,12 @@ def test_compute_encodings(tmp_path: Path, device: str):
     torch.export.save(ep, tmp_path / "model.pt2")
     ep = torch.export.load(tmp_path / "model.pt2")
 
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         output = ep.module()(*example_inputs)
+
+    ep.finalize()
 
     for node in ep.graph.nodes:
         if _is_torch_ao_qdq_node(node):
@@ -469,10 +471,12 @@ def test_multi_output_grid_preserving_ops(op: Callable[[torch.Tensor], Any]):
 
     model = MyModule()
     ep = aimet_torch.experimental.export.export(model, (x,))
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         _ = ep.module()(x)
+
+    ep.finalize()
 
     input_dq = next(
         dq
@@ -530,10 +534,12 @@ def test_compute_encodings_with_constant():
 
     _ = torch.export.export(sim.model, example_inputs)
     ep = aimet_torch.experimental.export.export(sim.model, example_inputs)
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         _ = ep.module()(*example_inputs)
+
+    ep.finalize()
 
     mul_node = next(
         node for node in ep.graph.nodes if node.target == torch.ops.aten.mul.Tensor
@@ -584,12 +590,14 @@ def test_dynamic_shape():
     for batch_size in [1, 3, 4]:
         _ = ep.module()(torch.randn(batch_size, 3, 32, 32))
 
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         # Should still work with different batch size
         for batch_size in [1, 3, 4]:
             _ = ep.module()(torch.randn(batch_size, 3, 32, 32))
+
+    ep.finalize()
 
     # Should still work with different batch size
     for batch_size in [1, 3, 4]:
@@ -631,9 +639,12 @@ def test_preserve_graph_signature():
     assert user_inputs[1].arg.name == "_"
     assert user_inputs[2].arg.name == "z"
 
-    ep = AIMETExportedProgram.from_exported_program(ep)
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+
+    with ep.compute_encodings():
         _ = ep.module()(x, _, z)
+
+    ep.finalize()
 
     assert user_inputs[0].arg.name == "x"
     assert user_inputs[1].arg.name == "_"
@@ -651,10 +662,12 @@ def test_compute_encodings_activation_passthrough():
     model = torch.nn.Linear(10, 10, bias=False)
     x = torch.randn(1, 10)
     ep = torch.export.export(model, (x,))
-    ep = AIMETExportedProgram.from_exported_program(ep)
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
 
-    with ep.compute_encodings(param_bw=8, activation_bw=16, target_backend="htp_v69"):
+    with ep.compute_encodings():
         out = ep.module()(x)
+
+    ep.finalize()
 
     weight_scale = ep.state_dict["p_weight_qdq_scale"].reshape(-1, 1)
     weight_qdq = quantize_dequantize(
