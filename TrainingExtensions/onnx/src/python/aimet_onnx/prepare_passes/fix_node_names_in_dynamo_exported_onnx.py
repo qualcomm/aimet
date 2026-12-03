@@ -28,6 +28,25 @@ def _parse_namespace(namespace: str):
     return pairs
 
 
+def _get_namespace(node: Union[onnx.NodeProto, onnx_ir.Node]) -> Optional[str]:
+    """Read the 'namespace' metadata_props entry, which only dynamo exports set."""
+    if isinstance(node.metadata_props, dict):
+        return node.metadata_props.get("namespace")
+    return next(
+        (prop.value for prop in node.metadata_props if prop.key == "namespace"),
+        None,
+    )
+
+
+def _has_torchscript_name(node: onnx.NodeProto) -> bool:
+    """Whether ``node`` is already named the way the torchscript exporter names nodes.
+
+    Torchscript names are rooted paths ('/features/features.0/conv1/Conv') and carry no
+    dynamo namespace metadata.
+    """
+    return node.name.startswith("/") and _get_namespace(node) is None
+
+
 def _get_name_from_metadata(node: Union[onnx.NodeProto, onnx_ir.Node]) -> Optional[str]:
     """Derive a torchscript-style node name from dynamo metadata_props.
 
@@ -36,14 +55,7 @@ def _get_name_from_metadata(node: Union[onnx.NodeProto, onnx_ir.Node]) -> Option
     convention where children are named '{parent_attr}.{index}' (e.g.,
     'features.0' instead of just '0'). This function reconstructs that pattern.
     """
-    if isinstance(node.metadata_props, dict):
-        namespace = node.metadata_props.get("namespace")
-    else:
-        namespace = next(
-            (prop.value for prop in node.metadata_props if prop.key == "namespace"),
-            None,
-        )
-
+    namespace = _get_namespace(node)
     if namespace is None:
         return None
 
@@ -128,14 +140,22 @@ def fix_node_names_pass(model: onnx.ModelProto) -> onnx.ModelProto:
     1. Parse 'namespace' metadata (set by dynamo exporter)
     2. Derive module path from weight initializer input names
     If neither works, the original node name is kept.
+
+    No-op if model already has torchscript naming.
     """
     initializer_names = {init.name for init in model.graph.initializer}
     graph_output_names = {o.name for o in model.graph.output}
-    seen: Dict[str, int] = {}
+    # Well-formed names are added up front to prevent collision
+    seen: Dict[str, int] = {
+        node.name: 0 for node in model.graph.node if _has_torchscript_name(node)
+    }
     # Maps old output tensor name -> new output tensor name
     output_rename_map: Dict[str, str] = {}
 
     for node in model.graph.node:
+        if _has_torchscript_name(node):
+            continue
+
         new_name = _get_name_from_metadata(node)
         if new_name is None:
             new_name = _get_name_from_initializers(node, initializer_names)

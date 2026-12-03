@@ -87,6 +87,12 @@ class SequentialModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _node_signatures(model):
+    return [
+        (node.name, list(node.input), list(node.output)) for node in model.graph.node
+    ]
+
+
 def _export_and_fix(torch_model, dummy_input, tmp_path, tag):
     torch_model.eval()
 
@@ -163,3 +169,26 @@ def test_fix_node_names_sequential(tmp_path):
         torch_model, dummy_input, tmp_path, "sequential"
     )
     _assert_ts_names_in_fixed(ts_model, fixed_model, "SequentialModel")
+
+
+@pytest.mark.parametrize("model_cls", [DummyModel, SequentialModel])
+def test_fix_node_names_leaves_torchscript_export_untouched(model_cls, tmp_path):
+    """Torchscript exports are already named by module path, so the pass must not rewrite them."""
+    torch_model = model_cls().eval()
+    path = str(tmp_path / "torchscript.onnx")
+    torch.onnx.export(torch_model, (torch.randn(1, 3, 8, 8),), path, dynamo=False)
+
+    before = _node_signatures(onnx.load(path))
+    assert _node_signatures(fix_node_names_pass(onnx.load(path))) == before
+
+
+@pytest.mark.skip_on_windows_amd64("Dynamo export fails on amd64")
+@pytest.mark.skip_on_windows_arm64("Dynamo export fails on arm64")
+def test_fix_node_names_is_idempotent(tmp_path):
+    """Nodes fixed by a first run keep their dynamo metadata, so a second run must agree."""
+    _, fixed_model = _export_and_fix(
+        SequentialModel(), torch.randn(1, 3, 8, 8), tmp_path, "idempotent"
+    )
+
+    before = _node_signatures(fixed_model)
+    assert _node_signatures(fix_node_names_pass(fixed_model)) == before
