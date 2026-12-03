@@ -365,8 +365,8 @@ def get_hf_model_patterns(model_type: str) -> HfModelPatterns:
     patterns = _HF_MODEL_PATTERNS.get(model_type)
     if patterns is None:
         raise ValueError(
-            f"Unsupported model_type '{model_type}'. Supported model types: "
-            f"{sorted(_HF_MODEL_PATTERNS)}."
+            f"model_type '{model_type}' is not supported for name-based topology matching. "
+            f"Supported model types for name-based matching: {sorted(_HF_MODEL_PATTERNS)}."
         )
     return patterns
 

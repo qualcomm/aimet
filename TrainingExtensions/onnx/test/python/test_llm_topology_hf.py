@@ -57,7 +57,7 @@ from aimet_onnx.prepare_passes.fix_node_names_in_dynamo_exported_onnx import (
 from aimet_onnx.graph_passes.fusions import fuse_supergroups
 from aimet_onnx.quantsim import QuantizationSimModel
 from aimet_onnx.utils import make_dummy_input
-from aimet_onnx.llm_topology import ir_analysis
+from aimet_onnx.llm_topology import get_supported_model_types, ir_analysis
 from aimet_onnx.llm_topology import topology as topology_module
 from aimet_onnx.llm_topology.topology import (
     ACTIVE_NORM_MODEL_TYPES,
@@ -217,11 +217,21 @@ class TestModulePathOf:
         assert module_path_of(node) == "model.layers.0.input_layernorm"
 
 
-def test_unknown_model_type_lists_supported():
+def test_unknown_model_type_lists_every_supported_type():
+    """The up-front check lists both analyses' model types, and needs no graph."""
+    supported = get_supported_model_types()
+    assert supported >= {*_HF_MODELS, *_HF_VLMS, *ACTIVE_NORM_MODEL_TYPES}
     with pytest.raises(ValueError, match="Unsupported model_type 'gpt2'") as exc:
-        get_hf_model_patterns("gpt2")
-    for model_type in (*_HF_MODELS, *_HF_VLMS):
+        analyze_llm_topology(onnx.ModelProto(), "gpt2")
+    for model_type in supported:
         assert model_type in str(exc.value)
+
+
+def test_model_type_analyzed_by_active_norms_has_no_name_table():
+    with pytest.raises(
+        ValueError, match="'mistral' is not supported for name-based topology matching"
+    ):
+        get_hf_model_patterns("mistral")
 
 
 class TestHfModelPatternsConstruction:
@@ -1243,11 +1253,6 @@ class TestAnalyzeLlmTopology:
         )
 
         assert _analyze_llm_topology_by_name(prefused, model_type) == topology
-
-    def test_unknown_model_type(self, hf_onnx):
-        _, _, onnx_model = hf_onnx
-        with pytest.raises(ValueError, match="Unsupported model_type 'gpt2'"):
-            analyze_llm_topology(onnx_model, "gpt2")
 
 
 def _swap_node_names(onnx_model, first, second):

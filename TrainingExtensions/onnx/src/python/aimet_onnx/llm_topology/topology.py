@@ -36,7 +36,7 @@ back the same structure carrying ``onnx_ir.Node`` / ``onnx_ir.Value`` handles.
 """
 
 import re
-from typing import Dict, Iterable, List, Optional, Pattern, Tuple
+from typing import Dict, Iterable, List, Optional, Pattern, Set, Tuple
 
 import onnx_ir
 
@@ -50,6 +50,7 @@ from aimet_onnx.llm_topology.block_boundaries import (
     headless_block_end,
 )
 from aimet_onnx.llm_topology.hf_patterns import (
+    _HF_MODEL_PATTERNS,
     BlockMatch,
     NamedLayerMatch,
     get_hf_model_patterns,
@@ -118,6 +119,11 @@ ACTIVE_NORM_MODEL_TYPES = frozenset(
         "qwen3_vl_text",
     }
 )
+
+
+def get_supported_model_types() -> Set[str]:
+    """Return every HF ``model_type`` :func:`analyze_llm_topology` accepts."""
+    return {*ACTIVE_NORM_MODEL_TYPES, *_HF_MODEL_PATTERNS}
 
 
 def get_llm_topology(
@@ -378,9 +384,10 @@ def analyze_llm_topology(
         go through
         :func:`~aimet_onnx.prepare_passes.fix_node_names_in_dynamo_exported_onnx.fix_node_names_pass`.
     :param model_type: HuggingFace ``PretrainedConfig.model_type`` of the model,
-        e.g. ``"llama"``. For a VLM, that of its top-level config (e.g.
-        ``"qwen3_vl"``); the name tables of VLM backbones not analyzed by active
-        norms are keyed by the text config's instead (e.g. ``"qwen2_5_vl_text"``).
+        e.g. ``"llama"``. Must be one of :func:`get_supported_model_types`. For a VLM,
+        that of its top-level config (e.g. ``"qwen3_vl"``); the name tables of VLM
+        backbones not analyzed by active norms are keyed by the text config's
+        instead (e.g. ``"qwen2_5_vl_text"``).
     :param ir_model: Pre-built *analysis* IR for ``model`` — as returned by
         :func:`~.ir_analysis.build_analysis_ir`, i.e. quantizer-stripped and
         RMSNorm-fused. Built here when ``None``. Pass one only to avoid a second
@@ -393,6 +400,13 @@ def analyze_llm_topology(
         the named layers disagree with the graph, or if the decoder blocks cannot
         be found by active norms.
     """
+    supported = get_supported_model_types()
+    if model_type not in supported:
+        raise ValueError(
+            f"Unsupported model_type '{model_type}'. Supported model types: "
+            f"{sorted(supported)}."
+        )
+
     if model_type in ACTIVE_NORM_MODEL_TYPES:
         topology = analyze_llm_topology_by_norm_count(model, ir_model=ir_model)
         method = "by active norms"
@@ -1001,4 +1015,5 @@ __all__ = [
     "analyze_llm_topology",
     "analyze_llm_topology_by_norm_count",
     "get_llm_topology",
+    "get_supported_model_types",
 ]

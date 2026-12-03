@@ -21,12 +21,16 @@ model you intend to mutate, not the analysis IR — see :mod:`~.ir_adapter`.
 
 from aimet_onnx.llm_topology.block_boundaries import get_decoder_block_boundaries
 from aimet_onnx.llm_topology.ir_adapter import resolve_topology
-from aimet_onnx.llm_topology.topology import analyze_llm_topology
+from aimet_onnx.llm_topology.topology import (
+    analyze_llm_topology,
+    get_supported_model_types,
+)
 from aimet_onnx.llm_topology.topology_types import LlmTopology
 
 __all__ = [
     "LlmTopology",
     "analyze_llm_topology",
     "get_decoder_block_boundaries",
+    "get_supported_model_types",
     "resolve_topology",
 ]
