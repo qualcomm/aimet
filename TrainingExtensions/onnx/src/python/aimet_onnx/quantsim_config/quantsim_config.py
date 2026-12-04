@@ -12,7 +12,6 @@ import numpy as np
 import onnx
 import onnx_ir
 from packaging import version
-from onnxruntime.quantization.onnx_quantizer import ONNXModel
 
 from aimet_onnx.common.defs import QuantizationDataType, qtype
 from aimet_onnx.common.graph_searcher import (
@@ -38,10 +37,7 @@ from aimet_onnx.common.quantsim_config.quantsim_config import (
     reformat_supported_kernels,
 )
 from aimet_onnx.common.utils import AimetLogger
-from aimet_onnx.common.onnx._utils import (
-    _is_grid_preserving_op,
-    _iterate_graph_nodes_recursive,
-)
+from aimet_onnx.common.onnx._utils import _is_grid_preserving_op
 from aimet_onnx.meta.connectedgraph import ConnectedGraph, CONSTANT_TYPE
 from aimet_onnx.qc_quantize_op import OpMode, QcQuantizeOp
 from aimet_onnx.graph_passes.pass_registry import apply_graph_passes, find_all_matches
@@ -49,9 +45,9 @@ from aimet_onnx.graph_passes.fusions import fuse_supergroups
 
 # pylint: disable=no-name-in-module, ungrouped-imports
 if version.parse(onnx.__version__) >= version.parse("1.14.0"):
-    from onnx import ModelProto, NodeProto
+    from onnx import NodeProto
 else:
-    from onnx.onnx_pb import ModelProto, NodeProto
+    from onnx.onnx_pb import NodeProto
 
 
 logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.Quant)
@@ -71,9 +67,8 @@ class OpToQuantizers:
 class SupergroupConfigCallback(AimetCommonSupergroupConfigCallback):
     """Class acting as a callback for when supergroups are found"""
 
-    def __init__(self, model: ModelProto, op_to_quantizers: Dict):
+    def __init__(self, op_to_quantizers: Dict):
         super().__init__()
-        self._model = model
         self._op_to_quantizers = op_to_quantizers
 
     def __call__(self, _, op_list: List[str]):
@@ -124,7 +119,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
 
     def configure_quantizers(
         self,
-        model: ONNXModel,
+        model: onnx_ir.Model,
         conn_graph: ConnectedGraph,
         quant_ops_dict: Dict,
         param_names: List[str],
@@ -161,14 +156,13 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
             supergroup_pass_list,
         )
 
-    def apply_fusions(self, model: ONNXModel):
+    def apply_fusions(self, model: onnx_ir.Model) -> onnx_ir.Model:
         """
-        Fuse supergroups into onnx functions based on config file supergroup list
+        Fuse supergroups into onnx functions based on config file supergroup list.
+        Modifies ``model`` in place and returns it.
         """
         fusion_patterns = self._get_supergroup_pass_list()
-        ir_model = onnx_ir.from_proto(model.model)
-        fused_model = fuse_supergroups(ir_model, fusion_patterns)
-        return ONNXModel(onnx_ir.to_proto(fused_model))
+        return fuse_supergroups(model, fusion_patterns)
 
     def _map_quantizers_to_ops(self) -> Dict[str, OpToQuantizers]:
         """
@@ -340,7 +334,7 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
 
         patterns_with_callbacks = []
         for supergroup_config in supergroups_configs:
-            callback = SupergroupConfigCallback(self._model, self._op_to_quantizers)
+            callback = SupergroupConfigCallback(self._op_to_quantizers)
             op_list = supergroup_config[ConfigDictKeys.OP_LIST]
 
             # Op list consists of patterns to be searched for, we pass a list of op_list to be compatible with build_list
@@ -392,9 +386,9 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
                     modified_quantize_ops,
                 )
 
-        for node in _iterate_graph_nodes_recursive(self._model.model.graph):
+        for node in onnx_ir.traversal.RecursiveGraphIterator(self._model.graph):
             if node.op_type in CONSTANT_TYPE:
-                for activation_name in node.output:
+                for activation_name in (output.name for output in node.outputs):
                     if (
                         activation_name not in self._param_names
                         and activation_name in self._quant_ops_dict
@@ -472,9 +466,9 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         for activation_name in self._input_quantizers:
             self._quant_ops_dict[activation_name].enabled = False
 
-        for node in _iterate_graph_nodes_recursive(self._model.model.graph):
+        for node in onnx_ir.traversal.RecursiveGraphIterator(self._model.graph):
             if node.op_type in CONSTANT_TYPE:
-                for activation_name in node.output:
+                for activation_name in (output.name for output in node.outputs):
                     if activation_name in self._quant_ops_dict:
                         self._quant_ops_dict[activation_name].enabled = False
 

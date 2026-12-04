@@ -1003,7 +1003,10 @@ class TestQuantSim:
             sim = aimet_onnx.QuantizationSimModel(model, config_file="enpu_v6")
 
         assert set(cell_state_names) == set(
-            name for name, _ in sim._lstm_cell_state_quantizers()
+            name
+            for name, _ in sim._lstm_cell_state_quantizers(
+                onnx_ir.from_proto(sim.model.model).graph
+            )
         )
 
         """
@@ -4684,14 +4687,14 @@ class TestQuantSim:
 
         quantizer = sim._get_enabled_quantizer("output")
         assert quantizer == sim.qc_quantize_op_dict["relu_output"]
-        path = sim._get_path_to_effective_quantizer("output_updated")
+        path = sim._get_path_to_effective_quantizer(sim._value_map()["output_updated"])
         assert path[0].op_type == "MaxPool"
         assert path[1].op_type == "Reshape"
         assert path[2].op_type == "QcQuantizeOp"
 
         sim.qc_quantize_op_dict["relu_output"].enabled = False
         assert sim._get_enabled_quantizer("output") is None
-        assert sim._get_path_to_effective_quantizer("output_updated") is None
+        assert sim._get_path_to_effective_quantizer(sim._value_map()["output_updated"]) is None
 
     @pytest.mark.parametrize(
         "cast_to",
@@ -4709,7 +4712,7 @@ class TestQuantSim:
         """
         model = models_for_tests.cast_chain_model(cast_to)
         sim = QuantizationSimModel(model)
-        path = sim._get_path_to_effective_quantizer("output")
+        path = sim._get_path_to_effective_quantizer(sim._value_map()["output"])
         assert [node.op_type for node in path] == ["Cast", "Cast", "QcQuantizeOp"]
         assert sim._get_enabled_quantizer("output") is sim.qc_quantize_op_dict["input"]
         assert (
@@ -5046,6 +5049,215 @@ class TestQuantSim:
         sim = QuantizationSimModel(model, quant_scheme=QuantScheme.post_training_tf)
         sim.compute_encodings([make_dummy_input(model)])
         sim.export(str(tmp_path), "model", export_int32_bias=True)
+
+    def test_connected_graph_reads_sim_tensors_in_loop_body(self):
+        """
+        Given: A model with a Loop whose body holds two unnamed Constant nodes
+        When: A sim is created
+        Then: The connected graph reads each Loop-body Constant from the same node of the sim model
+        """
+        dim = 4
+        helper = onnx.helper
+
+        def tensor(name, shape, elem_type=onnx.TensorProto.FLOAT):
+            return helper.make_tensor_value_info(name, elem_type, shape)
+
+        def constant(value, output):
+            return helper.make_node(
+                "Constant",
+                [],
+                [output],
+                value=onnx.numpy_helper.from_array(
+                    np.full([dim, dim], value, np.float32)
+                ),
+            )
+
+        body = helper.make_graph(
+            [
+                constant(1.0, "k1"),
+                constant(2.0, "k2"),
+                helper.make_node("Add", ["v_in", "k1"], ["t"], name="body_add1"),
+                helper.make_node("Add", ["t", "k2"], ["v_out"], name="body_add2"),
+                helper.make_node("Identity", ["c_in"], ["c_out"], name="body_cond"),
+            ],
+            "body",
+            [
+                tensor("i", [], onnx.TensorProto.INT64),
+                tensor("c_in", [], onnx.TensorProto.BOOL),
+                tensor("v_in", [dim, dim]),
+            ],
+            [tensor("c_out", [], onnx.TensorProto.BOOL), tensor("v_out", [dim, dim])],
+        )
+        graph = helper.make_graph(
+            [
+                helper.make_node("Relu", ["x"], ["v0"], name="pre"),
+                helper.make_node(
+                    "Loop", ["trip", "cond", "v0"], ["vf"], name="loop", body=body
+                ),
+                helper.make_node("Relu", ["vf"], ["y"], name="post"),
+            ],
+            "outer",
+            [tensor("x", [dim, dim])],
+            [tensor("y", [dim, dim])],
+            initializer=[
+                onnx.numpy_helper.from_array(np.array(2, np.int64), "trip"),
+                onnx.numpy_helper.from_array(np.array(True), "cond"),
+            ],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+
+        sim = QuantizationSimModel(model)
+
+        def loop_body_constants(ir_model):
+            loop = next(node for node in ir_model.graph if node.op_type == "Loop")
+            return [
+                float(node.attributes["value"].as_tensor().numpy().flat[0])
+                for node in loop.attributes["body"].as_graph()
+                if node.op_type == "Constant"
+            ]
+
+        sim_model = onnx_ir.from_proto(sim.model.model)
+        assert loop_body_constants(sim_model) == [1.0, 2.0]
+        assert loop_body_constants(sim.connected_graph.model) == [1.0, 2.0]
+
+    @pytest.mark.parametrize(
+        "outputs, nodes",
+        [
+            # Graph input "x" is also a graph output
+            (["x", "y"], [("Relu", "x", "y")]),
+            # "dangling" is produced but neither consumed nor a graph output
+            (["y"], [("Relu", "x", "y"), ("Sigmoid", "x", "dangling")]),
+        ],
+    )
+    def test_quantsim_passthrough_and_dangling_tensors(self, outputs, nodes):
+        """
+        Given: A model with a pass-through graph input or a dangling node output
+        When: A sim is created
+        Then: Every activation to quantize gets a quantizer
+        """
+        helper = onnx.helper
+
+        def tensor(name):
+            return helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 4])
+
+        graph = helper.make_graph(
+            [
+                helper.make_node(op_type, [inp], [out], name=f"{op_type}_{out}")
+                for op_type, inp, out in nodes
+            ],
+            "model",
+            [tensor("x")],
+            [tensor(name) for name in outputs],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+
+        sim = QuantizationSimModel(model)
+
+        assert set(sim.qc_quantize_op_dict) >= set(sim.activation_names)
+
+    @pytest.mark.parametrize("outer", ["if", "loop"])
+    @pytest.mark.parametrize(
+        "kind, match",
+        [
+            ("QcQuantizeOp", "already contains QcQuantizeOp"),
+            ("QuantizeLinear", "QuantizeLinear/DequantizeLinear"),
+            ("DequantizeLinear", "QuantizeLinear/DequantizeLinear"),
+        ],
+    )
+    def test_quantsim_rejects_quantizers_in_subgraphs(self, outer, kind, match):
+        """
+        Given: A model whose If or Loop body contains a QcQuantizeOp, QuantizeLinear
+               or DequantizeLinear node
+        When: A sim is created from the model
+        Then: A RuntimeError is raised, as for the same nodes at the top level
+        """
+        helper = onnx.helper
+
+        def tensor(name, shape=(4,), dtype=onnx.TensorProto.FLOAT):
+            return helper.make_tensor_value_info(name, dtype, list(shape))
+
+        if kind == "QcQuantizeOp":
+            body_nodes = [
+                helper.make_node(
+                    "QcQuantizeOp",
+                    ["x"],
+                    ["bo"],
+                    name="q",
+                    domain="aimet.customop.cpu",
+                )
+            ]
+        elif kind == "QuantizeLinear":
+            body_nodes = [
+                helper.make_node("QuantizeLinear", ["x", "s"], ["x_q"], name="q"),
+                helper.make_node("Cast", ["x_q"], ["bo"], to=onnx.TensorProto.FLOAT),
+            ]
+        else:
+            body_nodes = [
+                helper.make_node("Cast", ["x"], ["x_q"], to=onnx.TensorProto.UINT8),
+                helper.make_node("DequantizeLinear", ["x_q", "s"], ["bo"], name="q"),
+            ]
+
+        if outer == "if":
+            then_branch = helper.make_graph(body_nodes, "then", [], [tensor("bo")])
+            else_branch = helper.make_graph(
+                [helper.make_node("Neg", ["x"], ["bo"], name="neg")],
+                "else",
+                [],
+                [tensor("bo")],
+            )
+            if_node = helper.make_node(
+                "If",
+                ["c"],
+                ["y"],
+                name="if",
+                then_branch=then_branch,
+                else_branch=else_branch,
+            )
+            graph = helper.make_graph(
+                [if_node],
+                "g",
+                [tensor("x"), tensor("c", (), onnx.TensorProto.BOOL)],
+                [tensor("y")],
+                initializer=[onnx.numpy_helper.from_array(np.array(1.0, np.float32), "s")],
+            )
+        else:
+            body = helper.make_graph(
+                [
+                    *body_nodes,
+                    helper.make_node("Identity", ["cin"], ["cout"], name="idc"),
+                ],
+                "body",
+                [tensor("i", (), onnx.TensorProto.INT64), tensor("cin", (), onnx.TensorProto.BOOL)],
+                [tensor("cout", (), onnx.TensorProto.BOOL), tensor("bo")],
+            )
+            loop_node = helper.make_node(
+                "Loop", ["trip", "cond"], ["y"], name="loop", body=body
+            )
+            graph = helper.make_graph(
+                [helper.make_node("Relu", ["x"], ["xr"], name="relu"), loop_node],
+                "g",
+                [tensor("x")],
+                [tensor("y", (None, 4))],
+                initializer=[
+                    onnx.numpy_helper.from_array(np.array(2, np.int64), "trip"),
+                    onnx.numpy_helper.from_array(np.array(True), "cond"),
+                    onnx.numpy_helper.from_array(np.array(1.0, np.float32), "s"),
+                ],
+            )
+
+        model = helper.make_model(
+            graph,
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("aimet.customop.cpu", 1),
+            ],
+        )
+        model.ir_version = 9
+
+        with pytest.raises(RuntimeError, match=match):
+            QuantizationSimModel(model)
 
 
 class TestSessionOptions:
@@ -8206,10 +8418,12 @@ def test_encodings_to_onnx_qdq_ambiguous_axis(tmp_dir):
 
     Kept separate from test_encodings_to_onnx_qdq because the square weight is the point:
     it is the only case where the number of scales cannot identify the axis, so the
-    ConnectedGraph fallback is what is under test.
+    ConnectedGraph fallback is what is under test. The nodes are unnamed, which
+    ConnectedGraph must not merge into one op.
     """
     model = _square_matmul_model()
     sim = QuantizationSimModel(model, config_file=get_path_for_per_channel_config())
+    assert all(not node.name for node in model.graph.node)
     input = np.random.randn(1, 6).astype(np.float32)
     sim.compute_encodings([{"input": input}])
 
@@ -8222,6 +8436,35 @@ def test_encodings_to_onnx_qdq_ambiguous_axis(tmp_dir):
     (out_expected,) = _run_model(expected, {"input": input})
     (out_actual,) = _run_model(qdq_model, {"input": input})
     assert np.array_equal(out_expected, out_actual)
+
+
+@pytest.mark.parametrize("fuse_supergroups", [True, False])
+def test_model_not_modified(fuse_supergroups):
+    """
+    Given: A model with unnamed nodes
+    When: A sim is built from it
+    Then: The model is left unchanged, and the sim does not share it
+    """
+    model = _square_matmul_model()
+    expected = copy.deepcopy(model)
+    with patch_fuse_supergroups(fuse_supergroups):
+        sim = QuantizationSimModel(model, config_file=get_path_for_per_channel_config())
+
+    assert model == expected
+    assert sim.model.model is not model
+
+    """
+    Then: The connected graph shares the weights of the sim's model, not of the given one
+    """
+    (matmul,) = (
+        op for op in sim.connected_graph.get_all_ops().values() if op.type == "MatMul"
+    )
+    ((weight, _),) = matmul.parameters.values()
+    weight = weight.value.const_value
+    sim.model.model.graph.initializer[0].raw_data = np.zeros(
+        (6, 6), np.float32
+    ).tobytes()
+    assert not weight.numpy().any()
 
 
 def test_encodings_to_onnx_qdq_blockwise(tmp_dir):

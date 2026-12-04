@@ -1001,7 +1001,7 @@ def _sim_nodes(sim: QuantizationSimModel) -> List[onnx_ir.Node]:
     """
     # pylint: disable=protected-access
     graphs = _iterate_graphs_recursive_ir(
-        sim._ir_model.graph, include_if=sim._quantize_subgraphs
+        sim.connected_graph.model.graph, include_if=sim._quantize_subgraphs
     )
     return [node for graph in graphs for node in graph]
 

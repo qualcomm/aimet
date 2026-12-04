@@ -133,6 +133,68 @@ BODY_QUANTIZERS = [
 ]
 
 
+def _vi(name, shape=(1, 4), dtype=onnx.TensorProto.FLOAT):
+    return helper.make_tensor_value_info(name, dtype, list(shape))
+
+
+def _rewire_if_model():
+    """A top-level tensor x read by the branches of an If"""
+    then_branch = helper.make_graph(
+        [helper.make_node("Neg", ["x"], ["o_t"], name="neg")], "then", [], [_vi("o_t")]
+    )
+    else_branch = helper.make_graph(
+        [helper.make_node("Abs", ["x"], ["o_e"], name="abs")], "else", [], [_vi("o_e")]
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["inp"], ["x"], name="relu"),
+            helper.make_node(
+                "If",
+                ["c"],
+                ["o"],
+                then_branch=then_branch,
+                else_branch=else_branch,
+                name="if",
+            ),
+        ],
+        "g",
+        [_vi("inp"), _vi("c", (), onnx.TensorProto.BOOL)],
+        [_vi("o")],
+    )
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8
+    )
+
+
+def _rewire_loop_model():
+    """A top-level tensor x read by the body of a Loop"""
+    body = helper.make_graph(
+        [
+            helper.make_node("Identity", ["cond_in"], ["cond_out"], name="idc"),
+            helper.make_node("Add", ["v_in", "x"], ["v_out"], name="badd"),
+        ],
+        "body",
+        [
+            _vi("i", (), onnx.TensorProto.INT64),
+            _vi("cond_in", (), onnx.TensorProto.BOOL),
+            _vi("v_in"),
+        ],
+        [_vi("cond_out", (), onnx.TensorProto.BOOL), _vi("v_out")],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["inp"], ["x"], name="relu"),
+            helper.make_node("Loop", ["M", "", "inp"], ["o"], body=body, name="loop"),
+        ],
+        "g",
+        [_vi("inp"), _vi("M", (), onnx.TensorProto.INT64)],
+        [_vi("o")],
+    )
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8
+    )
+
+
 class TestSubgraphQuantizerInsertion:
     @pytest.mark.parametrize("make_model, _", BODY_QUANTIZERS)
     def test_flag_off_leaves_bodies_unquantized(self, make_model, _):
@@ -560,16 +622,16 @@ class TestSubgraphQuantizerInsertion:
         # 1)
         top, body = ([node.name for node in graph.node] for graph in graphs)
         assert top == [
-            "QcQuantizeOp_bw",
-            "QcQuantizeOp_init0",
             "QcQuantizeOp_xs",
+            "QcQuantizeOp_init0",
+            "QcQuantizeOp_bw",
             "the_scan",
             "QcQuantizeOp_final0",
             "QcQuantizeOp_ys",
         ]
         assert body == [
-            "QcQuantizeOp_b_c0",
             "QcQuantizeOp_b_x",
+            "QcQuantizeOp_b_c0",
             "b_add0",
             "QcQuantizeOp_b_co0",
             "b_matmul",
@@ -637,6 +699,33 @@ class TestSubgraphQuantizerInsertion:
             scan_sim.session.run(None, inputs), flat_sim.session.run(None, inputs)
         ):
             assert np.array_equal(scan_out, flat_out)
+
+    @pytest.mark.parametrize("kind", ["if", "loop"])
+    @pytest.mark.parametrize("quantize_subgraphs", [False, True])
+    def test_quantizer_rewires_only_quantized_graphs(self, kind, quantize_subgraphs):
+        """A top-level tensor read by the body of an If or a Loop"""
+        model = _rewire_if_model() if kind == "if" else _rewire_loop_model()
+        sim = _sim(model, flag=quantize_subgraphs)
+        consumer = "neg" if kind == "if" else "badd"
+        node = next(
+            node
+            for node in onnx_ir.from_proto(sim.model.model).graph.all_nodes()
+            if node.name == consumer
+        )
+
+        """
+        When: A sim is created with or without subgraph quantization
+        Then: The body reads the quantized x only for an If with subgraph quantization
+              (Loop bodies are not rewired)
+        """
+        expected = {
+            ("if", False): ["x"],
+            ("if", True): ["x_updated"],
+            ("loop", False): ["v_in", "x"],
+            ("loop", True): ["v_in", "x"],
+        }[kind, quantize_subgraphs]
+        assert "x" in sim.qc_quantize_op_dict
+        assert [value.name for value in node.inputs] == expected
 
 
 class TestSubgraphQuantizerRemoval:

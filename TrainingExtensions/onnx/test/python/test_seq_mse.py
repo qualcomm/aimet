@@ -429,7 +429,7 @@ def test_apply_seq_mse_for_conv(
     seq_mse = SequentialMse(model, sim, seq_params, inputs)
 
     # Get the initial max tensor used to compute expected values.
-    (layer,) = find_layers(sim._ir_model.graph, [])
+    (layer,) = find_layers(sim.connected_graph.model.graph, [])
     _, init_max = seq_mse._get_min_and_max_for_candidate_selection(layer)
 
     # Apply seq mse optimization
@@ -1010,7 +1010,7 @@ def test_seq_mse_skips_weightless_dynamic_matmul(tmp_dir):
     Then: Seq MSE optimizing (freezing) only the static-weight MatMul and skipping the weightless one,
      which has no weight param to optimize.
     """
-    nodes = {node.name: node for node in sim._ir_model.graph}
+    nodes = {node.name: node for node in sim.connected_graph.model.graph}
     assert is_supported_op(nodes["mm"])
     assert not is_supported_op(nodes["state_mm"])
     assert [[name for name, _, _ in level] for level in _levels(seq_mse)] == [["mm"]]
@@ -1564,7 +1564,7 @@ def test_bq_lpbq_single_layer(
         None, sim, seq_mse_params, [make_dummy_input(model.model) for _ in range(3)]
     )
 
-    (layer,) = find_layers(sim._ir_model.graph, [])
+    (layer,) = find_layers(sim.connected_graph.model.graph, [])
     _, init_max = seq_mse._get_min_and_max_for_candidate_selection(layer)
 
     seq_mse.apply_seq_mse_algo()
@@ -2783,7 +2783,7 @@ class TestResidualAddBoundaryHF:
         planned = {layer.node.name for level in plan.levels for layer in level}
         expected = {
             node.name
-            for node in seq_mse.sim._ir_model.graph.all_nodes()
+            for node in seq_mse.sim.connected_graph.model.graph.all_nodes()
             if is_supported_op(node)
         }
         assert planned == expected
@@ -3135,7 +3135,9 @@ class TestFrontierSampling:
         """
         model, sim, inputs = _frontier_sim_and_inputs(case)
         layers = [
-            node for node in sim._ir_model.graph.all_nodes() if is_supported_op(node)
+            node
+            for node in sim.connected_graph.model.graph.all_nodes()
+            if is_supported_op(node)
         ]
         excluded = [layers[len(layers) // 2]] if exclude else []
         seq_mse = _frontier_seq_mse(

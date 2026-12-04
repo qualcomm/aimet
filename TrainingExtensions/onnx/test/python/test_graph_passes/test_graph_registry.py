@@ -76,6 +76,8 @@ def test_register_and_apply_graph_pass(tmp_dir):
     disable_quantizers = set(
         get_const_input_names(graph.ordered_ops) + get_output_names(graph.ordered_ops)
     )
+    # The config does not quantize params
+    disable_quantizers.update(sim.param_names)
     for name, quantizer in sim.qc_quantize_op_dict.items():
         # Ensure quantizers are disabled if they are in disable_quantizers set
         assert quantizer.enabled ^ (name in disable_quantizers)

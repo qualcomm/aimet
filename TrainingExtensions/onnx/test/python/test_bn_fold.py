@@ -647,14 +647,14 @@ class TestBatchNormFold:
     )
     def test_has_unfolded_batchnorm(self, model_factory):
         model = model_factory()
-        assert _has_unfolded_batchnorms(model)
+        assert _has_unfolded_batchnorms(onnx_ir.from_proto(model))
         fold_all_batch_norms_to_weight(model)
-        assert not _has_unfolded_batchnorms(model)
+        assert not _has_unfolded_batchnorms(onnx_ir.from_proto(model))
 
     def test_non_fusable_batchnorm_model(self):
         model = models_for_tests.dynamic_batchnorm_model()
         fold_all_batch_norms_to_weight(model)
-        assert not _has_unfolded_batchnorms(model)
+        assert not _has_unfolded_batchnorms(onnx_ir.from_proto(model))
 
 
 class _BNAfterLinear1d(torch.nn.Module):

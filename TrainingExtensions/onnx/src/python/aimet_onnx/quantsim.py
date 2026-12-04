@@ -109,8 +109,6 @@ from aimet_onnx.utils import (
     _run_session_to_numpy,
     build_session,
     make_dummy_input,
-    add_hook_to_get_activation,
-    remove_activation_hooks,
     register_aimet_custom_ops,
     OrtInferenceSession,
 )
@@ -389,34 +387,18 @@ def compute_encodings(sim: "QuantizationSimModel"):
         delattr(sim, "_is_computing_encodings")
 
 
-def _add_inferred_value_info(model: onnx.ModelProto):
+def _add_inferred_value_info(model: onnx_ir.Model):
     """
     Add the inferred shapes of the intermediate tensors of the main graph and its If/Scan
-    bodies to the value infos of the graph that defines them, in place. Tensors whose
-    shapes cannot be inferred are left without a value info.
+    bodies to their values, in place. Tensors whose shapes cannot be inferred are left
+    without a shape.
 
     :param model: ONNX model
     """
-    ir_model = onnx_ir.from_proto(model)
-    ShapeInferencePass(strict_mode=False, data_prop=False).call(ir_model)
-
-    # Both walks visit the bodies in the same order, so each IR graph is paired with the
-    # proto graph it was built from
-    for graph, ir_graph in zip(
-        _iterate_graphs_recursive(model.graph),
-        _iterate_graphs_recursive_ir(ir_model.graph),
-        strict=True,
-    ):
-        known = {value_info.name for value_info in graph.value_info}
-        known |= {value_info.name for value_info in graph.input}
-        known |= {value_info.name for value_info in graph.output}
-        for node in ir_graph:
-            for value in node.outputs:
-                if value.name and value.name not in known and value.shape is not None:
-                    graph.value_info.append(onnx_ir.serde.serialize_value(value))
+    ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
 
 
-def _fill_missing_node_names(model: onnx.ModelProto):
+def _fill_missing_node_names(model: onnx_ir.Model):
     """
     Fill missing node names in the ONNX model with unique names.
 
@@ -427,7 +409,7 @@ def _fill_missing_node_names(model: onnx.ModelProto):
 
     # The top-level graph is walked first, so its nodes keep their names on a clash.
     nodes = (
-        node for graph in _iterate_graphs_recursive(model.graph) for node in graph.node
+        node for graph in _iterate_graphs_recursive_ir(model.graph) for node in graph
     )
     for node in nodes:
         if node.name and node.name not in seen:
@@ -490,23 +472,26 @@ class QuantizationSimModel:
         if isinstance(quant_scheme, str):
             quant_scheme = QuantScheme.from_str(quant_scheme)
 
-        if isinstance(model, ModelProto):
-            model = ONNXModel(model)
+        if isinstance(model, ONNXModel):
+            model = model.model
+        # Built on onnx_ir, then converted back to the ModelProto of the sim once quantized.
+        # Shares the tensors of the given model, which is left unchanged
+        model = onnx_ir.from_proto(model)
 
-        if any(node.op_type == "QcQuantizeOp" for node in model.nodes()):
+        if any(node.op_type == "QcQuantizeOp" for node in model.graph.all_nodes()):
             raise RuntimeError(
                 "Model already contains QcQuantizeOp nodes. Reload the original model to instantiate QuantizationSimModel."
             )
 
         if any(
             node.op_type in {"QuantizeLinear", "DequantizeLinear"}
-            for node in model.nodes()
+            for node in model.graph.all_nodes()
         ):
             raise RuntimeError(
                 "Model contains QuantizeLinear/DequantizeLinear nodes. Use `QuantizationSimModel.from_onnx_qdq()` to create sim from ONNX QDQ model."
             )
 
-        _fill_missing_node_names(model.model)
+        _fill_missing_node_names(model)
 
         if isinstance(param_type, str):
             param_type = qtype.from_string(param_type)
@@ -527,7 +512,7 @@ class QuantizationSimModel:
             )
 
         if providers is None:
-            providers = _default_providers(model.model)
+            providers = _default_providers(model)
 
         op_domain = "aimet.customop.cpu"
         for provider in providers:
@@ -555,7 +540,7 @@ class QuantizationSimModel:
         for attr, value in (session_options_kwargs or {}).items():
             setattr(base_session_options, attr, value)
         self._ort_session_options = register_aimet_custom_ops(base_session_options)
-        if contains_tensor_type(model.model, onnx.TensorProto.BFLOAT16):
+        if contains_tensor_type(model, onnx.TensorProto.BFLOAT16):
             _disable_bf16_unsafe_ort_fusions(self._ort_session_options)
         self.param_names = []
         # Param quantizers that have been folded into their parameters via
@@ -585,43 +570,44 @@ class QuantizationSimModel:
         else:
             # Without fusion, the supergroup graph passes still read tensor shapes from
             # ``value_info``, e.g. to check the shape of the RMSNorm weight
-            _add_inferred_value_info(model.model)
+            _add_inferred_value_info(model)
 
-        self.model = model
         self._quantize_subgraphs = _quantize_subgraphs
-        self._raise_for_duplicate_subgraph_tensors()
-        # Shares the tensors of self.model, and reflects its graph before quantizers are inserted
-        self._ir_model = onnx_ir.from_proto(self.model.model)
+        self._raise_for_duplicate_subgraph_tensors(model)
+        # Shares the tensors of model, and keeps its graph before quantizers are inserted, which
+        # the graph passes of the configurator read
+        cg_model = model.clone()
         self.connected_graph = ConnectedGraph(
-            self._ir_model, include_if_branches=self._quantize_subgraphs
+            cg_model, include_if_branches=self._quantize_subgraphs
         )
 
-        if _has_unfolded_batchnorms(self.model.model, self.connected_graph):
+        if _has_unfolded_batchnorms(cg_model, self.connected_graph):
             logger.warning(
                 "Model contains unfolded BatchNormalization layers. To accurately simulate quantization behavior, "
                 "please call aimet_onnx.batch_norm_fold.fold_all_batch_norms_to_weight(model) before creating QuantizationSimModel."
             )
 
         # Get names of parameters and activations to quantize
-        self._get_param_names()
-        self.input_name_to_nodes, self.output_name_to_node = (
-            self._build_name_to_node_maps()
-        )
-        self._get_activations_to_quantize(dummy_input)
+        self._get_param_names(model)
+        self._get_activations_to_quantize(model, dummy_input)
 
-        self._value_map_cache: Optional[Dict[str, onnx_ir.Value]] = None
-        self._add_quantization_nodes()
+        self._add_quantization_nodes(model)
+        self._value_map_cache: Optional[Dict[str, onnx_ir.Value]] = (
+            onnx_ir.convenience.create_value_mapping(
+                model.graph, include_subgraphs=self._quantize_subgraphs
+            )
+        )
 
         # Apply configurations based on provided config file.
         quantsim_configurator.configure_quantizers(
-            self.model,
+            model,
             self.connected_graph,
             self.qc_quantize_op_dict,
             self.param_names,
             self.activation_names,
             self.input_quantizers_name,
         )
-        self._enable_non_float_cast_output_quantizers()
+        self._enable_non_float_cast_output_quantizers(model)
         self._hw_version = quantsim_configurator._get_hw_version()
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
@@ -635,8 +621,8 @@ class QuantizationSimModel:
         if _tie_qtzrs:
             op_types = {
                 node.op_type
-                for graph in self._graphs_to_quantize()
-                for node in graph.node
+                for graph in self._graphs_to_quantize_ir(model)
+                for node in graph
             }
             op_types_to_tie = op_types_to_tie_qtzrs + [
                 t
@@ -645,15 +631,19 @@ class QuantizationSimModel:
                 # Multi-input grid-equivariant ops are safe to tie encodings
                 or _is_grid_equivariant_op(t, include_unary=False)
             ]
-            self._tie_quantizers_for_op_types(op_types_to_tie)
+            self._tie_quantizers_for_op_types(op_types_to_tie, model)
 
         # Always tie RNN hidden state quantizers regardless of _tie_qtzrs flag
-        self._tie_rnn_hidden_state_quantizers()
-        self._tie_scan_quantizers()
+        self._tie_rnn_hidden_state_quantizers(model)
+        self._tie_scan_quantizers(model)
+        self._sync_quant_info(model)
+
+        # to_proto copies the tensors. Point the connected graph at those of self.model, so that
+        # it sees changes to them and does not keep the given model alive
+        self.model = ONNXModel(onnx_ir.to_proto(model))
+        self._reset_model(self.model.model)
 
         self._use_external_data = True
-
-        self._sort_quantizer_nodes()
 
     @property
     def session(self) -> Optional[OrtInferenceSession]:
@@ -849,7 +839,16 @@ class QuantizationSimModel:
             return [self.model.graph()]
         return list(_iterate_graphs_recursive(self.model.graph()))
 
-    def _raise_for_duplicate_subgraph_tensors(self):
+    def _graphs_to_quantize_ir(self, model: onnx_ir.Model) -> List[onnx_ir.Graph]:
+        """
+        Returns the top-level graph of ``model``, followed by the Scan bodies and If branches if
+        subgraph quantization is enabled.
+        """
+        if not self._quantize_subgraphs:
+            return [model.graph]
+        return list(_iterate_graphs_recursive_ir(model.graph))
+
+    def _raise_for_duplicate_subgraph_tensors(self, model: onnx_ir.Model):
         """
         ONNX lets a body define a name that its enclosing graph defines only later, or that
         another body defines, but quantizers are keyed and placed by tensor name, so each tensor
@@ -859,14 +858,14 @@ class QuantizationSimModel:
                                 else_branch: x -> Neg  -> o      (raises)
             x -> abs -> o                                        (raises)
         """
-        graphs = self._graphs_to_quantize()
+        graphs = self._graphs_to_quantize_ir(model)
         if len(graphs) == 1:
             return
         defined = Counter(
             name
             for graph in graphs
-            for name in {init.name for init in graph.initializer}
-            | {name for node in graph.node for name in node.output if name}
+            for name in set(graph.initializers)
+            | {value.name for node in graph for value in node.outputs if value.name}
         )
         duplicates = sorted(name for name, count in defined.items() if count > 1)
         if duplicates:
@@ -913,7 +912,7 @@ class QuantizationSimModel:
 
         return find(self.model.graph())
 
-    def _get_param_names(self):
+    def _get_param_names(self, model: onnx_ir.Model):
         """
         Get the names of params
 
@@ -931,13 +930,13 @@ class QuantizationSimModel:
         def tensors_of(graphs):
             names = set()
             for graph in graphs:
-                names.update(init.name for init in graph.initializer)
-                names.update(name for node in graph.node for name in node.output)
+                names.update(graph.initializers)
+                names.update(value.name for node in graph for value in node.outputs)
             return names
 
-        all_graphs = _iterate_graphs_recursive(self.model.graph())
+        all_graphs = _iterate_graphs_recursive_ir(model.graph)
         body_params = tensors_of(list(all_graphs)[1:]) - tensors_of(
-            self._graphs_to_quantize()
+            self._graphs_to_quantize_ir(model)
         )
 
         valid_ops = self._get_ops_with_parameter()
@@ -960,55 +959,45 @@ class QuantizationSimModel:
         valid_ops = list(self.connected_graph.get_all_ops().values())
         return valid_ops
 
-    def _get_activations_to_quantize(self, dummy_input: Dict[str, np.ndarray] | None):
+    def _get_activations_to_quantize(
+        self, model: onnx_ir.Model, dummy_input: Dict[str, np.ndarray] | None
+    ):
         """
         Get the names of activations to quantize
 
+        :param model: Model to quantize
         :param dummy_input: Sample input to be run through the model
         """
         try:
-            self.activation_dtypes = self._infer_activation_dtypes()
+            self.activation_dtypes = self._infer_activation_dtypes(model)
         except onnx.shape_inference.InferenceError:
-            if dummy_input is None:
-                dummy_input = make_dummy_input(self.model.model)
-            self.activation_dtypes = self._observe_activation_dtypes(dummy_input)
+            self.activation_dtypes = self._observe_activation_dtypes(model, dummy_input)
 
-        graphs = self._graphs_to_quantize()
+        graphs = self._graphs_to_quantize_ir(model)
+
+        def is_new_activation(value: Optional[onnx_ir.Value]) -> bool:
+            return (
+                value is not None
+                and value.name not in self.activation_names
+                and value.name not in self.param_names
+                and self._is_tensor_quantizable(value, graphs)
+            )
 
         # Capture model inputs and body inputs
-        for node in (node for graph in graphs for node in graph.input):
-            name = node.name
-            if (
-                name not in self.activation_names
-                and name not in self.param_names
-                and self._is_tensor_quantizable(name)
-            ):
-                self.activation_names.append(name)
+        for value in (value for graph in graphs for value in graph.inputs):
+            if is_new_activation(value):
+                self.activation_names.append(value.name)
 
         # Capture intermediate activations and model outputs
-        for node in (node for graph in graphs for node in graph.node):
-            for name in node.input:
-                if (
-                    name not in self.activation_names
-                    and name not in self.param_names
-                    and self._is_tensor_quantizable(name)
-                ):
-                    self.activation_names.append(name)
-                    self.input_quantizers_name.append(name)
+        for node in (node for graph in graphs for node in graph):
+            for value in node.inputs:
+                if is_new_activation(value):
+                    self.activation_names.append(value.name)
+                    self.input_quantizers_name.append(value.name)
 
-            for name in node.output:
-                if (
-                    name not in self.activation_names
-                    and name not in self.param_names
-                    and self._is_tensor_quantizable(name)
-                ):
-                    self.activation_names.append(name)
-
-        # Rename model output node
-        for graph in graphs:
-            for node in graph.output:
-                if node.name in self.activation_names:
-                    node.name += "_updated"
+            for value in node.outputs:
+                if is_new_activation(value):
+                    self.activation_names.append(value.name)
 
     def _is_quantizable_dtype(self, name: str) -> bool:
         if name in self.activation_dtypes:
@@ -1020,30 +1009,33 @@ class QuantizationSimModel:
 
         return True
 
-    def _is_tensor_quantizable(self, name: str) -> bool:
+    def _is_tensor_quantizable(
+        self, value: onnx_ir.Value, graphs: List[onnx_ir.Graph]
+    ) -> bool:
         """
         Checks whether the given tensor should be quantized
 
-        :param name: Name of the tensor
+        :param value: The tensor
+        :param graphs: Graphs to quantize. Consumers outside them are ignored
         :return: True if the tensor should be quantized
         """
-        if not self._is_quantizable_dtype(name):
+        if not self._is_quantizable_dtype(value.name):
             return False
 
         # Check if the tensor is param to certain ops (eg: Resize)
-        consumer_nodes = self.input_name_to_nodes.get(name)
+        consumer_nodes = [use.node for use in value.uses() if use.node.graph in graphs]
         if consumer_nodes:
             for consumer_node in consumer_nodes:
                 if (
                     consumer_node.op_type in op_params_to_ignore
-                    and consumer_node.input[0] != name
+                    and consumer_node.inputs[0] is not value
                 ):  # except first input rest are params (only valid for unary ops)
                     return False
 
             if all(
                 consumer.op_type == "MaskedSoftmax"
                 and is_fused_supergroup(consumer)
-                and name == consumer.input[2]
+                and consumer.inputs[2] is value
                 for consumer in consumer_nodes
             ):
                 # MaskedSoftmax's third input (mask_val) is a very large negative value
@@ -1051,19 +1043,21 @@ class QuantizationSimModel:
                 return False
 
         # Check if the tensor is output of certain ops
-        producer_node = self.output_name_to_node.get(name)
+        producer_node = value.producer()
         if producer_node and producer_node.op_type in op_outputs_to_ignore:
             return False
 
         return True
 
-    def _infer_activation_dtypes(self):
+    def _infer_activation_dtypes(self, model: onnx_ir.Model):
         """
         Get the data type for each activation through shape inference
+
+        :param model: Model to quantize. Inferred on a copy, so ``model`` is left unchanged
         """
-        ir_model: onnx_ir.Model = onnx_ir.from_proto(self.model.model)
-        ShapeInferencePass(strict_mode=True, data_prop=False).call(ir_model)
-        value_map = onnx_ir.convenience.create_value_mapping(ir_model.graph)
+        inferred = model.clone()
+        ShapeInferencePass(strict_mode=True, data_prop=False).call(inferred)
+        value_map = onnx_ir.convenience.create_value_mapping(inferred.graph)
 
         # ShapeInferencePass catches InferenceError internally, re-raise if failed
         if any(value.dtype is None for value in value_map.values()):
@@ -1074,19 +1068,33 @@ class QuantizationSimModel:
         }
         return activation_dtypes
 
-    def _observe_activation_dtypes(self, dummy_input: Dict[str, np.ndarray]):
+    def _observe_activation_dtypes(
+        self, model: onnx_ir.Model, dummy_input: Dict[str, np.ndarray] | None
+    ):
         """
         Get the data type for each activation by returning all activations
 
-        :param dummy_input: Sample input to run through the model
+        :param model: Model to quantize. Observed on a copy, so ``model`` is left unchanged
+        :param dummy_input: Sample input to run through the model. Made up if not given
         """
-        activations = utils.get_graph_intermediate_activations(self.model.graph())
-        hooks = []
-        for name in activations:
-            hooks.append(add_hook_to_get_activation(self.model.model, name))
+        observed = model.clone()
+        graph = observed.graph
+        graph.outputs.extend(
+            dict.fromkeys(
+                value
+                for node in graph
+                for value in node.inputs
+                if value is not None
+                and value.name not in graph.initializers
+                and value not in graph.outputs
+            )
+        )
+        observed_proto = onnx_ir.to_proto(observed)
+        if dummy_input is None:
+            dummy_input = make_dummy_input(observed_proto)
         # The sim's providers, not just CPU: ORT's CPU EP lacks many bfloat16 kernels
         sess = OrtInferenceSession(
-            self.model.model,
+            observed_proto,
             self.providers,
             session_options=self._ort_session_options,
             path=self._path,
@@ -1094,20 +1102,150 @@ class QuantizationSimModel:
         )
         outputs = _run_session_to_numpy(sess, dummy_input)
 
-        activation_dtypes = {}
-        for idx, node in enumerate(self.model.graph().output):
-            act_name = node.name
-            dtype = outputs[idx].dtype
-            activation_dtypes[act_name] = dtype
-        remove_activation_hooks(self.model.model, hooks)
-        return activation_dtypes
+        return {
+            value.name: output.dtype for value, output in zip(graph.outputs, outputs)
+        }
 
-    def _add_quantization_nodes(self):
+    def _add_quantization_nodes(self, model: onnx_ir.Model):
         """
-        Call insert functions for quantization nodes
+        Insert a quantizer for each param, then each activation, right after the producer of
+        its tensor (graph inputs and initializers at the start of their graph), so that a
+        topologically sorted model stays sorted.
+
+        :param model: Model to insert the quantizers into, in place
         """
-        self._insert_param_quantization_nodes()
-        self._insert_activation_quantization_nodes()
+        tensors = self._get_tensors_to_quantize(model)
+        graphs = self._graphs_to_rewire_ir(model)
+        param_ops = self._get_param_ops()
+        for names, is_param in (
+            (self.param_names, True),
+            (self.activation_names, False),
+        ):
+            for name in names:
+                self._insert_quantizer_ir(tensors[name], is_param, graphs, param_ops)
+
+    def _get_tensors_to_quantize(
+        self, model: onnx_ir.Model
+    ) -> Dict[str, onnx_ir.Value]:
+        """
+        Map the name of each tensor (input, initializer or node output) of the graphs to quantize
+        to the tensor
+        """
+        tensors = {}
+        for graph in self._graphs_to_quantize_ir(model):
+            for value in graph.inputs:
+                tensors[value.name] = value
+            for name, value in graph.initializers.items():
+                tensors[name] = value
+            for node in graph:
+                for value in node.outputs:
+                    tensors[value.name] = value
+        return tensors
+
+    def _graphs_to_rewire_ir(self, model: onnx_ir.Model) -> Set[onnx_ir.Graph]:
+        """
+        Returns the graphs of ``model`` whose consumers of a quantized tensor read the quantizer
+        output: the top-level graph, the Scan bodies, and the If branches if subgraph
+        quantization is enabled
+        """
+        return set(
+            _iterate_graphs_recursive_ir(
+                model.graph, include_if=self._quantize_subgraphs
+            )
+        )
+
+    def _insert_quantizer_ir(
+        self,
+        value: onnx_ir.Value,
+        is_param: bool,
+        graphs: Set[onnx_ir.Graph],
+        param_ops: Dict[str, Tuple[Op, Optional[List[int]]]],
+    ):
+        """
+        Inserts a quantizer for ``value`` in the graph which defines it and adds it to
+        `self.qc_quantize_op_dict` (see _add_quantization_nodes)
+
+        :param value: Tensor to quantize
+        :param is_param: True if the tensor is a parameter, False if it is an activation
+        :param graphs: Graphs whose consumers of ``value`` read the quantizer output
+        :param param_ops: Op and shape of each parameter by name
+        """
+        graph = value.graph
+        input_name = value.name
+        if input_name in self.qc_quantize_op_dict:
+            raise RuntimeError(f"Quantizer already exists for tensor {input_name}")
+
+        output_name, quant_info, qc_quantize_op = self._create_quantizer(
+            input_name, is_param, param_ops
+        )
+        new_value = onnx_ir.Value(name=output_name)
+        # Rewire before the quantizer consumes ``value``, so that it is not rewired itself
+        for node, idx in value.uses():
+            if node.graph in graphs:
+                node.replace_input_with(idx, new_value)
+        quantize_node = onnx_ir.Node(
+            self._op_domain,
+            "QcQuantizeOp",
+            inputs=[value],
+            attributes=[
+                onnx_ir.AttrString("op_name", input_name),
+                onnx_ir.AttrInt64("quant_info", libpymo.PtrToInt64(quant_info)),
+            ],
+            outputs=[new_value],
+            name="QcQuantizeOp_" + input_name,
+        )
+
+        # A quantized graph output is replaced by the quantizer output
+        for idx, output in enumerate(graph.outputs):
+            if output is value:
+                new_value.type, new_value.shape = value.type, value.shape
+                graph.outputs[idx] = new_value
+
+        producer = value.producer()
+        if producer is not None:
+            graph.insert_after(producer, quantize_node)
+        elif len(graph):
+            graph.insert_before(next(iter(graph)), quantize_node)
+        else:
+            graph.append(quantize_node)
+
+        self.qc_quantize_op_dict[input_name] = qc_quantize_op
+
+    def _create_quantizer(
+        self,
+        input_name: str,
+        is_param: bool,
+        param_ops: Optional[Dict[str, Tuple[Op, Optional[List[int]]]]] = None,
+    ) -> Tuple[str, libquant_info.QcQuantizeInfo, QcQuantizeOp]:
+        """
+        Creates the quantizer of tensor ``input_name``
+
+        :param param_ops: Op and shape of each parameter by name. Searched for if not given.
+
+        :return: (Name of the quantizer output, quant info, quantizer)
+        """
+        if is_param:
+            output_name = input_name + "_qdq"
+            op_mode = OpMode.oneShotQuantizeDequantize
+            precision = self._param_type
+            tensor_quantizer_params = self._create_tensor_quantizer_params(
+                input_name, param_ops
+            )
+        else:
+            output_name = input_name + "_updated"
+            op_mode = OpMode.updateStats
+            precision = self._activation_type
+            tensor_quantizer_params = None
+
+        quant_info = libquant_info.QcQuantizeInfo()
+        qc_quantize_op = QcQuantizeOp(
+            quant_info=quant_info,
+            quant_scheme=self._quant_scheme,
+            op_mode=op_mode,
+            tensor_quantizer_params=tensor_quantizer_params,
+        )
+        qc_quantize_op.set_precision(precision)
+        return output_name, quant_info, qc_quantize_op
 
     def _replace_input_of_all_nodes(self, old_name, new_name, nodes=None):
         if old_name not in self.connected_graph.get_all_products():
@@ -1126,22 +1264,6 @@ class QuantizationSimModel:
             for idx, tensor in enumerate(node.input):
                 if tensor == old_name:
                     node.input[idx] = new_name
-
-    def _insert_param_quantization_nodes(self):
-        """
-        Insert quantization node for each param tensor
-        """
-        body_of = self._get_body_of_tensors()
-        nodes = self._nodes_by_name()
-        param_ops = self._get_param_ops()
-        for name in self.param_names:
-            self._insert_quantizer(
-                name,
-                is_param=True,
-                graph=body_of.get(name, self.model.graph()),
-                nodes=nodes,
-                param_ops=param_ops,
-            )
 
     def _get_param_ops(self) -> Dict[str, Tuple[Op, Optional[List[int]]]]:
         """
@@ -1228,33 +1350,6 @@ class QuantizationSimModel:
 
         return None, None
 
-    def _insert_activation_quantization_nodes(self):
-        """
-        Insert quantization node for each activation tensor
-        """
-        body_of = self._get_body_of_tensors()
-        nodes = self._nodes_by_name()
-        for name in self.activation_names:
-            self._insert_quantizer(
-                name,
-                is_param=False,
-                graph=body_of.get(name, self.model.graph()),
-                nodes=nodes,
-            )
-
-    def _get_body_of_tensors(self) -> Dict[str, onnx.GraphProto]:
-        """
-        Map each tensor defined in a body (input, initializer or node output) to that body, so
-        quantizers can be placed without searching all graphs per quantizer.
-        """
-        body_of = {}
-        for graph in self._graphs_to_quantize()[1:]:
-            body_of.update({inp.name: graph for inp in graph.input})
-            body_of.update({init.name: graph for init in graph.initializer})
-            body_of.update({name: graph for node in graph.node for name in node.output})
-
-        return body_of
-
     def _insert_quantizer(
         self,
         input_name: str,
@@ -1274,25 +1369,17 @@ class QuantizationSimModel:
         :param nodes: Nodes of the model by name. Searched for if not given.
         :param param_ops: Op and shape of each parameter by name. Searched for if not given.
         """
+        # TODO: Convert to onnx_ir (insert through _insert_quantizer_ir) once the sim no longer
+        #  holds a ModelProto reference. Until then, a from_proto/to_proto round trip per call
+        #  is too expensive.
         if input_name in self.qc_quantize_op_dict:
             raise RuntimeError(f"Quantizer already exists for tensor {input_name}")
 
         # TODO: Revisit all tensor/node naming
         node_name = "QcQuantizeOp_" + input_name
-        if is_param:
-            output_name = input_name + "_qdq"
-            op_mode = OpMode.oneShotQuantizeDequantize
-            precision = self._param_type
-            tensor_quantizer_params = self._create_tensor_quantizer_params(
-                input_name, param_ops
-            )
-        else:
-            output_name = input_name + "_updated"
-            op_mode = OpMode.updateStats
-            precision = self._activation_type
-            tensor_quantizer_params = None
-
-        quant_info = libquant_info.QcQuantizeInfo()
+        output_name, quant_info, qc_quantize_op = self._create_quantizer(
+            input_name, is_param, param_ops
+        )
         self._replace_input_of_all_nodes(input_name, output_name, nodes)
         custom_node = helper.make_node(
             op_type="QcQuantizeOp",
@@ -1317,13 +1404,7 @@ class QuantizationSimModel:
             )
         graph.node.append(custom_node)
         self._value_map_cache = None
-        self.qc_quantize_op_dict[input_name] = QcQuantizeOp(
-            quant_info=quant_info,
-            quant_scheme=self._quant_scheme,
-            op_mode=op_mode,
-            tensor_quantizer_params=tensor_quantizer_params,
-        )
-        self.qc_quantize_op_dict[input_name].set_precision(precision)
+        self.qc_quantize_op_dict[input_name] = qc_quantize_op
 
     @staticmethod
     @deprecated("Use `aimet_onnx.utils.OrtInferenceSession` instead")
@@ -1424,22 +1505,24 @@ class QuantizationSimModel:
             # Override symmetry for input weights
             input_weight_quantizer.use_symmetric_encodings = expected_op_symmetry
 
-    def _enable_non_float_cast_output_quantizers(self):
+    def _enable_non_float_cast_output_quantizers(self, model: onnx_ir.Model):
         """
         Enable the output quantizer of every Cast from a bool or integer tensor to a float.
 
         The config files disable Cast output quantizers, assuming a float-to-float Cast whose
         output encoding is derived from its input's. A bool or integer input has no encoding
         to derive from, so the Cast output must be quantized itself.
+
+        :param model: Model with the quantizers inserted
         """
-        for graph in self._graphs_to_quantize():
-            for node in graph.node:
-                if node.op_type != "Cast" or not node.input:
+        for graph in self._graphs_to_quantize_ir(model):
+            for node in graph:
+                if node.op_type != "Cast" or not node.inputs or node.inputs[0] is None:
                     continue
-                input_dtype = self.activation_dtypes.get(node.input[0])
+                input_dtype = self.activation_dtypes.get(node.inputs[0].name)
                 if input_dtype not in _NON_FLOAT_CAST_INPUT_DTYPES:
                     continue
-                qtzr = self.qc_quantize_op_dict.get(node.output[0])
+                qtzr = self.qc_quantize_op_dict.get(node.outputs[0].name)
                 if qtzr is not None:
                     qtzr.enabled = True
 
@@ -2744,22 +2827,31 @@ class QuantizationSimModel:
                 self._invalidate_session()
                 return
 
-    def _tie_quantizers_for_op_types(self, op_types_to_tie: List[str]):
+    def _sync_quant_info(self, model: onnx_ir.Model):
+        """
+        Point the quant_info attribute of each quantize node of ``model`` at the quant info of its
+        quantizer in `self.qc_quantize_op_dict`, once the quantizers are tied
+        """
+        for graph in self._graphs_to_quantize_ir(model):
+            for node in graph:
+                if node.op_type == "QcQuantizeOp":
+                    qtzr = self.qc_quantize_op_dict[node.inputs[0].name]
+                    node.attributes["quant_info"] = onnx_ir.AttrInt64(
+                        "quant_info", libpymo.PtrToInt64(qtzr.quant_info)
+                    )
+
+    def _tie_quantizers_for_op_types(
+        self, op_types_to_tie: List[str], model: onnx_ir.Model
+    ):
         """
         Tie the input and output quantizers for given op types.
 
+        Only updates `self.qc_quantize_op_dict`; see :meth:`_sync_quant_info`.
+
         :param op_types_to_tie: List of onnx ops for which to tie quantizers
+        :param model: Model with the quantizers inserted
         """
         op_types_to_tie = set(op_types_to_tie)
-        # Walk the graph and create a node input to op map, only for QcQuantizeOp nodes
-        node_input_map = {}
-        for graph in self._graphs_to_quantize():
-            for node in graph.node:
-                if node.op_type != "QcQuantizeOp":
-                    continue
-                for input_name in node.input:
-                    node_input_map[input_name] = node
-
         op_types_to_propagate_backward = {
             op_type
             for op_type in op_types_to_tie
@@ -2770,12 +2862,10 @@ class QuantizationSimModel:
             op_types_to_propagate_backward.add("If")
         op_types_to_propagate_forward = op_types_to_tie - op_types_to_propagate_backward
 
-        self._propagate_output_encodings(op_types_to_propagate_backward, node_input_map)
-        self._propagate_input_encodings(op_types_to_propagate_forward, node_input_map)
+        self._propagate_output_encodings(op_types_to_propagate_backward)
+        self._propagate_input_encodings(op_types_to_propagate_forward, model)
 
-    def _propagate_output_encodings(
-        self, op_types_to_tie: Set[str], node_input_map: Dict
-    ):
+    def _propagate_output_encodings(self, op_types_to_tie: Set[str]):
         """
         Let input quantizers inherit output encodings
 
@@ -2837,7 +2927,6 @@ class QuantizationSimModel:
                         output_index,
                         output_qtzr,
                         op_types_to_tie,
-                        node_input_map,
                         visited,
                         get_end_consumers,
                         qtzr_to_name,
@@ -2869,7 +2958,6 @@ class QuantizationSimModel:
         output_index: int,
         output_qtzr: QcQuantizeOp,
         op_types_to_tie: Set[str],
-        node_input_map: Dict,
         visited: Set,
         get_end_consumers: Callable,
         qtzr_to_name: Dict,
@@ -2913,7 +3001,12 @@ class QuantizationSimModel:
                         self.connected_graph.get_product(src_name)
                     )
                 )
-                path_to_quantizer = self._get_path_to_effective_quantizer(inp.name)
+                value = self._value_map().get(inp.name)
+                path_to_quantizer = (
+                    self._get_path_to_effective_quantizer(value)
+                    if value is not None
+                    else None
+                )
                 if path_to_quantizer:
                     cg_path = [
                         self.connected_graph._ops[node.name]
@@ -2980,35 +3073,43 @@ class QuantizationSimModel:
 
         for src_name, src_qtzr in src_qtzrs.items():
             if src_qtzr:
-                self._set_quantizer(src_name, node_input_map, output_qtzr)
+                self.qc_quantize_op_dict[src_name] = output_qtzr
 
     def _propagate_input_encodings(
-        self, op_types_to_tie: Set[str], node_input_map: Dict
+        self, op_types_to_tie: Set[str], model: onnx_ir.Model
     ):
         """
         Let output quantizers inherit input encodings
 
         :param op_types_to_tie: List of onnx ops for which to tie quantizers
+        :param model: Model with the quantizers inserted
         """
         # pylint: disable=protected-access
         seen: set[str] = set()
         has_multiple_consumers: dict[str, bool] = {}
 
-        for graph in self._graphs_to_quantize():
-            for node in graph.node:
+        for graph in self._graphs_to_quantize_ir(model):
+            for node in graph:
+                input_names = [inp.name for inp in node.inputs if inp is not None]
                 if node.op_type == "Split":
                     # Split node's output consumers are the effective consumers
                     # of Split input
-                    has_multiple_consumers[node.input[0]] = True
+                    has_multiple_consumers[input_names[0]] = True
                 else:
-                    for inp in node.input:
-                        has_multiple_consumers[inp] = inp in seen
+                    for name in input_names:
+                        has_multiple_consumers[name] = name in seen
 
-                seen |= set(node.input)
+                seen |= set(input_names)
 
         del seen
 
-        nodes = self._nodes_by_name()
+        nodes = {
+            node.name: node
+            for graph in _iterate_graphs_recursive_ir(
+                model.graph, include_if=self._quantize_subgraphs
+            )
+            for node in graph
+        }
         for op in self.connected_graph.ordered_ops:
             if op.type not in op_types_to_tie:
                 continue
@@ -3057,7 +3158,7 @@ class QuantizationSimModel:
                     != input_qtzr._encoding_min_max_fixed_vals
                 ):
                     path = self._get_path_to_effective_quantizer(
-                        nodes[op.name].input[0]
+                        nodes[op.name].inputs[0]
                     )
                     if path and any(
                         has_multiple_consumers[node.outputs[0].name] for node in path
@@ -3074,7 +3175,7 @@ class QuantizationSimModel:
 
                 input_qtzr._merge_constraints(output_qtzr)
 
-                self._set_quantizer(out.name, node_input_map, input_qtzr)
+                self.qc_quantize_op_dict[out.name] = input_qtzr
 
     def to_onnx_qdq(
         self,
@@ -3149,7 +3250,7 @@ class QuantizationSimModel:
         """
         lstm_int32_cell_states = [
             name
-            for name, qtzr in self._lstm_cell_state_quantizers_ir(model.graph)
+            for name, qtzr in self._lstm_cell_state_quantizers(model.graph)
             if qtzr.enabled and qtzr.bitwidth == 32
         ]
 
@@ -3478,45 +3579,21 @@ class QuantizationSimModel:
             )
         return self._value_map_cache
 
-    def _build_name_to_node_maps(
-        self,
-    ) -> Tuple[Dict[str, List[onnx.NodeProto]], Dict[str, onnx.NodeProto]]:
-        """
-        Map every tensor name consumed by, or produced by, a node of the quantized graphs.
-
-        :return: Tuple of (input name -> consuming nodes, output name -> producing node)
-        """
-        input_name_to_nodes = defaultdict(list)
-        output_name_to_node = {}
-        for graph in self._graphs_to_quantize():
-            for node in graph.node:
-                for name in node.input:
-                    if name:
-                        input_name_to_nodes[name].append(node)
-                for name in node.output:
-                    if name:
-                        output_name_to_node[name] = node
-        return input_name_to_nodes, output_name_to_node
-
     def _reset_model(self, model: ModelProto):
         """
         Replace the sim's ModelProto with ``model`` and re-point every cached reference
-        (the sim's name maps, the tensors of the connected graph) at it.
+        (the sim's value map, the tensors of the connected graph) at it.
 
         Cached NodeProto/TensorProto references would otherwise keep the old model alive in memory
         and make lookups return stale nodes. The session is not rebuilt; see :meth:`_rebuild_session`.
 
-        The connected graph, and ``self._ir_model`` it represents, keep the graph from before
-        quantizers were inserted and only read the tensors of ``model``.
+        The connected graph keeps the graph from before quantizers were inserted and only reads
+        the tensors of ``model``.
 
         :param model: New ModelProto of the sim
         """
         self.model.model = model
         self._value_map_cache = None
-        self.input_name_to_nodes, self.output_name_to_node = (
-            self._build_name_to_node_maps()
-        )
-
         self.connected_graph._reset_model(onnx_ir.from_proto(model))  # pylint: disable=protected-access
 
     def fold_param_quantizers(self):
@@ -3686,7 +3763,10 @@ class QuantizationSimModel:
         if quantizer and quantizer.enabled:
             return tensor_name
 
-        path = self._get_path_to_effective_quantizer(tensor_name)
+        value = self._value_map().get(tensor_name)
+        path = (
+            self._get_path_to_effective_quantizer(value) if value is not None else None
+        )
 
         if path:
             *_, qc_quantize_op_node = path
@@ -3697,7 +3777,7 @@ class QuantizationSimModel:
         return None
 
     def _get_path_to_effective_quantizer(
-        self, tensor_name: str
+        self, value: onnx_ir.Value
     ) -> Optional[List[onnx_ir.Node]]:
         """
         Returns graph path from a tensor to the "effective" quantizer associated with it (if any).
@@ -3730,7 +3810,7 @@ class QuantizationSimModel:
                (Reason: Q(X) != X)
 
         Args:
-            tensor_name (str): Name of tensor for which to find the path to the effective quantizer
+            value (onnx_ir.Value): Tensor for which to find the path to the effective quantizer
 
         Returns:
             List of tensor name and onnx_ir.Node in alternating order,
@@ -3742,17 +3822,8 @@ class QuantizationSimModel:
              ... -> QcQuantizeOp -----> Transpose -----> ...
                         (Q)       (Y)      (T)     (X)
 
-            `_get_path_to_effective_quantizer("X")` returns [T, Q].
+            `_get_path_to_effective_quantizer(X)` returns [T, Q].
         """
-        value = self._value_map().get(tensor_name)
-        if value is None:
-            return None
-        return self._get_path_to_effective_quantizer_ir(value)
-
-    def _get_path_to_effective_quantizer_ir(
-        self, value: onnx_ir.Value
-    ) -> Optional[List[onnx_ir.Node]]:
-        """IR-native counterpart of :meth:`_get_path_to_effective_quantizer`."""
         producer = value.producer()
         path = [producer]
 
@@ -3808,10 +3879,12 @@ class QuantizationSimModel:
 
         return None
 
-    def _lstm_cell_state_quantizers_ir(
+    def _lstm_cell_state_quantizers(
         self, graph: onnx_ir.Graph
     ) -> Iterable[Tuple[str, QcQuantizeOp]]:
-        """IR-native counterpart of :meth:`_lstm_cell_state_quantizers`."""
+        """
+        Yields the name and quantizer of the cell state of each LSTM in ``graph`` and its subgraphs
+        """
         for node in graph.all_nodes():
             if node.op_type != "LSTM":
                 continue
@@ -3825,7 +3898,7 @@ class QuantizationSimModel:
                     yield Y_c.name, Y_c_qtzr
 
             if initial_c is not None:
-                path = self._get_path_to_effective_quantizer_ir(initial_c)
+                path = self._get_path_to_effective_quantizer(initial_c)
                 if path:
                     *_, qc_quantize_op_node = path
                     initial_c_name = qc_quantize_op_node.inputs[0].name
@@ -3849,7 +3922,7 @@ class QuantizationSimModel:
                 if initial_c_qtzr:
                     yield initial_c_name, initial_c_qtzr
 
-    def _tie_rnn_hidden_state_quantizers(self):
+    def _tie_rnn_hidden_state_quantizers(self, model: onnx_ir.Model):
         """
         Tie the hidden state and cell state (if applicable) quantizers of RNN/GRU/LSTM
 
@@ -3862,19 +3935,23 @@ class QuantizationSimModel:
                 B --------+--> RNN/GRU/LSTM --+--> Q_h --> Y_h
         initial_h --> Q_h-+                   +--> Q_c --> Y_c
         initial_c --> Q_c-+
+
+        Only updates `self.qc_quantize_op_dict`; see :meth:`_sync_quant_info`.
         """
         to_be_replaced: Dict[QcQuantizeOp, QcQuantizeOp] = {}
 
-        for node in self.model.model.graph.node:
+        for node in model.graph:
             if node.op_type not in ("LSTM", "GRU", "RNN"):
                 continue
 
-            X = node.input[0]
-            Y = node.output[0]
-            Y_h = node.output[1] if len(node.output) >= 2 else None
-            initial_h = node.input[5] if len(node.input) >= 6 else None
+            node_input = [inp.name if inp is not None else "" for inp in node.inputs]
+            node_output = [out.name for out in node.outputs]
+            X = node_input[0]
+            Y = node_output[0]
+            Y_h = node_output[1] if len(node_output) >= 2 else None
+            initial_h = node_input[5] if len(node_input) >= 6 else None
 
-            path = self._get_path_to_effective_quantizer(X)
+            path = self._get_path_to_effective_quantizer(node.inputs[0])
             if path:
                 *_, qc_quantize_op_node = path
                 X = qc_quantize_op_node.inputs[0].name
@@ -3888,7 +3965,7 @@ class QuantizationSimModel:
                 )
 
             if initial_h:
-                path = self._get_path_to_effective_quantizer(initial_h)
+                path = self._get_path_to_effective_quantizer(node.inputs[5])
                 if path:
                     *_, qc_quantize_op_node = path
                     initial_h = qc_quantize_op_node.inputs[0].name
@@ -3903,11 +3980,11 @@ class QuantizationSimModel:
             if node.op_type != "LSTM":
                 continue
 
-            Y_c = node.output[2] if len(node.output) >= 3 else None
-            initial_c = node.input[6] if len(node.input) >= 7 else None
+            Y_c = node_output[2] if len(node_output) >= 3 else None
+            initial_c = node_input[6] if len(node_input) >= 7 else None
 
             if Y_c and initial_c:
-                path = self._get_path_to_effective_quantizer(initial_c)
+                path = self._get_path_to_effective_quantizer(node.inputs[6])
                 if path:
                     *_, qc_quantize_op_node = path
                     initial_c = qc_quantize_op_node.inputs[0].name
@@ -3927,9 +4004,9 @@ class QuantizationSimModel:
                 if qtzr == old_qtzr:
                     new_qc_quantize_op_dict[name] = new_qtzr
 
-        self._set_quantizers(new_qc_quantize_op_dict, rebuild_session=False)
+        self.qc_quantize_op_dict.update(new_qc_quantize_op_dict)
 
-    def _tie_scan_quantizers(self):
+    def _tie_scan_quantizers(self, model: onnx_ir.Model):
         """
         Tie the quantizers on the boundary of each Scan to the quantizers of its body outputs:
 
@@ -3949,53 +4026,51 @@ class QuantizationSimModel:
 
         NOTE: Scan (opset >= 9) lists states before scanned tensors in its inputs, outputs and body alike.
         Only applies with subgraph quantization, since bodies are not quantized otherwise.
+        Only updates `self.qc_quantize_op_dict`; see :meth:`_sync_quant_info`.
         """
         if not self._quantize_subgraphs:
             return
 
-        for graph in self._graphs_to_quantize():
-            for node in graph.node:
+        for graph in self._graphs_to_quantize_ir(model):
+            for node in graph:
                 if node.op_type != "Scan":
                     continue
 
-                body = utils.get_node_attribute(node, "body")
-                num_carries = len(node.input) - utils.get_node_attribute(
-                    node, "num_scan_inputs"
+                body = node.attributes["body"].as_graph()
+                num_carries = (
+                    len(node.inputs) - node.attributes["num_scan_inputs"].as_int()
                 )
 
-                for i, body_output in enumerate(body.output):
-                    body_qtzr = self._effective_quantizer(body_output.name)
+                for i, body_output in enumerate(body.outputs):
+                    body_qtzr = self._effective_quantizer(body_output)
                     if not body_qtzr:
                         continue
 
                     self._replace_quantizer(
-                        self.qc_quantize_op_dict.get(node.output[i]), body_qtzr
+                        self.qc_quantize_op_dict.get(node.outputs[i].name), body_qtzr
                     )
                     if i < num_carries:
                         self._replace_quantizer(
-                            self._effective_quantizer(node.input[i]), body_qtzr
+                            self._effective_quantizer(node.inputs[i]), body_qtzr
                         )
                         self._replace_quantizer(
-                            self.qc_quantize_op_dict.get(body.input[i].name), body_qtzr
+                            self.qc_quantize_op_dict.get(body.inputs[i].name), body_qtzr
                         )
 
-                for i in range(num_carries, len(node.input)):
-                    outer_qtzr = self._effective_quantizer(node.input[i])
+                for i in range(num_carries, len(node.inputs)):
+                    outer_qtzr = self._effective_quantizer(node.inputs[i])
                     # Slicing along the scan axis moves the channel axis
                     if outer_qtzr and not outer_qtzr.quant_info.usePerChannelMode:
                         self._replace_quantizer(
-                            self.qc_quantize_op_dict.get(body.input[i].name), outer_qtzr
+                            self.qc_quantize_op_dict.get(body.inputs[i].name),
+                            outer_qtzr,
                         )
 
-        # _replace_quantizer() only updates the dict; point the graph's quantize nodes at the
-        # shared quantizers
-        self._set_quantizers(self.qc_quantize_op_dict, rebuild_session=False)
-
-    def _effective_quantizer(self, tensor_name: str) -> Optional[QcQuantizeOp]:
+    def _effective_quantizer(self, value: onnx_ir.Value) -> Optional[QcQuantizeOp]:
         """
-        Returns the effective quantizer of ``tensor_name`` (see _get_path_to_effective_quantizer)
+        Returns the effective quantizer of ``value`` (see _get_path_to_effective_quantizer)
         """
-        path = self._get_path_to_effective_quantizer(tensor_name)
+        path = self._get_path_to_effective_quantizer(value)
         if not path:
             return None
         *_, qc_quantize_op_node = path
@@ -4017,16 +4092,13 @@ class QuantizationSimModel:
             if qtzr is old_qtzr:
                 self.qc_quantize_op_dict[name] = new_qtzr
 
-    def _lstm_cell_state_quantizers(self) -> Iterable[Tuple[str, QcQuantizeOp]]:
-        return self._lstm_cell_state_quantizers_ir(
-            onnx_ir.from_proto(self.model.model).graph
-        )
-
     def _disable_lstm_cell_state_quantizers(self):
         """
         Disable cell state quantizers of LSTM
         """
-        for _, qtzr in self._lstm_cell_state_quantizers():
+        for _, qtzr in self._lstm_cell_state_quantizers(
+            onnx_ir.from_proto(self.model.model).graph
+        ):
             qtzr.enabled = False
 
     def _concretize_int32_lstm_cell_state_quantizers(self, scale: float = 2**-20):
@@ -4034,7 +4106,9 @@ class QuantizationSimModel:
         Create int32 cell state quantizers of LSTM
         By default, use scale = 2**-20 to match LPAI's requirement
         """
-        for _, qtzr in self._lstm_cell_state_quantizers():
+        for _, qtzr in self._lstm_cell_state_quantizers(
+            onnx_ir.from_proto(self.model.model).graph
+        ):
             if qtzr.data_type == QuantizationDataType.float:
                 # Float16 quantizers are not exported to onnx QDQ graph
                 continue
@@ -4825,7 +4899,7 @@ def _with_low_memory_cuda_options(providers: Sequence) -> list:
     return result
 
 
-def _default_providers(model: onnx.ModelProto) -> List[str]:
+def _default_providers(model: onnx_ir.Model) -> List[str]:
     """
     Execution providers for a sim built without ``providers``.
 
@@ -4887,6 +4961,10 @@ def _channel_axes_from_connected_graph(model: onnx_ir.Model) -> Dict[str, int]:
     axes = {}
 
     try:
+        # ConnectedGraph keys ops by node name. Name the nodes on a copy, as the sim does, so
+        # that unnamed nodes are not merged into one op
+        model = model.clone()
+        _fill_missing_node_names(model)
         connected_graph = ConnectedGraph(model)
     except Exception as e:
         raise RuntimeError(

@@ -650,7 +650,7 @@ def _update_standalone_batchnorm_ops(model: onnx_ir.Model):
 
 
 def _has_unfolded_batchnorms(
-    model: ModelProto, connected_graph: ConnectedGraph | None = None
+    model: onnx_ir.Model, connected_graph: ConnectedGraph | None = None
 ) -> bool:
     """
     Check if the model has any BatchNormalization layers that can be folded.
@@ -663,7 +663,7 @@ def _has_unfolded_batchnorms(
         True if there are foldable BatchNormalization layers, False otherwise.
     """
     if connected_graph is None:
-        connected_graph = ConnectedGraph(onnx_ir.from_proto(model))
+        connected_graph = ConnectedGraph(model)
     if not _has_batchnorm_ops(connected_graph):
         return False
     conv_bn_pairs, bn_conv_pairs = find_all_batch_norms_to_fold(connected_graph)
