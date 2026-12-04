@@ -19,7 +19,7 @@ from aimet_torch.v2.nn import QuantizationMixin
 from aimet_torch.v2.quantization.affine import Quantize, QuantizeDequantize
 from aimet_torch.v2.quantization.encoding_analyzer import MinMaxEncodingAnalyzer
 from aimet_torch._base.nn.modules.custom import Add
-from aimet_torch import onnx_utils
+from aimet_torch import elementwise_ops, onnx_utils
 from aimet_torch.v2.quantsim import QuantizationSimModel
 from aimet_torch.onnx_utils import OnnxExportApiArgs
 
@@ -40,6 +40,53 @@ def set_encoding_version(version):
         yield
     finally:
         quantsim_common.encoding_version = old_version
+
+
+@contextlib.contextmanager
+def set_export_to_onnx_direct(export_to_onnx_direct):
+    old_value = onnx_utils.EXPORT_TO_ONNX_DIRECT
+    onnx_utils.EXPORT_TO_ONNX_DIRECT = export_to_onnx_direct
+    try:
+        yield
+    finally:
+        onnx_utils.EXPORT_TO_ONNX_DIRECT = old_value
+
+
+def _export_direct(sim, dummy_input):
+    """Export sim with direct ONNX export; return the ONNX model and activation encoding names"""
+    with set_export_to_onnx_direct(True), tempfile.TemporaryDirectory() as path:
+        sim.export(path, "model", dummy_input)
+        onnx_model = onnx.load(os.path.join(path, "model.onnx"))
+        with open(os.path.join(path, "model.encodings")) as f:
+            encodings = json.load(f)
+    return onnx_model, {enc["name"] for enc in encodings["activation_encodings"]}
+
+
+class ScatterNDConstantDataModel(torch.nn.Module):
+    """ScatterND whose data input is a constant buffer; ScatterND exports to ~40 ONNX ops"""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("data", torch.zeros(1, 4, 8, 8))
+        self.reduce = elementwise_ops.Sum()
+        self.reshape = elementwise_ops.Reshape()
+        self.scatter = elementwise_ops.ScatterND()
+
+    def forward(self, x, index):
+        updates = self.reshape(self.reduce(x, dim=(2,), keepdim=False), [-1, 4, 1, 8])
+        return self.scatter(self.data, index, updates)
+
+
+class ConvPixelUnshuffleModel(torch.nn.Module):
+    """PixelUnshuffle exports to several ONNX ops (Reshape, Transpose, Reshape)"""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 1)
+        self.unshuffle = torch.nn.PixelUnshuffle(2)
+
+    def forward(self, x):
+        return self.unshuffle(self.conv(x))
 
 
 class DummyModel(torch.nn.Module):
@@ -405,6 +452,66 @@ class TestQuantsimOnnxExport:
                 encoding_data = json.load(json_file)
 
         assert len(encoding_data["activation_encodings"]) == 3
+
+    def test_multi_op_layer_input_encodings_not_misplaced(self, caplog):
+        """
+        Given: A ScatterND layer (exported as ~40 ONNX ops) whose data input is a constant buffer, so its
+               3 input quantizers don't map one-to-one to the 2 tensors entering the layer from outside
+        When: Exporting with direct ONNX export
+        Then: No input encoding of the layer is written onto the index or updates tensors
+        """
+
+        x = torch.randn(1, 4, 8, 8)
+        index = torch.tensor([[[[0, 0, 3]], [[0, 1, 3]], [[0, 2, 3]], [[0, 3, 3]]]])
+        sim = QuantizationSimModel(
+            ScatterNDConstantDataModel().eval(),
+            (x, index),
+            default_output_bw=16,
+            default_param_bw=8,
+        )
+        assert sim.model.scatter.input_quantizers[0] is not None
+        sim.compute_encodings(lambda m: m(x, index))
+
+        with caplog.at_level(logging.WARNING):
+            onnx_model, act_names = _export_direct(sim, (x, index))
+
+        (reshape_node,) = [
+            n for n in onnx_model.graph.node if n.name == "/reshape/Reshape"
+        ]
+        updates = reshape_node.output[0]
+        index_input = onnx_model.graph.input[1].name
+        assert updates not in act_names
+        assert index_input not in act_names
+        # Output encoding of the layer is still exported
+        (scatter_node,) = [
+            n for n in onnx_model.graph.node if n.name == "/scatter/ScatterND"
+        ]
+        assert scatter_node.output[0] in act_names
+        assert "Skipping input encodings of layer: scatter" in caplog.text
+
+    def test_multi_op_layer_single_input_encoding(self):
+        """
+        Given: A PixelUnshuffle layer that exports to several ONNX ops (Reshape, Transpose, Reshape) with one
+               input from outside the layer
+        When: Exporting with direct ONNX export
+        Then: The layer's input encoding is written onto that input tensor
+        """
+
+        x = torch.randn(1, 4, 8, 8)
+        sim = QuantizationSimModel(ConvPixelUnshuffleModel().eval(), x)
+        sim.model.conv.output_quantizers[0] = None
+        sim.model.unshuffle.input_quantizers[0] = QuantizeDequantize(
+            (), bitwidth=8, symmetric=False
+        )
+        sim.compute_encodings(lambda m: m(x))
+
+        onnx_model, act_names = _export_direct(sim, x)
+        unshuffle_ops = [
+            n for n in onnx_model.graph.node if n.name.startswith("/unshuffle/")
+        ]
+        assert len(unshuffle_ops) > 1
+        (conv_node,) = [n for n in onnx_model.graph.node if n.name == "/conv/Conv"]
+        assert conv_node.output[0] in act_names
 
     @torch.no_grad()
     @pytest.mark.skipif(

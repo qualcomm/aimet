@@ -24,6 +24,7 @@ from typing import (
     Mapping,
     Tuple,
     Type,
+    Set,
 )
 
 import torch
@@ -1460,6 +1461,7 @@ class _QuantizationSimModelBase(ABC):
                 activation_encodings_torch,
                 layers_to_onnx_op_names,
                 tensor_to_quantizer_map,
+                valid_param_set,
             )
             # ---------------------------------------
             # Update encodings for output activations
@@ -1627,6 +1629,7 @@ class _QuantizationSimModelBase(ABC):
         activation_encodings_torch: Dict,
         layers_to_onnx_op_names: Dict[str, str],
         tensor_to_quantizer_map: Dict,
+        valid_param_set: Optional[Set[str]] = None,
     ):
         input_encodings = layer.export_input_encodings(quantsim.encoding_version)
         # skip layer if it has no input encodings.
@@ -1634,8 +1637,14 @@ class _QuantizationSimModelBase(ABC):
             return
 
         input_tensors = cls._get_layer_input_tensors(
-            layer, layer_name, op_to_io_tensor_map, layers_to_onnx_op_names
+            layer,
+            layer_name,
+            op_to_io_tensor_map,
+            layers_to_onnx_op_names,
+            valid_param_set,
         )
+        if input_tensors is None:
+            return
 
         if len(input_tensors) != len(input_encodings):
             logger.warning(
@@ -1686,7 +1695,8 @@ class _QuantizationSimModelBase(ABC):
         layer_name: str,
         op_to_io_tensor_map: Dict,
         layers_to_onnx_op_names: Dict[str, str] = None,
-    ) -> List[str]:
+        valid_param_set: Optional[Set[str]] = None,
+    ) -> Optional[List[str]]:
         """
         This function returns the list of input tensor names mapped from a PyTorch Op.
 
@@ -1694,7 +1704,9 @@ class _QuantizationSimModelBase(ABC):
         :param layer_name: Name of the PyTorch layer
         :param op_to_io_tensor_map: ONNX or Torch Script map of layer name to it's input/output tensors
         :param layers_to_onnx_op_names: Dictionary mapping PyTorch layer names to names of corresponding ONNX ops
-        :return: list of input tensor names.
+        :param valid_param_set: Names of initializers consumed by the ONNX graph
+        :return: list of input tensor names, or None if the layer's input quantizers can't be mapped to
+            ONNX tensors unambiguously.
         """
 
         param_inputs = [
@@ -1719,6 +1731,16 @@ class _QuantizationSimModelBase(ABC):
                 for op_output in op_to_io_tensor_map[op_name].outputs:
                     onnx_op_outputs.add(op_output)
 
+            if len(op_names) > 1:
+                return cls._get_multi_op_layer_input_tensors(
+                    layer,
+                    layer_name,
+                    op_names,
+                    op_to_io_tensor_map,
+                    onnx_op_outputs,
+                    set(param_inputs) | (valid_param_set or set()),
+                )
+
             start_op_names = []
             start_op_names_set = set()
             for op_name in op_names:
@@ -1740,6 +1762,58 @@ class _QuantizationSimModelBase(ABC):
                 ):
                     input_tensors.append(input_tensor)
                     input_tensors_set.add(input_tensor)
+
+        return input_tensors
+
+    @staticmethod
+    def _get_multi_op_layer_input_tensors(
+        layer: torch.nn.Module,
+        layer_name: str,
+        op_names: List[str],
+        op_to_io_tensor_map: Dict,
+        onnx_op_outputs: Set[str],
+        excluded_inputs: Set[str],
+    ) -> Optional[List[str]]:
+        """
+        Returns the input tensors of a layer that exports to several ONNX ops, in graph order.
+
+        Only tensors coming from outside the layer are considered; inputs produced inside the layer and
+        params/initializers (e.g. constant-folded shapes) are skipped. The input quantizers are mapped to these
+        tensors by position, so if their counts differ, None is returned instead of guessing.
+
+        :param layer: layer as torch.nn.Module
+        :param layer_name: Name of the PyTorch layer
+        :param op_names: Names of the ONNX ops the layer exports to, in graph order
+        :param op_to_io_tensor_map: ONNX map of op name to its input/output tensors
+        :param onnx_op_outputs: Output tensors of the ops in op_names
+        :param excluded_inputs: Params and initializers, which aren't activation inputs of the layer
+        :return: list of input tensor names, or None if they can't be mapped to the input quantizers.
+        """
+        input_tensors = []
+        input_tensors_set = set()
+        for op_name in op_names:
+            for inp in op_to_io_tensor_map[op_name].inputs:
+                if (
+                    inp
+                    and inp not in onnx_op_outputs
+                    and inp not in excluded_inputs
+                    and inp not in input_tensors_set
+                ):
+                    input_tensors.append(inp)
+                    input_tensors_set.add(inp)
+
+        num_input_quantizers = len(layer.input_quantizers)
+        if len(input_tensors) != num_input_quantizers:
+            logger.warning(
+                "Skipping input encodings of layer: %s. It exports to %d ONNX ops with %d input tensors %s, "
+                "which can't be mapped to its %d input quantizers",
+                layer_name,
+                len(op_names),
+                len(input_tensors),
+                input_tensors,
+                num_input_quantizers,
+            )
+            return None
 
         return input_tensors
 
