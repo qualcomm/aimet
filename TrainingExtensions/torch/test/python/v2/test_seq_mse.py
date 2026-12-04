@@ -199,6 +199,64 @@ class TestSeqMse:
             assert not torch.allclose(before.min, after.min)
             assert not torch.allclose(before.max, after.max)
 
+    @pytest.mark.parametrize("loss_fn", ["mse", "l1", "sqnr"])
+    def test_optimize_module_per_tensor_minimizes_total_loss(self, loss_fn):
+        """
+        Given: A Linear with a 4-bit per-tensor weight quantizer, and one output channel with an
+               outlier that wants the full range while every other channel wants a smaller one
+        When: optimize_module is run
+        Then: It picks the single candidate with the lowest loss summed over all channels, not
+              the largest of the candidates each channel would pick on its own
+        """
+        torch.manual_seed(0)
+        linear = torch.nn.Linear(64, 32)
+        with torch.no_grad():
+            linear.weight.mul_(0.1)
+            # Large enough that channel 0 alone picks the full range, small enough that
+            # clipping it costs less in total than coarse steps on every other channel
+            linear.weight[0, 0] = 0.4
+        wrapper = QuantizationMixin.from_module(linear)
+        quantizer = QuantizeDequantize(shape=(), bitwidth=4, symmetric=True)
+        wrapper.param_quantizers["weight"] = quantizer
+        with quantizer.compute_encodings():
+            _ = quantizer(wrapper.weight.data)
+
+        x = torch.randn(4, 16, 64)
+        params = SeqMseParams(num_batches=4, num_candidates=20, loss_fn=loss_fn)
+        min_tensor, max_tensor = quantizer.get_min(), quantizer.get_max()
+
+        # Brute force: total loss of every candidate, summed over channels and batches
+        total_losses = []
+        for i in range(params.num_candidates):
+            cand_min, cand_max = SequentialMse._get_candidate(
+                i, params.num_candidates, min_tensor, max_tensor
+            )
+            SequentialMse.compute_param_encodings(quantizer, cand_min, cand_max)
+            wq = SequentialMse._get_quantized_weight(wrapper)
+            with torch.no_grad():
+                total_losses.append(
+                    sum(
+                        SequentialMse._compute_loss(
+                            wrapper, batch, batch, wrapper.weight, wq, params
+                        ).sum()
+                        for batch in x
+                    )
+                )
+        best = int(torch.stack(total_losses).argmin())
+        assert best != params.num_candidates - 1, (
+            "test setup: the largest candidate should not be the best"
+        )
+        expected_min, expected_max = SequentialMse._get_candidate(
+            best, params.num_candidates, min_tensor, max_tensor
+        )
+        SequentialMse.compute_param_encodings(quantizer, min_tensor, max_tensor)
+
+        optimize_module(wrapper, x, x, params)
+
+        after = quantizer.get_encodings()
+        assert torch.allclose(after.max, expected_max, rtol=1e-4)
+        assert torch.allclose(after.min, expected_min, rtol=1e-4)
+
     @pytest.mark.parametrize(
         "quantizer_shape, block_size",
         [[[], None], [[128, 1], None], [[128, 8], [-1, -1]]],
