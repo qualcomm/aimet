@@ -78,9 +78,29 @@ class R1RotationPass(RotationPass):
         """Fuse norms, rotate backbone, optionally rotate external embedding and merger_linear2."""
         R1 = hadamard_rotation_matrix(ctx.backbone_hidden_size)
 
-        # Norm fusion also writes the head weight, so untie it before either
-        # fusion or rotation can modify the embedding table.
-        _untie_lm_head_weights(ctx.backbone_topology)
+        # Untie shared head weights before norm fusion writes into them.
+        topology = ctx.backbone_topology
+        embedding_tables = {node.inputs[0] for node in topology.embed_tokens}
+        for node in topology.lm_head:
+            weight, _ = get_weight_value(node)
+            if weight not in embedding_tables:
+                continue
+            array = static_tensor(weight).numpy()
+            if node.inputs[1] is not weight:
+                # Fold the head's Transpose into its private initializer.
+                perm = node.inputs[1].producer().attributes.get("perm")
+                array = np.transpose(
+                    array, perm.as_ints() if perm is not None else None
+                )
+            name = unique_name(
+                f"{weight.name}_spinquant_lm_head",
+                set(onnx_ir.convenience.create_value_mapping(node.graph)),
+            )
+            head_weight = onnx_ir.val(
+                name, const_value=onnx_ir.tensor(array.copy(), name=name)
+            )
+            node.graph.register_initializer(head_weight)
+            node.replace_input_with(1, head_weight)
 
         # R1 absorbs RMSNorm scale into the downstream linears it reads from,
         # so norm fusion is part of R1 (not of every rotation).
@@ -114,31 +134,6 @@ class R1RotationPass(RotationPass):
                 ctx.backbone_hidden_size,
             )
             _rotate_merger_linear2(ctx.visual_merger_linear2, R1)
-
-
-def _untie_lm_head_weights(role_map: IrLlmTopology) -> None:
-    """Give heads sharing an embedding table independent static weight inputs."""
-    embedding_tables = {node.inputs[0] for node in role_map.embed_tokens}
-    for node in role_map.lm_head:
-        weight_value, _ = get_weight_value(node)
-        if weight_value not in embedding_tables:
-            continue
-
-        array = static_tensor(weight_value).numpy()
-        if node.inputs[1] is not weight_value:
-            # Materialize the Transpose on this head's branch only. Other
-            # consumers of the original table or Transpose remain connected.
-            transpose = node.inputs[1].producer()
-            perm = transpose.attributes.get("perm")
-            array = np.transpose(array, perm.as_ints() if perm is not None else None)
-
-        names = set(onnx_ir.convenience.create_value_mapping(node.graph))
-        name = unique_name(f"{weight_value.name}_spinquant_lm_head", names)
-        independent_weight = onnx_ir.val(
-            name, const_value=onnx_ir.tensor(array.copy(), name=name)
-        )
-        node.graph.register_initializer(independent_weight)
-        node.replace_input_with(1, independent_weight)
 
 
 def _rotate_backbone(
