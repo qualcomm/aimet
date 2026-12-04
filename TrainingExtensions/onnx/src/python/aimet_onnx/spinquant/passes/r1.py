@@ -96,9 +96,7 @@ class R1RotationPass(RotationPass):
                 f"{weight.name}_spinquant_lm_head",
                 set(onnx_ir.convenience.create_value_mapping(node.graph)),
             )
-            head_weight = onnx_ir.val(
-                name, const_value=onnx_ir.tensor(array.copy(), name=name)
-            )
+            head_weight = onnx_ir.val(name, const_value=onnx_ir.tensor(array))
             node.graph.register_initializer(head_weight)
             node.replace_input_with(1, head_weight)
 
