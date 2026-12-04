@@ -30,7 +30,7 @@ import torch
 
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.common.onnx._utils import _is_grid_preserving_op
-from aimet_onnx.ir_utils import static_tensor
+from aimet_onnx.ir_utils import static_tensor, unique_name
 
 from aimet_onnx.llm_topology.ir_adapter import IrLlmTopology
 from aimet_onnx.llm_topology.ir_analysis import get_weight_value
@@ -77,6 +77,28 @@ class R1RotationPass(RotationPass):
     def apply(self, ctx: SpinquantContext) -> None:
         """Fuse norms, rotate backbone, optionally rotate external embedding and merger_linear2."""
         R1 = hadamard_rotation_matrix(ctx.backbone_hidden_size)
+
+        # Untie shared head weights before norm fusion writes into them.
+        topology = ctx.backbone_topology
+        embedding_tables = {node.inputs[0] for node in topology.embed_tokens}
+        for node in topology.lm_head:
+            weight, _ = get_weight_value(node)
+            if weight not in embedding_tables:
+                continue
+            array = static_tensor(weight).numpy()
+            if node.inputs[1] is not weight:
+                # Fold the head's Transpose into its private initializer.
+                perm = node.inputs[1].producer().attributes.get("perm")
+                array = np.transpose(
+                    array, perm.as_ints() if perm is not None else None
+                )
+            name = unique_name(
+                f"{weight.name}_spinquant_lm_head",
+                set(onnx_ir.convenience.create_value_mapping(node.graph)),
+            )
+            head_weight = onnx_ir.val(name, const_value=onnx_ir.tensor(array))
+            node.graph.register_initializer(head_weight)
+            node.replace_input_with(1, head_weight)
 
         # R1 absorbs RMSNorm scale into the downstream linears it reads from,
         # so norm fusion is part of R1 (not of every rotation).
