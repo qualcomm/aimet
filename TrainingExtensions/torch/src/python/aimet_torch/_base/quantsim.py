@@ -1719,13 +1719,16 @@ class _QuantizationSimModelBase(ABC):
                 for op_output in op_to_io_tensor_map[op_name].outputs:
                     onnx_op_outputs.add(op_output)
 
-            start_op_names = set()
+            start_op_names = []
+            start_op_names_set = set()
             for op_name in op_names:
                 # For each op's inputs, if the input comes from an op not associated with this layer, add it to
                 # start_op_names.
                 for inp in op_to_io_tensor_map[op_name].inputs:
                     if inp not in onnx_op_outputs and inp not in param_inputs:
-                        start_op_names.add(op_name)
+                        if op_name not in start_op_names_set:
+                            start_op_names.append(op_name)
+                            start_op_names_set.add(op_name)
 
         input_tensors = []
         input_tensors_set = set()
