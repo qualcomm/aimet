@@ -30,6 +30,8 @@ from aimet_torch.experimental.omniquant._utils import (
     SUPPORTED_QUANTIZED_MODULES,
 )
 from aimet_torch.v2.quantsim import QuantizationSimModel
+from aimet_torch.v2.nn import QuantizationMixin
+from transformers import LlamaConfig, LlamaForCausalLM
 
 
 @contextlib.contextmanager
@@ -378,6 +380,86 @@ class TestOmniquant:
         # peft model output should be different from base model output.
         assert not torch.allclose(let_output, peft_let_output, atol=1e-5)
         assert torch.allclose(peft_let_output, peft_ori_output, atol=1e-5)
+
+
+def _get_gqa_llama():
+    """Tiny Llama with grouped-query attention: 4 query heads share 2 KV heads (head_dim 8)"""
+    torch.manual_seed(42)
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    return LlamaForCausalLM(config).eval()
+
+
+class TestOmniquantGqa:
+    """LET scales on the (v_proj, o_proj) pair must cancel out under grouped-query attention"""
+
+    def test_let_quantizer_gqa_equivalence(self):
+        """
+        Given: A GQA Llama with LET quantizers on v_proj/o_proj and a nonuniform v_proj scale
+        When: Running the model with quantization disabled
+        Then: Logits match the original model
+        """
+        model = _get_gqa_llama()
+        config = model.config
+        input_ids = torch.randint(0, config.vocab_size, (1, 8))
+        with torch.no_grad():
+            out_fp = model(input_ids).logits
+
+        attn = model.model.layers[0].self_attn
+        attn.v_proj = QuantizationMixin.from_module(attn.v_proj)
+        attn.o_proj = QuantizationMixin.from_module(attn.o_proj)
+        for module in (attn.v_proj, attn.o_proj):
+            # pylint: disable=protected-access
+            module._remove_activation_quantizers()
+            module.param_quantizers["weight"] = None
+        replace_with_omniquant_weight_quantizers([attn])
+
+        num_repeats = config.num_attention_heads // config.num_key_value_heads
+        decoder_processor.TransformerProcessor.init_let_params(
+            [_LetPair([attn.v_proj], [attn.o_proj])],
+            num_repeats,
+            config.num_key_value_heads,
+        )
+        scale = attn.v_proj.param_quantizers["weight"].prev_scale
+        with torch.no_grad():
+            scale.copy_(torch.linspace(0.35, 2.1, scale.numel()))
+            out_let = model(input_ids).logits
+
+        assert torch.allclose(out_let, out_fp, atol=1e-5)
+
+    def test_update_base_model_with_omniquant_metadata_gqa(self):
+        """
+        Given: OmniQuant metadata with a nonuniform scale for the (v_proj, o_proj) pair of a GQA Llama
+        When: Applying it with update_base_model_with_omniquant_metadata
+        Then: Logits match the original model
+        """
+        model = _get_gqa_llama()
+        input_ids = torch.randint(0, model.config.vocab_size, (1, 8))
+        with torch.no_grad():
+            out_fp = model(input_ids).logits
+
+        num_v_channels = model.model.layers[0].self_attn.v_proj.out_features
+        scale = np.linspace(0.35, 2.1, num_v_channels, dtype=np.float32)
+        metadata = {
+            "model.layers.0.self_attn.v_proj.prev": scale,
+            "model.layers.0.self_attn.o_proj.foll": scale,
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            metadata_path = os.path.join(tempdir, "metadata.safetensor")
+            save_file(metadata, metadata_path)
+            omniquant_optimizer.update_base_model_with_omniquant_metadata(
+                model, metadata_path
+            )
+
+        with torch.no_grad():
+            out_let = model(input_ids).logits
+        assert torch.allclose(out_let, out_fp, atol=1e-5)
 
 
 test = TestOmniquant()
