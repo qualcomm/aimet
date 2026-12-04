@@ -1586,6 +1586,25 @@ class TestFindR3Anchors:
 class TestApplySpinquant:
     """End-to-end tests for apply_spinquant"""
 
+    def test_r1_preserves_logits_with_tied_embedding(self):
+        torch.manual_seed(0)
+        decoder = LlamaStyleDecoder().double()
+        decoder.lm_head.weight = decoder.embed_tokens.weight
+        decoder.norm.weight = torch.linspace(0.5, 2.0, _H, dtype=torch.float64)
+        token_ids = torch.arange(_B * _SEQ).reshape(_B, _SEQ)
+        model = _export_to_onnx(decoder, token_ids, do_constant_folding=False)
+        topology = analyze_llm_topology(model, STRUCTURAL_MODEL_TYPE)
+        roles = resolve_topology(topology, to_ir(model))
+        # Ensure the exporter preserved the shared initializer.
+        assert _get_weight_value(roles.lm_head[0])[0] is roles.embed_tokens[0].inputs[0]
+
+        expected = _run_model(model, token_ids.numpy())
+        apply_spinquant(model, topology=topology)
+        onnx.checker.check_model(model)
+        np.testing.assert_allclose(
+            _run_model(model, token_ids.numpy()), expected, rtol=1e-12, atol=1e-12
+        )
+
     @pytest.mark.parametrize(
         "decoder_cls",
         [LlamaStyleDecoder, Qwen3StyleDecoder, Phi3StyleDecoder],
