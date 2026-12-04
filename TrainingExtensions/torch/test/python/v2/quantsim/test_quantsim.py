@@ -3229,6 +3229,47 @@ def test_reused_conv():
     model = torch.nn.Sequential(conv, conv)  # conv1 is used multiple times
     sim = aimet_torch.QuantizationSimModel(model, torch.randn(1, 3, 10, 10))
     assert sim.model[0].param_quantizers["weight"].shape == (3, 1, 1, 1)
+    # Both slots hold the same quantized module, so both invocations are quantized
+    assert sim.model[1] is sim.model[0]
+
+
+class _LinearAliasedUnderTwoParents(torch.nn.Module):
+    """The same Linear registered as a direct child and inside a Sequential"""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(8, 8)
+        self.block = torch.nn.Sequential(self.linear, torch.nn.ReLU())
+
+    def forward(self, x):
+        return self.block(self.linear(x))
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_shared_module_aliases_stay_shared(in_place):
+    """
+    Given: A Linear registered under two names, as a direct child and inside a Sequential
+    When: QuantizationSimModel converts the model
+    Then: Both names refer to the same QuantizedLinear, rather than one of them being left
+          as the original floating-point Linear
+    """
+    model = _LinearAliasedUnderTwoParents()
+    x = torch.randn(2, 8)
+    sim = aimet_torch.QuantizationSimModel(model, x, in_place=in_place)
+
+    assert isinstance(sim.model.linear, QuantizedLinear)
+    assert sim.model.block[0] is sim.model.linear
+
+    if not in_place:
+        # The original model, and its alias, are left untouched
+        assert type(model.linear) is torch.nn.Linear
+        assert model.block[0] is model.linear
+
+    sim.compute_encodings(lambda m: m(x))
+    with torch.no_grad():
+        out = sim.model(x)
+        expected = sim.model.block[1](sim.model.linear(sim.model.linear(x)))
+    assert torch.equal(out, expected)
 
 
 def test_input_quantizer_with_legacy_impl():
