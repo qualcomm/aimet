@@ -179,14 +179,23 @@ def _max_representable_value(precision: "Float") -> float:
     Mirrors DlQuantization::QuantizationType::Float, which performs the same derivation
     for the quantization runtime. The two must agree, which
     test_python_max_representable_value_matches_runtime checks for every supported format.
+
+    Exception: finite sub-byte formats (OCP MX FP4 E2M1, FP6 E2M3/E3M2) have no NaN
+    encoding at all. The C++ runtime does not simulate them and still applies the FP8 "fn"
+    convention to them.
     """
     exponent_bits = precision.exponent_bits
     mantissa_bits = precision.mantissa_bits
     mantissa_unit = 2.0**-mantissa_bits
     exponent_bias = 2 ** (exponent_bits - 1) - 1 + (1 if precision.unsigned_zero else 0)
+    bitwidth = 1 + exponent_bits + mantissa_bits
 
     if precision.unsigned_zero:
         # fnuz formats spend no encoding on infinities or negative zero
+        max_exponent = 2**exponent_bits - 1 - exponent_bias
+        max_mantissa = 2.0 - mantissa_unit
+    elif precision.finite and bitwidth < 8:
+        # OCP MX sub-byte formats reserve no encoding for inf/NaN: e.g. e2m1 max is 6.0
         max_exponent = 2**exponent_bits - 1 - exponent_bias
         max_mantissa = 2.0 - mantissa_unit
     elif precision.finite:

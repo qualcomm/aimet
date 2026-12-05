@@ -26,6 +26,9 @@ def test_qtypes():
     assert QTYPE_ALIASES["float16"].exponent_bits == 5
     assert qtype.from_string("float8e4m3fn") == QTYPE_ALIASES["float8e4m3fn"]
     assert qtype.from_string("float8e5m2") == QTYPE_ALIASES["float8e5m2"]
+    # ONNX FLOAT4E2M1 (OCP FP4) is finite: it has no inf/NaN encodings
+    assert qtype.from_string("float4e2m1") == qtype.float(2, 1, True, False)
+    assert str(qtype.float(2, 1, True, False)) == "float4e2m1"
 
 
 def test_invalid_qtypes():

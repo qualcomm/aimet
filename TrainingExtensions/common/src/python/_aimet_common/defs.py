@@ -651,6 +651,11 @@ float8e4m3fn = qtype.float(
 float8e5m2 = qtype.float(
     exponent_bits=5, mantissa_bits=2, finite=False, unsigned_zero=False
 )
+# OCP FP4 E2M1, the element type of MXFP4. Named after onnx.TensorProto.FLOAT4E2M1.
+# Not yet exported in __all__: it can't be used as a quantizer precision on its own.
+float4e2m1 = qtype.float(
+    exponent_bits=2, mantissa_bits=1, finite=True, unsigned_zero=False
+)
 
 QTYPE_ALIASES = {
     "int2": int2,
@@ -661,4 +666,5 @@ QTYPE_ALIASES = {
     "float32": float32,
     "float8e4m3fn": float8e4m3fn,
     "float8e5m2": float8e5m2,
+    "float4e2m1": float4e2m1,
 }

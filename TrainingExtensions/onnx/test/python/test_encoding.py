@@ -8,15 +8,21 @@ import pytest
 import numpy as np
 from aimet_onnx._encoding import (
     AffineEncoding,
+    EncodingBase,
     LPBQEncoding,
     FloatEncoding,
+    _MXFP4Encoding,
     _float16,
     _bfloat16,
+    _float4e2m1,
     _float8e4m3fn,
     _float8e5m2,
 )
-from aimet_onnx.common import libpymo
-from aimet_onnx.common.defs import qtype
+from aimet_onnx.common import libpymo, libquant_info
+from aimet_onnx.common.defs import QuantScheme, qtype
+from aimet_onnx.common.quantsim import create_encoding_from_min_max_for_precision
+from aimet_onnx._encoding import _max_representable_value
+from aimet_onnx.qc_quantize_op import OpMode, QcQuantizeOp, TensorQuantizerParams
 
 
 @pytest.mark.parametrize("dtype", ["int8", "uint8"])
@@ -517,3 +523,210 @@ def test_float8_encoding_equality_distinguishes_formats():
     assert _scaled("float8e4m3fn", 0.5) == _scaled("float8e4m3fn", 0.5)
     # A scaled encoding is never equal to the bare format constant
     assert _scaled("float8e4m3fn", 0.5) != _float8e4m3fn
+
+
+def _mxfp4_scale() -> np.ndarray:
+    """(out_channels=3, num_blocks=2) grid of float8e8m0 scales, including both range ends."""
+    return np.array([[0.5, 2.0**-127], [1.0, 2.0**127], [4.0, 0.125]])
+
+
+def test_float4e2m1_format():
+    """
+    e2m1 has no NaN encoding, so all of its top exponent is usable: max = 1.5 * 2**2.
+    The FP8 "fn" convention (all-ones mantissa at the top exponent is NaN) would give 4.0.
+    """
+    assert _float4e2m1.dtype == "float4e2m1"
+    assert _float4e2m1.bitwidth == 4
+    assert _float4e2m1.max_representable == 6.0
+    assert qtype.from_string("float4e2m1") == qtype.float(2, 1, True, False)
+
+    # The shared helper also builds encodings from min/max, so it must agree
+    assert _max_representable_value(qtype.from_string("float4e2m1")) == 6.0
+    tf_encoding = create_encoding_from_min_max_for_precision(
+        -6.0, 6.0, qtype.from_string("float4e2m1"), use_symmetric_encodings=True
+    )
+    assert tf_encoding.delta == 1.0
+    assert tf_encoding.max == 6.0
+
+    (tf_encoding,) = FloatEncoding(
+        2, 1, True, False, scale=np.array(0.5)
+    ).to_TfEncoding()
+    assert tf_encoding.max == 3.0
+    assert tf_encoding.min == -3.0
+    assert tf_encoding.bw == 4
+
+
+@pytest.mark.parametrize(
+    "exponent_bits, mantissa_bits, expected_max",
+    [(2, 1, 6.0), (2, 3, 7.5), (3, 2, 28.0)],
+    ids=["fp4_e2m1", "fp6_e2m3", "fp6_e3m2"],
+)
+def test_mx_sub_byte_float_max_representable(
+    exponent_bits, mantissa_bits, expected_max
+):
+    """Max values of the OCP MX sub-byte formats, none of which encode inf/NaN."""
+    precision = qtype.float(exponent_bits, mantissa_bits, finite=True)
+    assert _max_representable_value(precision) == expected_max
+
+
+@pytest.mark.parametrize("scale_dtype", [np.float32, np.float64])
+def test_mxfp4_encoding(scale_dtype):
+    scale = _mxfp4_scale().astype(scale_dtype)
+    e = _MXFP4Encoding(scale, channel_axis=0, block_axis=1, block_size=32)
+
+    assert e.dtype == "float4e2m1"
+    assert e.bitwidth == 4
+    assert e.max_representable == 6.0
+    assert e.is_scaled
+    assert e._encoding_type().name == "PER_BLOCK"
+
+
+def test_mxfp4_encoding_2_0_0_round_trip():
+    """
+    The 2.0.0 schema has no MXFP4 dtype; MXFP4 is a blockwise float4e2m1 encoding, as
+    aimet-torch exports it. Generic dispatch parses float4e2m1 as MXFP4.
+    """
+    e = _MXFP4Encoding(_mxfp4_scale(), channel_axis=0, block_axis=1, block_size=32)
+    d = e.to_qnn_encoding_dict("2.0.0")
+    assert d == {
+        "output_dtype": "float4e2m1",
+        "y_scale": _mxfp4_scale().tolist(),
+        "axis": 1,
+        "block_size": 32,
+    }
+
+    loaded = EncodingBase.from_qnn_encoding_dict(d, default_channel_axis=0)
+    assert type(loaded) is _MXFP4Encoding
+    assert loaded == e
+    assert _MXFP4Encoding.from_qnn_encoding_dict(d, default_channel_axis=0) == e
+
+    # Parsing as FloatEncoding explicitly skips the MXFP4 checks; it converts back.
+    generic = FloatEncoding.from_qnn_encoding_dict(d, default_channel_axis=0)
+    assert type(generic) is FloatEncoding
+    assert generic != e  # equality is type-strict, like the float8 constants
+    assert generic.allclose(e, rtol=0, atol=0)
+    assert _MXFP4Encoding.from_float_encoding(generic) == e
+
+
+@pytest.mark.parametrize(
+    "encoding_dict, match",
+    [
+        (
+            {
+                "output_dtype": "float4e2m1",
+                "y_scale": [[0.75]],
+                "axis": 1,
+                "block_size": 32,
+            },
+            "float8e8m0",
+        ),
+        ({"output_dtype": "float4e2m1", "y_scale": [0.5, 1.0], "axis": 0}, "blockwise"),
+    ],
+    ids=["non_e8m0_scale", "per_channel"],
+)
+def test_float4e2m1_encoding_dict_rejected_unless_mxfp4(encoding_dict, match):
+    """FP4 is only supported as MXFP4, so generic dispatch must not let other FP4 grids in."""
+    with pytest.raises(ValueError, match=match):
+        EncodingBase.from_qnn_encoding_dict(encoding_dict, default_channel_axis=0)
+
+
+def test_mxfp4_encoding_from_float_encoding():
+    e = _MXFP4Encoding(_mxfp4_scale(), channel_axis=0, block_axis=1, block_size=32)
+    assert _MXFP4Encoding.from_float_encoding(e) is e
+
+    fp8 = FloatEncoding(
+        4,
+        3,
+        True,
+        False,
+        scale=_mxfp4_scale(),
+        channel_axis=0,
+        block_axis=1,
+        block_size=32,
+    )
+    with pytest.raises(ValueError, match="float4e2m1"):
+        _MXFP4Encoding.from_float_encoding(fp8)
+
+    affine = AffineEncoding(scale=np.array(0.5), offset=np.array(0.0), dtype="int8")
+    with pytest.raises(TypeError):
+        _MXFP4Encoding.from_float_encoding(affine)
+
+
+@pytest.mark.parametrize(
+    "bad_scale",
+    [0.75, 3.0, 2.0**-128, 2.0**128, 0.0, -0.5, np.inf, np.nan],
+    ids=["0.75", "3", "2^-128", "2^128", "zero", "negative", "inf", "nan"],
+)
+def test_mxfp4_encoding_rejects_non_e8m0_scale(bad_scale):
+    scale = _mxfp4_scale()
+    scale[1, 0] = bad_scale
+    with pytest.raises(ValueError, match="float8e8m0"):
+        _MXFP4Encoding(scale, channel_axis=0, block_axis=1, block_size=32)
+
+
+@pytest.mark.parametrize(
+    "scale, channel_axis",
+    [(np.array(0.5), None), (np.array([0.5, 1.0]), 0)],
+    ids=["per_tensor", "per_channel"],
+)
+def test_mxfp4_encoding_requires_blockwise(scale, channel_axis):
+    with pytest.raises(ValueError, match="blockwise"):
+        _MXFP4Encoding(
+            scale, channel_axis=channel_axis, block_axis=None, block_size=None
+        )
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_float4e2m1_encoding_cannot_load_to_quantizer(frozen):
+    """
+    FP4 has no QcQuantizeOp kernel. Loading must fail without touching the quantizer, even
+    when it is frozen (where set_precision is a no-op and would not raise on its own).
+    """
+    qtzr = QcQuantizeOp(
+        libquant_info.QcQuantizeInfo(),
+        quant_scheme=QuantScheme.post_training_tf,
+        op_mode=OpMode.quantizeDequantize,
+        bitwidth=8,
+        use_symmetric_encodings=True,
+        tensor_quantizer_params=TensorQuantizerParams(
+            tensor_shape=(3, 64), channel_axis=0, block_axis=1
+        ),
+    )
+    if frozen:
+        qtzr.freeze_encodings()
+
+    e = _MXFP4Encoding(_mxfp4_scale(), channel_axis=0, block_axis=1, block_size=32)
+    for encoding in (
+        e,
+        FloatEncoding.from_qnn_encoding_dict(e.to_qnn_encoding_dict("2.0.0")),
+    ):
+        with pytest.raises(NotImplementedError, match="float4e2m1"):
+            encoding.load_to(qtzr)
+
+    assert qtzr.precision() == qtype.int(8)
+    assert not qtzr.is_initialized()
+
+    with pytest.raises(NotImplementedError):
+        _MXFP4Encoding.from_quantizer(qtzr)
+
+
+def test_scaled_float16_encoding_still_loads_to_quantizer():
+    """The FP4 guard in load_to must not reject 16-bit floats, which set_precision allows."""
+    qtzr = QcQuantizeOp(
+        libquant_info.QcQuantizeInfo(),
+        quant_scheme=QuantScheme.post_training_tf,
+        op_mode=OpMode.quantizeDequantize,
+        bitwidth=8,
+        use_symmetric_encodings=True,
+        tensor_quantizer_params=TensorQuantizerParams(
+            tensor_shape=(4, 4), channel_axis=0, block_axis=1
+        ),
+    )
+    encoding = EncodingBase.from_qnn_encoding_dict(
+        {"output_dtype": "float16", "y_scale": 1.0}
+    )
+
+    encoding.load_to(qtzr)
+
+    assert qtzr.precision() == qtype.from_string("float16")
+    assert qtzr.is_initialized()

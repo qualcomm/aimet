@@ -96,6 +96,9 @@ class EncodingBase(ABC):
                 subcls = LPBQEncoding
             elif "int" in encoding_dict["output_dtype"]:
                 subcls = AffineEncoding
+            elif encoding_dict["output_dtype"] == "float4e2m1":
+                # FP4 is only supported as MXFP4, so validate its e8m0 scales on load
+                subcls = _MXFP4Encoding
             else:
                 subcls = FloatEncoding
 
@@ -1719,6 +1722,17 @@ class FloatEncoding(EncodingBase):
                 f"formats; got\n{self}"
             )
 
+        precision = qtype.from_string(self.dtype)
+        if self.bitwidth < 16 and precision not in _QDQ_FLOAT_TYPES:
+            # Same check as QcQuantizeOp.set_precision, but raised before touching qtzr:
+            # set_precision is a no-op on frozen quantizers, which would otherwise let
+            # these scales load onto a mismatched grid.
+            raise NotImplementedError(
+                f"{self.dtype} encodings can't be loaded to a QcQuantizeOp; "
+                f"supported scaled float formats are "
+                f"{', '.join(str(dtype) for dtype in _QDQ_FLOAT_TYPES)}."
+            )
+
         if (
             self.channel_axis is not None or self.block_axis is not None
         ) and qtzr.tensor_quantizer_params is None:
@@ -1727,7 +1741,7 @@ class FloatEncoding(EncodingBase):
                 "channel/block quantization."
             )
 
-        qtzr.set_precision(qtype.from_string(self.dtype))
+        qtzr.set_precision(precision)
 
         if isinstance(self.channel_axis, int):
             qtzr.tensor_quantizer_params.channel_axis = self.channel_axis
@@ -1754,6 +1768,118 @@ class FloatEncoding(EncodingBase):
         qtzr.op_mode = libpymo.TensorQuantizerOpMode.quantizeDequantize
 
 
+class _MXFP4Encoding(FloatEncoding):
+    """
+    OCP microscaling FP4 (MXFP4) encoding: float4e2m1 elements sharing one power-of-two
+    (float8e8m0) scale per block.
+
+    MXFP4 is a weight-only format, so the encoding is always blockwise. Structured after
+    ``aimet_torch.quantization.float.encoding._MXFP4Encoding``.
+    """
+
+    def __init__(
+        self,
+        scale: np.ndarray,
+        channel_axis: int | Literal["auto"],
+        block_axis: int | Literal["auto"],
+        block_size: int,
+    ):
+        exponent_bits, mantissa_bits, finite, unsigned_zero = _FLOAT4E2M1_FORMAT
+        super().__init__(
+            exponent_bits=exponent_bits,
+            mantissa_bits=mantissa_bits,
+            finite=finite,
+            unsigned_zero=unsigned_zero,
+            scale=scale,
+            channel_axis=channel_axis,
+            block_axis=block_axis,
+            block_size=block_size,
+        )
+
+    def __post_init__(self):
+        if self.scale is None:
+            raise ValueError("MXFP4 encoding requires a scale.")
+
+        super().__post_init__()
+
+        if self.block_axis is None:
+            raise ValueError(
+                "MXFP4 encoding must be blockwise; block_axis and block_size are required."
+            )
+
+        if not _is_e8m0_representable(self.scale):
+            raise ValueError(
+                "MXFP4 scales must be powers of two representable in float8e8m0 "
+                f"(2**-127 to 2**127); got\n{self.scale}"
+            )
+
+    @classmethod
+    def from_float_encoding(cls, encoding: FloatEncoding) -> _MXFP4Encoding:
+        """
+        Create an MXFP4 encoding from a blockwise float4e2m1 :class:`FloatEncoding`
+        whose scales are float8e8m0-representable.
+        """
+        if isinstance(encoding, cls):
+            return encoding
+
+        if not isinstance(encoding, FloatEncoding):
+            raise TypeError(f"Expected FloatEncoding; got {type(encoding)}")
+
+        fmt = encoding._format  # pylint: disable=protected-access
+        if fmt != _FLOAT4E2M1_FORMAT:
+            exponent_bits, mantissa_bits, finite, unsigned_zero = fmt
+            raise ValueError(
+                "MXFP4 encoding requires float4e2m1 elements; got a float format with "
+                f"{exponent_bits} exponent bits, {mantissa_bits} mantissa bits, "
+                f"finite={finite}, unsigned_zero={unsigned_zero}."
+            )
+
+        return cls(
+            scale=encoding.scale,
+            channel_axis=encoding.channel_axis,
+            block_axis=encoding.block_axis,
+            block_size=encoding.block_size,
+        )
+
+    @classmethod
+    def from_qnn_encoding_dict(
+        cls,
+        encoding_dict: list | dict[str, Any],
+        input_shape: tuple[int, ...] | None = None,
+        default_channel_axis: int | None = None,
+        default_block_axis: int | None = None,
+    ) -> _MXFP4Encoding:
+        # The 2.0.0 schema has no distinct MXFP4 dtype: MXFP4 is a blockwise float4e2m1
+        # encoding whose scales happen to be powers of two.
+        encoding = FloatEncoding.from_qnn_encoding_dict(
+            encoding_dict,
+            input_shape=input_shape,
+            default_channel_axis=default_channel_axis,
+            default_block_axis=default_block_axis,
+        )
+        return cls.from_float_encoding(encoding)
+
+    @classmethod
+    def from_quantizer(cls, qtzr: QcQuantizeOp) -> _MXFP4Encoding | None:
+        raise NotImplementedError(
+            "MXFP4 is not simulated by a QcQuantizeOp, so there is no quantizer to "
+            "create an MXFP4 encoding from."
+        )
+
+
+def _is_e8m0_representable(scale: np.ndarray) -> bool:
+    """
+    True if every element of ``scale`` is a power of two within the float8e8m0 range,
+    2**-127 to 2**127. Negative, zero, and non-finite values are rejected.
+    """
+    # frexp gives scale = mantissa * 2**exponent with mantissa in [0.5, 1), so a power of
+    # two 2**k has mantissa 0.5 and exponent k + 1.
+    mantissa, exponent = np.frexp(scale)
+    return bool(
+        np.all(mantissa == 0.5) and np.all((-126 <= exponent) & (exponent <= 128))
+    )
+
+
 # ONNX floating point data types. These describe a format only; a scaled encoding pairs
 # one of these formats with a calibrated scale.
 _float16 = FloatEncoding(
@@ -1774,6 +1900,11 @@ _float8e5m2 = FloatEncoding(
 _float8e5m2fnuz = FloatEncoding(
     exponent_bits=5, mantissa_bits=2, finite=True, unsigned_zero=True
 )
+# Element type of MXFP4. Unlike FP8 "fn" formats, e2m1 has no NaN encoding at all.
+_float4e2m1 = FloatEncoding(
+    exponent_bits=2, mantissa_bits=1, finite=True, unsigned_zero=False
+)
+_FLOAT4E2M1_FORMAT = _float4e2m1._format  # pylint: disable=protected-access
 
 _FLOAT_FORMAT_TO_ONNX_DTYPE = {
     (5, 10, False, False): onnx.TensorProto.FLOAT16,
@@ -1783,6 +1914,8 @@ _FLOAT_FORMAT_TO_ONNX_DTYPE = {
     (5, 2, False, False): onnx.TensorProto.FLOAT8E5M2,
     (5, 2, True, True): onnx.TensorProto.FLOAT8E5M2FNUZ,
 }
+if hasattr(onnx.TensorProto, "FLOAT4E2M1"):  # onnx >= 1.18
+    _FLOAT_FORMAT_TO_ONNX_DTYPE[_FLOAT4E2M1_FORMAT] = onnx.TensorProto.FLOAT4E2M1
 _ONNX_DTYPE_TO_FLOAT_FORMAT = {v: k for k, v in _FLOAT_FORMAT_TO_ONNX_DTYPE.items()}
 
 # Float precisions which are simulated by quantize-dequantize through a calibrated scale,
