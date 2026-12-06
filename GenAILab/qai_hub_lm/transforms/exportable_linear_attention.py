@@ -262,9 +262,10 @@ def exportable_gated_delta_rule(
 
     # Per-chunk cumsum via lower-triangular matmul
     g_cum = (tril_mask @ g.unsqueeze(-1)).squeeze(-1)
-    decay_mask = (
-        (g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)) * tril_mask
-    ).exp() * tril_mask
+    # Sum each interval directly: entry (i, j) contains g[j+1] + ... + g[i].
+    # Subtracting two cumulative sums loses small decays after a large negative
+    # g, even when that large g lies outside the interval being evaluated.
+    decay_mask = (tril_mask @ (g.unsqueeze(-1) * strict_lower_tri)).exp() * tril_mask
 
     # Intra-chunk triangular solve: (I - A)^{-1}
     attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask) * strict_lower_tri
@@ -300,8 +301,7 @@ def exportable_gated_delta_rule(
 
         next_state = (
             state * g_i[:, -1, None, None].exp()
-            + (k_i * (g_i[:, -1, None] - g_i).exp().unsqueeze(-1)).transpose(-1, -2)
-            @ v_new
+            + (k_i * dm_i[:, -1, :, None]).transpose(-1, -2) @ v_new
         )
         return next_state, o_i
 
