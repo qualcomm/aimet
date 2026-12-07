@@ -47,8 +47,9 @@ def exportable_ple_layer_forward(
     self,
     hidden_states: torch.Tensor,
     ple_embeds: torch.Tensor,
-    past_key_values,
+    cache,
     conv_mask: torch.Tensor | None = None,
+    **kwargs,
 ) -> torch.Tensor:
     """``Qwen4ExpTextPLELayer.forward`` over host-computed n-gram embeddings.
 
@@ -84,7 +85,7 @@ def exportable_ple_layer_forward(
     gated_value_normed = gated_value_normed * real_3d
 
     window = self.short_conv_state_len
-    cache_layer = past_key_values.layers[self.layer_idx]
+    cache_layer = cache.layers[self.layer_idx]
     conv_state = cache_layer.conv_states[PLE_CONV_STATE_IDX]  # (B, C, window)
     if conv_state is None:  # a trace without cache inputs starts from an empty window
         conv_state = hidden_states.new_zeros(batch_size, gated_value.shape[-1], window)

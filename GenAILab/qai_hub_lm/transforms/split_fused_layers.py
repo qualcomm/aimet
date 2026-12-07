@@ -118,9 +118,14 @@ class SplitFusedPhi3Attention(SplitQKVAttentionMixin, modeling_phi3.Phi3Attentio
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
+        cache: Cache | None = None,
         past_key_values: Cache | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor] | None]:
+        # transformers 5.27 renamed ``past_key_values`` to ``cache``; the stock
+        # forward accepts both through ``deprecate_kwarg``, so this override does too.
+        if cache is None:
+            cache = past_key_values
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -137,8 +142,8 @@ class SplitFusedPhi3Attention(SplitQKVAttentionMixin, modeling_phi3.Phi3Attentio
             query_states, key_states, cos, sin
         )
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(
+        if cache is not None:
+            key_states, value_states = cache.update(
                 key_states, value_states, self.layer_idx
             )
 

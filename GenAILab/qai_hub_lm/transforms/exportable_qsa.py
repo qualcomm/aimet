@@ -26,17 +26,42 @@ them, before the attention matmuls. Attention sums over keys, so their order
 does not matter, and gathered keys no query selected stay masked. At decode
 (``S = 1``) this cuts attention to the token budget; for long prefills the
 width reaches ``KV`` and the gather is skipped where shapes are static.
+
+The carried state is the indexer's raw per-token keys plus the position ids of
+every cached token, both append-only, rather than the pooled groups and
+rewritten partial group transformers caches. The HF cache has no slot for
+either, so they travel beside it in the ``carried_states`` kwarg (a
+``CarriedStates``), which the model threads down to the attention layers. The
+text model's forward is wrapped to prepend the cached position ids, so the
+indexer sees position embeddings for every key, and ``create_compression_mask``
+passes the Generator's 4D mask through. HF-style calls with a 2D padding mask
+still get the stock cumulative-count mask, which the attention forward expands;
+decoding across such calls means passing the same ``carried_states`` each time.
+
+Requires transformers >= 5.27, where the indexer gained its compressed cache.
 """
 
 from __future__ import annotations
 
+import functools
 import math
 import types
 
 import torch
+import transformers
+from packaging import version
 from transformers import PreTrainedModel
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser
+from GenAILab.qai_hub_lm.models.utils.layer_cache import (
+    PAST_POSITION_IDS,
+    CarriedStates,
+    build_layer_cache_descriptors,
+    indexer_key_name,
+)
+
+#: First transformers release whose Qwen4-Exp indexer this module mirrors.
+MIN_TRANSFORMERS_VERSION = "5.27.0"
 
 
 def exportable_qsa_indexer_forward(
@@ -44,9 +69,19 @@ def exportable_qsa_indexer_forward(
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     attention_mask: torch.Tensor,
-    past_key_values=None,
+    carried_states: CarriedStates | None = None,
 ) -> torch.Tensor:
-    """Drop-in replacement for ``Qwen4ExpTextQSAIndexer.forward``."""
+    """Replacement for ``Qwen4ExpTextQSAIndexer.forward`` returning a mask.
+
+    The stock forward returns the selected KV indices; this returns the mask of
+    the selected keys instead, in ``attention_mask``'s dtype.
+
+    :param position_embeddings: ``(cos, sin)`` of every key, ``(B, KV, R)``: the
+        cached tokens' followed by the current ones'
+    :param attention_mask: ``(B, 1, S, KV)`` bool or additive float mask
+    :param carried_states: Holds this layer's raw indexer keys, to which the
+        current tokens' are appended; ``None`` for an uncached call
+    """
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
     batch_size, seq_length, _ = hidden_states.shape
@@ -71,8 +106,8 @@ def exportable_qsa_indexer_forward(
     q = self.q_layernorm(q)
     q = apply_rotary_pos_emb(q, cos=current_cos, sin=current_sin, unsqueeze_dim=2)
 
-    if past_key_values is not None:
-        raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
+    if carried_states is not None:
+        raw_keys = carried_states.append(indexer_key_name(self.layer_idx), raw_keys)
 
     # [B, S, KV]
     visible = (
@@ -80,6 +115,15 @@ def exportable_qsa_indexer_forward(
     )[:, 0]
     kv_length = visible.shape[-1]
     num_blocks = kv_length // ratio
+
+    if not (torch.jit.is_tracing() or torch.compiler.is_compiling()):
+        if not raw_keys.shape[1] == full_cos.shape[1] == kv_length:
+            raise ValueError(
+                f"ExportableQSA needs one indexer key ({raw_keys.shape[1]}), one "
+                f"position embedding ({full_cos.shape[1]}) and one mask column "
+                f"({kv_length}) per key. Cached positions are prepended by the "
+                "wrapped text model forward; see _patch_qsa_instances."
+            )
 
     # Rank of each key among the keys visible to any query
     any_visible = visible.any(dim=1)
@@ -127,11 +171,13 @@ def exportable_qsa_indexer_forward(
     num_complete = num_visible // ratio
     block_ids = torch.arange(num_blocks, device=visible.device)
     scores = scores.masked_fill(block_ids >= num_complete, float("-inf"))
+    # Like the stock indexer, the token budget buys budget // ratio blocks.
     # sym_min keeps the extent symbolic under dynamo; jit.trace passes sizes as tensors
+    block_topk = self.token_budget // ratio
     if isinstance(num_blocks, torch.SymInt):
-        topk = torch.sym_min(self.block_topk, num_blocks)
+        topk = torch.sym_min(block_topk, num_blocks)
     else:
-        topk = min(self.block_topk, num_blocks)
+        topk = min(block_topk, num_blocks)
     top_blocks = scores.topk(topk, dim=-1).indices
     # One extra False slot for keys outside any complete block
     selected_blocks = torch.zeros(
@@ -214,29 +260,48 @@ def _gather_selected_keys(
     return gather_kv(key_states), gather_kv(value_states), gathered_mask
 
 
+def _mask_from_counts(counts: torch.Tensor, seq_length: int) -> torch.Tensor:
+    """Expand ``create_compression_mask``'s counts into a ``(B, 1, S, KV)`` bool mask.
+
+    ``counts`` holds, right-aligned, the number of real tokens before each KV
+    position: ``(B, KV + 1)``, negative over unused static capacity. A key is
+    real where the count steps up; a real query sees the real keys up to its own
+    position, and a padding query sees none, as in the stock indexer.
+    """
+    counts = torch.atleast_2d(counts)
+    real = (counts[:, 1:] > counts[:, :-1]) & (counts[:, 1:] > 0)  # (B, KV)
+    kv_length = real.shape[-1]
+    key_positions = torch.arange(kv_length, device=counts.device)
+    query_positions = key_positions[kv_length - seq_length :]
+    causal = key_positions <= query_positions.unsqueeze(-1)  # (S, KV)
+    visible = causal & real.unsqueeze(1) & real[:, -seq_length:].unsqueeze(-1)
+    return visible.unsqueeze(1)
+
+
 def exportable_qsa_attention_forward(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     attention_mask: torch.Tensor,
-    past_key_values=None,
+    cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """``Qwen4ExpTextAttention.forward`` with keys gathered to the indexer's selection."""
+    """``Qwen4ExpTextAttention.forward`` with keys gathered to the indexer's selection.
+
+    :param position_embeddings: ``(cos, sin)`` of every key, cached then current
+    :param attention_mask: The Generator's ``(B, 1, S, KV)`` mask, or the stock
+        ``(B, KV + 1)`` cumulative counts of an HF-style call
+    :param kwargs: ``carried_states`` for the indexer; the rest go to the
+        attention function
+    """
     from transformers.models.qwen4_exp.modeling_qwen4_exp import (
         ALL_ATTENTION_FUNCTIONS,
         apply_rotary_pos_emb,
         eager_attention_forward,
     )
 
-    selected_token_mask = self.indexer(
-        hidden_states, position_embeddings, attention_mask, past_key_values
-    )
-    if attention_mask.is_floating_point():
-        attention_mask = attention_mask + selected_token_mask
-    else:
-        attention_mask = attention_mask & selected_token_mask
-
+    carried_states = kwargs.pop("carried_states", None)
+    full_position_embeddings = position_embeddings
     position_embeddings = (
         x[:, -hidden_states.shape[1] :, :] for x in position_embeddings
     )
@@ -257,15 +322,35 @@ def exportable_qsa_attention_forward(
     cos, sin = position_embeddings
     query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-    if past_key_values is not None:
-        key_states, value_states = past_key_values.update(
+    if cache is not None:
+        key_states, value_states = cache.update(
             key_states, value_states, self.layer_idx
+        )
+
+    from_counts = attention_mask.dim() == 2
+    if from_counts:
+        attention_mask = _mask_from_counts(attention_mask, input_shape[1])
+    attention_mask = attention_mask[..., : key_states.shape[-2]]
+
+    selected_token_mask = self.indexer(
+        hidden_states, full_position_embeddings, attention_mask, carried_states
+    )
+    if attention_mask.is_floating_point():
+        attention_mask = attention_mask + selected_token_mask
+    else:
+        attention_mask = attention_mask & selected_token_mask
+    if from_counts and self.config._attn_implementation != "sdpa":
+        # As ``build_attention_mask_from_topk``: bool for SDPA, additive otherwise
+        attention_mask = torch.where(
+            attention_mask,
+            torch.zeros((), dtype=query_states.dtype, device=query_states.device),
+            torch.finfo(query_states.dtype).min,
         )
 
     key_states, value_states, attention_mask = _gather_selected_keys(
         key_states,
         value_states,
-        attention_mask[..., : key_states.shape[-2]],
+        attention_mask,
         self.indexer.token_budget + self.indexer.compress_ratio - 1,
     )
 
@@ -289,7 +374,119 @@ def exportable_qsa_attention_forward(
     return attn_output, attn_weights
 
 
+def _mrope_position_ids(position_ids: torch.Tensor, batch_size: int) -> torch.Tensor:
+    """Normalize position ids to ``(3, B, S)`` as ``Qwen4ExpTextModel.forward`` does."""
+    if position_ids.dim() == 1:
+        return position_ids.view(1, 1, -1).expand(3, batch_size, -1)
+    if position_ids.dim() == 2:
+        return position_ids.unsqueeze(0).expand(3, -1, -1)
+    if position_ids.shape[0] == 4:  # text positions first, then the 3 mrope axes
+        return position_ids[1:]
+    if position_ids.shape[0] == 1:
+        return position_ids.expand(3, -1, -1)
+    return position_ids
+
+
+def _with_cached_positions(forward):
+    """Wrap a ``Qwen4ExpTextModel.forward`` to embed cached and current positions.
+
+    The stock forward embeds only the current tokens' positions, keeping the
+    cached keys' rope in its compressed cache. ExportableQSA ropes key blocks
+    from raw keys instead, so this appends the current position ids to the
+    carried ones and hands the stock forward position ids for every key, with
+    ``carried_states`` for its attention layers. Only the indexer reads the
+    cached part: the attention forward slices the embeddings back to the
+    current tokens, and the other layers do not rope.
+
+    Without ``carried_states`` a fresh one is made, which is only correct while
+    the cache is empty: decoding across HF-style calls passes the same one.
+    """
+    model = forward.__self__
+    descriptors = build_layer_cache_descriptors(model.config)
+    # A QSA layer's cache length is its KV length; a linear layer's is a counter
+    qsa_layer = next(
+        (d.layer_idx for d in descriptors if d.indexer_head_dim is not None), None
+    )
+    if qsa_layer is None:  # nothing to carry
+        return forward
+
+    @functools.wraps(forward)
+    def wrapped(
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        past_key_values=None,
+        carried_states=None,
+        **kwargs,
+    ):
+        if cache is None:
+            cache = past_key_values
+        if carried_states is None:
+            if cache is not None and cache.get_seq_length(qsa_layer) > 0:
+                raise ValueError(
+                    "ExportableQSA: the cache holds tokens but no carried_states was "
+                    "passed. Pass the CarriedStates of the calls that filled it."
+                )
+            carried_states = CarriedStates(descriptors)
+        tokens = input_ids if inputs_embeds is None else inputs_embeds
+        batch_size, seq_length = tokens.shape[:2]
+
+        if position_ids is None:
+            past = carried_states.get(PAST_POSITION_IDS)
+            past_length = 0 if past is None else past.shape[-1]
+            position_ids = torch.arange(seq_length, device=tokens.device) + past_length
+        position_ids = _mrope_position_ids(position_ids, batch_size).to(torch.int64)
+        # The carried state is batch-first, (B, 3, KV); the model's is (3, B, KV)
+        position_ids = carried_states.append(
+            PAST_POSITION_IDS, position_ids.transpose(0, 1)
+        ).transpose(0, 1)
+
+        return forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            carried_states=carried_states,
+            **kwargs,
+        )
+
+    wrapped._exportable_qsa = True
+    return wrapped
+
+
+def _passthrough_4d_compression_mask(create_compression_mask):
+    """Wrap ``create_compression_mask`` to pass a 4D mask through unchanged.
+
+    The stock function turns a 2D padding mask into cumulative counts and fails
+    on the Generator's 4D mask, which ExportableQSA consumes directly. 2D masks
+    still get the stock counts, so unpatched models in the process are unaffected.
+    """
+
+    @functools.wraps(create_compression_mask)
+    def wrapped(*args, attention_mask=None, **kwargs):
+        if attention_mask is not None and attention_mask.dim() == 4:
+            return attention_mask
+        return create_compression_mask(*args, attention_mask=attention_mask, **kwargs)
+
+    wrapped._exportable_qsa = True
+    return wrapped
+
+
+def _check_transformers_version() -> None:
+    if version.parse(transformers.__version__) < version.parse(
+        MIN_TRANSFORMERS_VERSION
+    ):
+        raise RuntimeError(
+            f"ExportableQSA requires transformers>={MIN_TRANSFORMERS_VERSION}, found "
+            f"{transformers.__version__}: it mirrors that release's Qwen4-Exp indexer."
+        )
+
+
 def _patch_qsa_instances(model: PreTrainedModel) -> None:
+    _check_transformers_version()
     from transformers.models.qwen4_exp import modeling_qwen4_exp
 
     for module in model.modules():
@@ -297,6 +494,16 @@ def _patch_qsa_instances(model: PreTrainedModel) -> None:
             module.forward = types.MethodType(exportable_qsa_indexer_forward, module)
         elif isinstance(module, modeling_qwen4_exp.Qwen4ExpTextAttention):
             module.forward = types.MethodType(exportable_qsa_attention_forward, module)
+        elif isinstance(module, modeling_qwen4_exp.Qwen4ExpTextModel):
+            if not getattr(module.forward, "_exportable_qsa", False):
+                module.forward = _with_cached_positions(module.forward)
+
+    if not getattr(
+        modeling_qwen4_exp.create_compression_mask, "_exportable_qsa", False
+    ):
+        modeling_qwen4_exp.create_compression_mask = _passthrough_4d_compression_mask(
+            modeling_qwen4_exp.create_compression_mask
+        )
 
 
 class Qwen4ExpExportableQSAAdaptation:

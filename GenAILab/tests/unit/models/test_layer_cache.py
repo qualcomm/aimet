@@ -11,6 +11,7 @@ import torch
 from GenAILab.qai_hub_lm.models.utils.layer_cache import (
     PAST_POSITION_IDS,
     AttentionType,
+    CarriedStates,
     LayerCacheDescriptor,
     StateKind,
     all_states,
@@ -395,6 +396,11 @@ class TestQwen4ExpStates:
         ]
         assert qsa.states[2].seq_dim == 1
 
+    def test_only_qsa_states_live_outside_the_hf_cache(self):
+        descs = build_layer_cache_descriptors(self._cfg())
+        outside = [s.name for s in all_states(descs) if not s.in_hf_cache]
+        assert outside == ["past_indexer_key_1", PAST_POSITION_IDS]
+
     def test_state_names_and_dummy_shapes(self):
         descs = build_layer_cache_descriptors(self._cfg())
         assert cache_state_names(descs, "in")[-2:] == [
@@ -449,3 +455,90 @@ class TestQwen4ExpStates:
     def test_models_without_ple_are_unchanged(self):
         (linear, _) = build_layer_cache_descriptors(self._cfg())
         assert [s.name for s in linear.states] == ["conv_state_0", "recurrent_state_0"]
+
+
+class TestCarriedStates:
+    """The container for states carried between calls, keyed by state name."""
+
+    @staticmethod
+    def _descs():
+        return [
+            LayerCacheDescriptor(
+                layer_idx=0,
+                attention_type=AttentionType.LINEAR,
+                num_kv_heads=1,
+                head_dim=16,
+                conv_dim=64,
+                conv_kernel_size=4,
+                linear_num_v_heads=4,
+                linear_head_k_dim=8,
+                linear_head_v_dim=8,
+            ),
+            LayerCacheDescriptor(
+                layer_idx=1,
+                attention_type=AttentionType.FULL,
+                num_kv_heads=1,
+                head_dim=16,
+                indexer_head_dim=12,
+            ),
+        ]
+
+    @staticmethod
+    def _flat(kv_len):
+        return [
+            torch.zeros(1, 64, 4),
+            torch.zeros(1, 4, 8, 8),
+            torch.zeros(1, 1, kv_len, 16),
+            torch.zeros(1, 1, kv_len, 16),
+            torch.zeros(1, kv_len, 12),
+            torch.arange(kv_len).expand(1, 3, kv_len).clone(),
+        ]
+
+    def test_flat_list_round_trip(self):
+        flat = self._flat(5)
+        carried = CarriedStates.from_flat_list(flat, self._descs())
+        assert all(a is b for a, b in zip(carried.to_flat_list(), flat))
+        assert carried.get("past_indexer_key_1") is flat[4]
+        assert carried.get_seq_length() == 5
+
+    def test_empty(self):
+        carried = CarriedStates.from_flat_list([], self._descs())
+        assert carried.to_flat_list() == []
+        assert carried.get_seq_length() == 0
+        assert carried.get(PAST_POSITION_IDS) is None
+
+    def test_append_follows_seq_dim(self):
+        carried = CarriedStates(self._descs())
+        keys = carried.append("past_indexer_key_1", torch.zeros(1, 3, 12))
+        assert keys.shape == (1, 3, 12)
+        keys = carried.append("past_indexer_key_1", torch.ones(1, 2, 12))
+        assert keys[0, :, 0].tolist() == [0.0, 0.0, 0.0, 1.0, 1.0]
+        positions = carried.append(PAST_POSITION_IDS, torch.zeros(1, 3, 4))
+        positions = carried.append(PAST_POSITION_IDS, torch.zeros(1, 3, 2))
+        assert positions.shape == (1, 3, 6)  # grows along dim 2
+
+    def test_kind_is_enforced(self):
+        carried = CarriedStates(self._descs())
+        with pytest.raises(ValueError, match="replace"):
+            carried.append("conv_state_0", torch.zeros(1, 64, 4))
+        with pytest.raises(ValueError, match="append"):
+            carried.replace("past_indexer_key_1", torch.zeros(1, 3, 12))
+        carried.replace("conv_state_0", torch.zeros(1, 64, 4))
+
+    def test_unknown_names_raise(self):
+        with pytest.raises(KeyError, match="past_indexer_key_0"):
+            CarriedStates(self._descs()).get("past_indexer_key_0")
+        with pytest.raises(KeyError):
+            CarriedStates(self._descs(), {"bogus": torch.zeros(1)})
+        with pytest.raises(ValueError, match="Expected 6 states"):
+            CarriedStates.from_flat_list(self._flat(3)[:4], self._descs())
+
+    def test_partial_contents_cannot_be_flattened(self):
+        carried = CarriedStates(self._descs())
+        carried.append(PAST_POSITION_IDS, torch.zeros(1, 3, 2))
+        with pytest.raises(ValueError, match="missing"):
+            carried.to_flat_list()
+
+    def test_to_legacy_cache_groups_by_layer(self):
+        carried = CarriedStates.from_flat_list(self._flat(7), self._descs())
+        assert [len(layer) for layer in carried.to_legacy_cache()] == [2, 3, 1]

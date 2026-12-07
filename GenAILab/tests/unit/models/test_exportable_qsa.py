@@ -13,14 +13,20 @@ modeling_qwen4_exp = pytest.importorskip(
 )
 
 from transformers import DynamicCache  # noqa: E402
+from transformers.masking_utils import create_compression_mask  # noqa: E402
 from transformers.models.qwen4_exp.configuration_qwen4_exp import (  # noqa: E402
     Qwen4ExpTextConfig,
 )
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser  # noqa: E402
+from GenAILab.qai_hub_lm.models.utils.layer_cache import (  # noqa: E402
+    CarriedStates,
+    build_layer_cache_descriptors,
+)
 from GenAILab.qai_hub_lm.transforms.exportable_qsa import (  # noqa: E402
     Qwen4ExpExportableQSAAdaptation,
     _gather_selected_keys,
+    _mask_from_counts,
     _patch_qsa_instances,
     exportable_qsa_attention_forward,
     exportable_qsa_indexer_forward,
@@ -74,12 +80,10 @@ def _model(config, attn_implementation="sdpa"):
     return model
 
 
-def _indexer_masks(indexer, hidden_states, position_embeddings, attention_mask):
-    stock = indexer(hidden_states, position_embeddings, attention_mask, None)
-    patched = exportable_qsa_indexer_forward(
-        indexer, hidden_states, position_embeddings, attention_mask, None
-    )
-    return stock, patched
+def _padding_mask(batch, seq, *, pad=0):
+    mask = torch.ones(batch, seq, dtype=torch.long)
+    mask[0, :pad] = 0
+    return mask
 
 
 def _causal_mask(batch, seq, *, pad=0, dtype=torch.bool):
@@ -90,6 +94,41 @@ def _causal_mask(batch, seq, *, pad=0, dtype=torch.bool):
     if dtype == torch.bool:
         return mask
     return torch.where(mask, 0.0, torch.finfo(dtype).min).to(dtype)
+
+
+def _decode_kwargs(model, patched):
+    """Kwargs carried across a decode: the patched model's ``carried_states``."""
+    if not patched:
+        return {}
+    return {
+        "carried_states": CarriedStates(build_layer_cache_descriptors(model.config))
+    }
+
+
+def _selection_mask(indices, kv_length):
+    """The stock indexer's ``(B, S, K)`` KV indices (-1 unused) as a ``(B, 1, S, KV)`` mask."""
+    slots = indices.long().masked_fill(indices < 0, kv_length)
+    mask = torch.zeros(*indices.shape[:2], kv_length + 1, dtype=torch.bool)
+    return mask.scatter(-1, slots, True)[..., :kv_length].unsqueeze(1)
+
+
+def test_mask_from_counts_matches_causal_mask():
+    config = _config()
+    for seq, pad in ((1, 0), (6, 3), (13, 5)):
+        counts = create_compression_mask(
+            config, torch.zeros(2, seq, 32), _padding_mask(2, seq, pad=pad)
+        )
+        assert torch.equal(
+            _mask_from_counts(counts, seq), _causal_mask(2, seq, pad=pad)
+        )
+
+
+def test_requires_transformers_5_27(monkeypatch):
+    import transformers
+
+    monkeypatch.setattr(transformers, "__version__", "5.22.0")
+    with pytest.raises(RuntimeError, match="transformers>=5.27"):
+        _patch_qsa_instances(_model(_config()))
 
 
 class TestIndexerMask:
@@ -105,12 +144,20 @@ class TestIndexerMask:
         batch = 2
         hidden_states = torch.randn(batch, seq, 32)
         cos, sin = torch.randn(2, batch, seq, 16).unbind(0)
-        mask = _causal_mask(batch, seq, pad=min(5, seq - 1), dtype=dtype)
+        pad = min(5, seq - 1)
+        counts = create_compression_mask(
+            _config(), hidden_states, _padding_mask(batch, seq, pad=pad)
+        )
+        mask = _causal_mask(batch, seq, pad=pad, dtype=dtype)
 
         with torch.no_grad():
-            stock, patched = _indexer_masks(indexer, hidden_states, (cos, sin), mask)
-        assert patched.dtype == stock.dtype
-        assert torch.equal(patched, stock)
+            stock = indexer(hidden_states, (cos, sin), counts, None)
+            patched = exportable_qsa_indexer_forward(
+                indexer, hidden_states, (cos, sin), mask, None
+            )
+        assert patched.dtype == mask.dtype
+        selected = patched if dtype == torch.bool else patched == 0
+        assert torch.equal(selected, _selection_mask(stock, seq))
 
     def test_rejects_non_prefix_mask(self, indexer):
         hidden_states = torch.randn(1, 8, 32)
@@ -158,18 +205,33 @@ class TestModel:
         with torch.no_grad():
             for model in (stock, patched):
                 cache = DynamicCache(config=model.config)
+                carried = _decode_kwargs(model, model is patched)
                 logits = [
-                    model(input_ids=input_ids[:, :20], past_key_values=cache).logits
+                    model(
+                        input_ids=input_ids[:, :20], past_key_values=cache, **carried
+                    ).logits
                 ]
                 for pos in range(20, 30):
                     step = model(
-                        input_ids=input_ids[:, pos : pos + 1], past_key_values=cache
+                        input_ids=input_ids[:, pos : pos + 1],
+                        past_key_values=cache,
+                        **carried,
                     )
                     logits.append(step.logits)
                 model.collected = torch.cat(logits, dim=1)
         torch.testing.assert_close(
             patched.collected, stock.collected, rtol=0, atol=1e-5
         )
+
+    def test_cached_decode_without_carried_states_raises(self):
+        model = _model(_config())
+        _patch_qsa_instances(model)
+        input_ids = torch.randint(2, VOCAB, (1, 9))
+        cache = DynamicCache(config=model.config)
+        with torch.no_grad():
+            model(input_ids=input_ids[:, :8], past_key_values=cache)
+            with pytest.raises(ValueError, match="carried_states"):
+                model(input_ids=input_ids[:, 8:], past_key_values=cache)
 
     def test_jit_trace(self):
         model = _model(_config())
@@ -277,12 +339,17 @@ class TestGatheredAttention:
         with torch.no_grad():
             for model in (stock, patched):
                 cache = DynamicCache(config=model.config)
+                carried = _decode_kwargs(model, model is patched)
                 logits = [
-                    model(input_ids=input_ids[:, :40], past_key_values=cache).logits
+                    model(
+                        input_ids=input_ids[:, :40], past_key_values=cache, **carried
+                    ).logits
                 ]
                 for pos in range(40, 48):
                     step = model(
-                        input_ids=input_ids[:, pos : pos + 1], past_key_values=cache
+                        input_ids=input_ids[:, pos : pos + 1],
+                        past_key_values=cache,
+                        **carried,
                     )
                     logits.append(step.logits)
                 model.collected = torch.cat(logits, dim=1)
@@ -306,9 +373,10 @@ class TestGatheredAttention:
         input_ids = torch.randint(2, VOCAB, (1, 41))
         with torch.no_grad():
             cache = DynamicCache(config=model.config)
-            model(input_ids=input_ids[:, :40], past_key_values=cache)
+            carried = _decode_kwargs(model, patched=True)
+            model(input_ids=input_ids[:, :40], past_key_values=cache, **carried)
             widths.clear()
-            model(input_ids=input_ids[:, 40:], past_key_values=cache)
+            model(input_ids=input_ids[:, 40:], past_key_values=cache, **carried)
         for handle in handles:
             handle.remove()
         assert widths == [11, 11]  # min(41 keys, 1 query * (8 + 4 - 1))

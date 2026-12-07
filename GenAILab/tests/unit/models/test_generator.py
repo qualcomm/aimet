@@ -14,11 +14,11 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from GenAILab.qai_hub_lm.models.generator import (
     Generator,
-    _FlatListCache,
     get_past_keyval_with_shift,
 )
 from GenAILab.qai_hub_lm.models.utils.layer_cache import (
     AttentionType,
+    CarriedStates,
     LayerCacheDescriptor,
 )
 
@@ -575,7 +575,7 @@ class TestCombineOutputs:
 
 
 # ---------------------------------------------------------------------------
-# _FlatListCache
+# CarriedStates (the Generator's past_key_values for non-KV layouts)
 # ---------------------------------------------------------------------------
 
 
@@ -592,7 +592,7 @@ def _make_descriptors(types):
     ]
 
 
-class TestFlatListCache:
+class TestCarriedStatesAsGeneratorCache:
     def test_seq_length_from_full_attention_layer(self):
         descs = _make_descriptors(
             [AttentionType.LINEAR, AttentionType.FULL, AttentionType.FULL]
@@ -608,12 +608,12 @@ class TestFlatListCache:
             torch.randn(1, 4, 5, 16),  # layer 2 key
             torch.randn(1, 4, 5, 16),  # layer 2 value
         ]
-        cache = _FlatListCache(flat, descs)
+        cache = CarriedStates.from_flat_list(flat, descs)
         assert cache.get_seq_length() == 7
 
     def test_seq_length_empty_cache(self):
         descs = _make_descriptors([AttentionType.FULL])
-        cache = _FlatListCache([], descs)
+        cache = CarriedStates.from_flat_list([], descs)
         assert cache.get_seq_length() == 0
 
     def test_seq_length_all_linear(self):
@@ -624,7 +624,7 @@ class TestFlatListCache:
             torch.randn(1, 256, 4),
             torch.randn(1, 8, 64, 128),
         ]
-        cache = _FlatListCache(flat, descs)
+        cache = CarriedStates.from_flat_list(flat, descs)
         # Falls back to layer 0 — conv_state is 3D so shape[-2] = 256
         assert cache.get_seq_length() == 256
 
@@ -632,7 +632,7 @@ class TestFlatListCache:
         descs = _make_descriptors([AttentionType.FULL, AttentionType.FULL])
         k0, v0 = torch.randn(1, 4, 3, 16), torch.randn(1, 4, 3, 16)
         k1, v1 = torch.randn(1, 4, 3, 16), torch.randn(1, 4, 3, 16)
-        cache = _FlatListCache([k0, v0, k1, v1], descs)
+        cache = CarriedStates.from_flat_list([k0, v0, k1, v1], descs)
         legacy = cache.to_legacy_cache()
         assert len(legacy) == 2
         assert torch.equal(legacy[0][0], k0)
@@ -1059,7 +1059,7 @@ class TestSequenceLengthParity:
 
 
 # ---------------------------------------------------------------------------
-# get_past_keyval_with_shift / _FlatListCache — variable states per layer
+# get_past_keyval_with_shift / CarriedStates — variable states per layer
 # ---------------------------------------------------------------------------
 
 
@@ -1124,8 +1124,8 @@ class TestVariableStatesPerLayer:
             assert torch.equal(got, expected.to(got.dtype))
         assert result[5].dtype == torch.int64
 
-    def test_flat_list_cache(self):
-        cache = _FlatListCache(self._states(7), self._descs())
+    def test_carried_states_cache(self):
+        cache = CarriedStates.from_flat_list(self._states(7), self._descs())
         assert cache.get_seq_length() == 7
         legacy = cache.to_legacy_cache()
         assert [len(layer) for layer in legacy] == [2, 3, 1]

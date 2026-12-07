@@ -414,12 +414,12 @@ def _real_token_mask(attention_mask, batch_size, seq_len, like):
 
 
 def exportable_gated_delta_net_forward(
-    self, hidden_states, cache_params=None, attention_mask=None, **kwargs
+    self, hidden_states, cache=None, attention_mask=None, cache_params=None, **kwargs
 ):
     """Single-graph GatedDeltaNet forward for export.
 
     The stock forward gates its conv / recurrent-state handling on
-    ``use_precomputed_states = cache_params.has_previous_state(layer_idx)``.
+    ``use_precomputed_states = cache.has_previous_state(layer_idx)``.
     At trace time the cache is freshly built, so that is False and the graph
     bakes in the from-scratch prefill path: the incoming ``conv_state`` and
     ``recurrent_state`` graph inputs become dead code and are ignored at
@@ -448,9 +448,12 @@ def exportable_gated_delta_net_forward(
     # (B, S, H) * (B, 1, 1, S, KV) broadcast fails.
     batch_size, seq_len, _ = hidden_states.shape
 
-    conv_state, recurrent_state = linear_attention_states(
-        cache_params.layers[self.layer_idx]
-    )
+    # transformers 5.27 renamed ``cache_params`` to ``cache``; the stock forward
+    # accepts both through ``deprecate_kwarg``, so this replacement does too.
+    if cache is None:
+        cache = cache_params
+
+    conv_state, recurrent_state = linear_attention_states(cache.layers[self.layer_idx])
 
     mask2d = _real_token_mask(attention_mask, batch_size, seq_len, hidden_states)
 
@@ -462,7 +465,7 @@ def exportable_gated_delta_net_forward(
     mixed_qkv, new_conv_state = _conv_with_state(
         mixed_qkv, conv_state, mask2d, self.conv1d
     )
-    cache_params.update_conv_state(new_conv_state, self.layer_idx)
+    cache.update_conv_state(new_conv_state, self.layer_idx)
 
     mixed_qkv = mixed_qkv.transpose(1, 2)
     query, key, value = torch.split(
@@ -489,7 +492,7 @@ def exportable_gated_delta_net_forward(
         use_qk_l2norm_in_kernel=True,
         attention_mask=mask2d,
     )
-    cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
+    cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
     core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
     z = z.reshape(-1, self.head_v_dim)

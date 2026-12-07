@@ -7,13 +7,16 @@ import torch
 from transformers import PreTrainedModel, DynamicCache
 
 from .compat import _patch_sdpa_mask  # noqa: F401 — triggers the patch on import
-from .compat import indexer_position_ids_owner, linear_attention_states
+from .compat import linear_attention_states
 from .layer_cache import (
     PAST_POSITION_IDS,
     PLE_CONV_STATE_IDX,
     AttentionType,
+    CarriedStates,
     all_states,
     build_layer_cache_descriptors,
+    indexer_key_name,
+    model_states,
     resolve_text_config,
 )
 
@@ -118,7 +121,11 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
         return self.model.config
 
     def _build_cache(self, states: dict[str, torch.Tensor]):
-        """Build a cache object from the carried state inputs, keyed by state name."""
+        """Build an HF cache from the state inputs it has slots for, keyed by name.
+
+        States with ``in_hf_cache=False`` are left out; they travel beside the
+        cache in ``carried_states``.
+        """
         resolved = resolve_text_config(self.config)
         descriptors = build_layer_cache_descriptors(resolved)
         has_linear = any(d.attention_type == AttentionType.LINEAR for d in descriptors)
@@ -126,13 +133,13 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
         # Hybrid (linear + full) models need a config-constructed cache so the
         # per-layer cache objects are created with the right type — the linear
         # layers expose conv/recurrent state slots that ``update_conv_state`` /
-        # ``update_recurrent_state`` write into, and QSA layers an indexer key
-        # slot. Pure attention models keep the config-less ``DynamicCache``:
-        # passing config there would create DynamicSlidingWindowLayers that clip
-        # KV internally, whereas our 4D attention mask already handles windowing
-        # and we need uniform caches.
-        needs_config = has_linear or any(d.indexer_head_dim for d in descriptors)
-        if self.cache_type is DynamicCache and not needs_config:
+        # ``update_recurrent_state`` write into. Pure attention models keep the
+        # config-less ``DynamicCache``: passing config there would create
+        # DynamicSlidingWindowLayers that clip KV internally, whereas our 4D
+        # attention mask already handles windowing and we need uniform caches.
+        # QSA layers need nothing from the layer type: their indexer state is
+        # carried outside the HF cache.
+        if self.cache_type is DynamicCache and not has_linear:
             kv_cache = DynamicCache()
         else:
             kv_cache = self.cache_type(config=resolved)
@@ -153,14 +160,6 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
                     )
                 continue
             kv_cache.update(layer_states[0], layer_states[1], desc.layer_idx, {})
-            if desc.indexer_head_dim is not None:
-                kv_cache.update_indexer(layer_states[2], desc.layer_idx)
-
-        if PAST_POSITION_IDS in states:
-            # The model keeps these as (3, batch, kv_length); the graph state is
-            # batch-first like every other state.
-            owner, attr = indexer_position_ids_owner(kv_cache, resolved)
-            setattr(owner, attr, states[PAST_POSITION_IDS].transpose(0, 1))
         return kv_cache
 
     @staticmethod
@@ -241,7 +240,8 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
 
         # No state inputs means an empty cache (e.g. a prefill-only trace);
         # otherwise every state must be present
-        expected = all_states(build_layer_cache_descriptors(self.config))
+        descriptors = build_layer_cache_descriptors(self.config)
+        expected = all_states(descriptors)
         states = {
             state.name: inputs[f"{state.name}_in"]
             for state in expected
@@ -263,6 +263,11 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
             "return_dict": False,
             **extra_kwargs,
         }
+        outside_cache = [s.name for s in expected if not s.in_hf_cache]
+        if outside_cache:
+            model_kwargs["carried_states"] = CarriedStates(
+                descriptors, {n: states[n] for n in outside_cache if n in states}
+            )
 
         if position_ids is not None:
             model_kwargs["position_ids"] = position_ids
@@ -291,6 +296,17 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
         # Flatten output states, in the same order as the inputs
         flat_output_past_key_values = []
         descriptors = build_layer_cache_descriptors(self.config)
+        carried = model_kwargs.get("carried_states")
+
+        def carried_state(name: str) -> torch.Tensor:
+            tensor = carried.get(name) if carried is not None else None
+            if tensor is None:
+                raise RuntimeError(
+                    f"Carried state {name!r} is empty after the model call. The "
+                    "adaptation that carries it (e.g. ExportableQSA) is not applied."
+                )
+            return tensor
+
         for desc in descriptors:
             cache_layer = new_past_key_values.layers[desc.layer_idx]
             if desc.attention_type == AttentionType.LINEAR:
@@ -304,11 +320,11 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
             flat_output_past_key_values.append(cache_layer.keys)
             flat_output_past_key_values.append(cache_layer.values)
             if desc.indexer_head_dim is not None:
-                flat_output_past_key_values.append(cache_layer.indexer_keys)
-        if any(s.name == PAST_POSITION_IDS for s in all_states(descriptors)):
-            owner, attr = indexer_position_ids_owner(
-                new_past_key_values, resolve_text_config(self.config)
-            )
-            flat_output_past_key_values.append(getattr(owner, attr).transpose(0, 1))
+                flat_output_past_key_values.append(
+                    carried_state(indexer_key_name(desc.layer_idx))
+                )
+        flat_output_past_key_values.extend(
+            carried_state(state.name) for state in model_states(descriptors)
+        )
 
         return lm_logits, *flat_output_past_key_values

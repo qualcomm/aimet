@@ -3,7 +3,7 @@
 
 """Per-layer cache descriptors for models with heterogeneous attention types."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
@@ -52,6 +52,10 @@ class CacheState:
     ``shape`` gives the trailing dims after batch for REPLACE states. APPEND
     states have their sequence axis at ``seq_dim`` (counting batch as dim 0),
     and ``shape`` holds the remaining non-batch dims in order.
+
+    ``in_hf_cache`` is False for states the HF cache has no slot for. Within a
+    call they travel beside it, in the :class:`CarriedStates` passed to the
+    model as ``carried_states``.
     """
 
     name: str
@@ -59,6 +63,7 @@ class CacheState:
     shape: tuple[int, ...]
     seq_dim: int | None = None
     dtype: torch.dtype | None = None
+    in_hf_cache: bool = True
 
     def dummy_shape(self, batch_size: int, kv_length: int) -> tuple[int, ...]:
         """Shape of the empty state fed on the first call."""
@@ -71,6 +76,12 @@ class CacheState:
 
 #: Name of the model-level state holding the position ids of every cached key.
 PAST_POSITION_IDS = "past_position_ids"
+
+
+def indexer_key_name(layer_idx: int) -> str:
+    """Name of a Qwen4-Exp QSA layer's raw indexer key state."""
+    return f"past_indexer_key_{layer_idx}"
+
 
 #: Conv-state slot of a Qwen4-Exp linear-attention cache layer that holds the
 #: PLE short-conv window (slot 0 is the GatedDeltaNet conv window).
@@ -137,10 +148,11 @@ class LayerCacheDescriptor:
             if self.indexer_head_dim is not None:
                 states += (
                     CacheState(
-                        f"past_indexer_key_{i}",
+                        indexer_key_name(i),
                         StateKind.APPEND,
                         (self.indexer_head_dim,),
                         seq_dim=1,
+                        in_hf_cache=False,
                     ),
                 )
             return states
@@ -362,9 +374,8 @@ def model_states(
     """States carried once per model rather than per layer, after the layers'.
 
     Qwen4-Exp's QSA indexer ropes each compressed key block at its first token's
-    position, so it reads past positions back from the cache: the model keeps
-    them as its 3-axis mrope ids (see ``indexer_position_ids_owner`` for where),
-    carried here as ``(batch, 3, kv_length)``.
+    position, so ExportableQSA carries the positions of every cached token: the
+    model's 3-axis mrope ids, as ``(batch, 3, kv_length)``.
     """
     if any(d.indexer_head_dim is not None for d in layer_cache_descriptors):
         return (
@@ -374,6 +385,7 @@ def model_states(
                 (3,),
                 seq_dim=2,
                 dtype=torch.int64,
+                in_hf_cache=False,
             ),
         )
     return ()
@@ -387,6 +399,117 @@ def all_states(
         state for desc in layer_cache_descriptors for state in desc.states
     )
     return layer_states + model_states(layer_cache_descriptors)
+
+
+class CarriedStates:
+    """A model's carried states, keyed by :attr:`CacheState.name`.
+
+    One container serves both sides of a model call:
+
+    - Between Generator calls it is the ``past_key_values`` handed to HF's
+      generation loop for any layout other than plain (key, value) layers, so
+      it exposes ``get_seq_length`` and ``to_legacy_cache``.
+    - Within a call, ``ONNXExportableModuleWithCache`` passes it to the model
+      as ``carried_states`` for the states the HF cache has no slot for
+      (``CacheState.in_hf_cache`` is False). Adaptations update those through
+      :meth:`append` and :meth:`replace`, which follow each state's kind.
+
+    It holds either no states (an empty cache) or every state it is given; a
+    partially filled container cannot be flattened.
+    """
+
+    def __init__(
+        self,
+        descriptors: Iterable[LayerCacheDescriptor],
+        states: Mapping[str, torch.Tensor] | None = None,
+    ):
+        self._descriptors = list(descriptors)
+        self._specs = {spec.name: spec for spec in all_states(self._descriptors)}
+        self._states: dict[str, torch.Tensor] = {}
+        for name, tensor in (states or {}).items():
+            self._spec(name)
+            self._states[name] = tensor
+
+    @classmethod
+    def from_flat_list(
+        cls,
+        flat: list[torch.Tensor],
+        descriptors: Iterable[LayerCacheDescriptor],
+    ) -> "CarriedStates":
+        """Build from every state in :func:`all_states` order, or from ``[]``."""
+        descriptors = list(descriptors)
+        names = [spec.name for spec in all_states(descriptors)]
+        if flat and len(flat) != len(names):
+            raise ValueError(f"Expected {len(names)} states, got {len(flat)}.")
+        return cls(descriptors, dict(zip(names, flat)))
+
+    def _spec(self, name: str) -> CacheState:
+        try:
+            return self._specs[name]
+        except KeyError:
+            raise KeyError(f"No carried state named {name!r}.") from None
+
+    def get(self, name: str) -> torch.Tensor | None:
+        """The state ``name``, or ``None`` if it holds nothing yet."""
+        self._spec(name)
+        return self._states.get(name)
+
+    def append(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Append ``tensor`` to the APPEND state ``name`` along its ``seq_dim``.
+
+        :return: The whole state, past then ``tensor``
+        """
+        spec = self._spec(name)
+        if spec.kind != StateKind.APPEND:
+            raise ValueError(f"{name!r} is a {spec.kind.value} state.")
+        past = self._states.get(name)
+        if past is not None:
+            tensor = torch.cat([past, tensor], dim=spec.seq_dim)
+        self._states[name] = tensor
+        return tensor
+
+    def replace(self, name: str, tensor: torch.Tensor) -> None:
+        """Replace the REPLACE state ``name`` with ``tensor``."""
+        spec = self._spec(name)
+        if spec.kind != StateKind.REPLACE:
+            raise ValueError(f"{name!r} is a {spec.kind.value} state.")
+        self._states[name] = tensor
+
+    def to_flat_list(self) -> list[torch.Tensor]:
+        """Every state in :func:`all_states` order, or ``[]`` when empty."""
+        if not self._states:
+            return []
+        missing = [name for name in self._specs if name not in self._states]
+        if missing:
+            raise ValueError(f"Carried states missing: {missing}")
+        return [self._states[name] for name in self._specs]
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        """Tokens held by the first full-attention layer's keys.
+
+        Without a full-attention layer, falls back to the first state.
+        ``layer_idx`` is accepted for HF compatibility and ignored.
+        """
+        if not self._states:
+            return 0
+        full = next(
+            (d for d in self._descriptors if d.attention_type == AttentionType.FULL),
+            None,
+        )
+        first = full.states[0] if full is not None else next(iter(self._specs.values()))
+        tensor = self._states.get(first.name)
+        return tensor.shape[-2] if tensor is not None and tensor.ndim >= 3 else 0
+
+    def to_legacy_cache(self) -> list[tuple[torch.Tensor, ...]]:
+        """Per-layer state tuples, followed by any model-level states."""
+        flat = self.to_flat_list()
+        legacy, start = [], 0
+        for desc in self._descriptors:
+            end = start + len(desc.states)
+            legacy.append(tuple(flat[start:end]))
+            start = end
+        legacy.extend((t,) for t in flat[start:])
+        return legacy
 
 
 def cache_state_names(

@@ -645,7 +645,7 @@ class TestPatchedModelForward:
     VOCAB = 128
 
     @classmethod
-    def _model(cls):
+    def _model(cls, patched=True):
         from GenAILab.qai_hub_lm.transforms.exportable_linear_attention import (
             _patch_gated_delta_net_instances,
         )
@@ -667,7 +667,8 @@ class TestPatchedModelForward:
             layer_types=["linear_attention", "full_attention"],
         )
         model = modeling_qwen3_5.Qwen3_5ForCausalLM(config).eval()
-        _patch_gated_delta_net_instances(model)
+        if patched:
+            _patch_gated_delta_net_instances(model)
         return model
 
     @classmethod
@@ -809,3 +810,63 @@ class TestPatchedModelForward:
             actual = ep.module()(*sample)
         for a, b in zip(actual, expected):
             assert _max_err(a, b) < TOL
+
+
+class TestThroughGenerator:
+    """The patched Qwen 3.5 behind ``ONNXExportableModuleWithCache``, driven by
+    the Generator through chunked prefill and decode, as in evaluation.
+
+    A hybrid layout carries conv and recurrent states besides KV, so between
+    calls the Generator hands back a ``CarriedStates`` rather than a
+    ``DynamicCache``; each call must resume from it exactly.
+    """
+
+    VOCAB = TestPatchedModelForward.VOCAB
+
+    @staticmethod
+    def _generator(sequence_length):
+        from unittest.mock import MagicMock
+
+        from GenAILab.qai_hub_lm.models.base import LLM
+        from GenAILab.qai_hub_lm.models.generator import Generator
+        from GenAILab.qai_hub_lm.models.utils.exportable import (
+            ONNXExportableModuleWithCache,
+        )
+        from GenAILab.qai_hub_lm.models.utils.layer_cache import (
+            build_layer_cache_descriptors,
+        )
+
+        model = TestPatchedModelForward._model()
+        names = LLM.get_backbone_input_names(
+            build_layer_cache_descriptors(model.config)
+        )
+        return Generator(
+            model=ONNXExportableModuleWithCache(model, input_names=names).eval(),
+            tokenizer=MagicMock(eos_token_id=1, pad_token_id=0),
+            sequence_length=sequence_length,
+            context_length=48,
+        )
+
+    @pytest.mark.parametrize("sequence_length", [8, 1])
+    def test_matches_stock(self, sequence_length):
+        from GenAILab.qai_hub_lm.models.utils.layer_cache import CarriedStates
+
+        gen = self._generator(sequence_length)
+        torch.manual_seed(7)
+        input_ids = torch.randint(2, self.VOCAB, (1, 21))  # 2 full chunks of 8 + 5
+        with torch.no_grad():
+            stock = TestPatchedModelForward._model(patched=False)
+            reference = stock(input_ids=input_ids, use_cache=False).logits
+            out = gen(input_ids=input_ids[:, :15])
+            logits, past = [out.logits], out.past_key_values
+            for pos in range(15, input_ids.shape[1]):
+                assert isinstance(past, CarriedStates)
+                assert past.get_seq_length() == pos
+                out = gen(input_ids=input_ids[:, pos : pos + 1], past_key_values=past)
+                logits.append(out.logits)
+                past = out.past_key_values
+
+        # ExportableLinearAttention's kernel is approximate, as in the QSA hybrid test
+        torch.testing.assert_close(
+            torch.cat(logits, dim=1), reference, rtol=0, atol=2e-3
+        )

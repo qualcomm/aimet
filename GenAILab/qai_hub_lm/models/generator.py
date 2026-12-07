@@ -30,6 +30,7 @@ from .utils.attention_mask import (
 
 from .utils.layer_cache import (
     AttentionType,
+    CarriedStates,
     StateKind,
     all_states,
     build_layer_cache_descriptors,
@@ -62,57 +63,16 @@ def ordered_dict_replace(
     return OrderedDict(items)
 
 
-class _FlatListCache:
-    """Lightweight cache wrapper for hybrid attention models.
-
-    Stores the flattened state list (see :func:`all_states`) and exposes the
-    ``get_seq_length()`` / ``to_legacy_cache()`` interface expected by
-    HuggingFace's generation loop, routing ``get_seq_length`` queries to the
-    first full-attention layer.
-    """
-
-    def __init__(
-        self,
-        flat_list: list[torch.Tensor],
-        descriptors: list,
-    ):
-        self._flat = flat_list
-        self._descriptors = descriptors
-        # Flat index of the first full-attention layer's key, for seq_length queries
-        self._full_attn_key_idx = _full_attention_key_index(descriptors)
-
-    def get_seq_length(self, layer_idx: int = 0) -> int:
-        if not self._flat:
-            return 0
-        idx = self._full_attn_key_idx if self._full_attn_key_idx is not None else 0
-        tensor = self._flat[idx]
-        return tensor.shape[-2] if tensor.ndim >= 3 else 0
-
-    def to_legacy_cache(self):
-        """Per-layer state tuples, followed by any model-level states."""
-        legacy, start = [], 0
-        for desc in self._descriptors:
-            end = start + len(desc.states)
-            legacy.append(tuple(self._flat[start:end]))
-            start = end
-        legacy.extend((t,) for t in self._flat[start:])
-        return legacy
-
-    def to_flat_list(self) -> list[torch.Tensor]:
-        """Return the flat state list, in :func:`all_states` order."""
-        return list(self._flat)
-
-
 def _flatten_past_key_values(past_key_values) -> list[torch.Tensor]:
     """Flatten a cache into its flat state list, in :func:`all_states` order.
 
-    Handles the ``_FlatListCache`` used for any layout other than plain
-    ``(key, value)`` layers, which stores the flat list directly, as well as
-    legacy caches that iterate as ``(key, value)`` tuples.
+    Handles the ``CarriedStates`` used for any layout other than plain
+    ``(key, value)`` layers, as well as legacy caches that iterate as
+    ``(key, value)`` tuples.
     """
     if past_key_values is None or past_key_values.get_seq_length() == 0:
         return []
-    if isinstance(past_key_values, _FlatListCache):
+    if isinstance(past_key_values, CarriedStates):
         return past_key_values.to_flat_list()
     return [t for layer_kv in past_key_values for t in (layer_kv[0], layer_kv[1])]
 
@@ -749,7 +709,7 @@ class Generator(GenerationMixin, torch.nn.Module):
         self,
         past_key_values_list: list[torch.Tensor],
         global_outputs: dict,
-    ) -> Cache | _FlatListCache:
+    ) -> Cache | CarriedStates:
         # Convert KV Cache outputs into a cache object compatible with HF's
         # generation loop.  For hybrid models (linear + full attention) we use
         # a lightweight wrapper so that ``get_seq_length()`` queries only the
@@ -761,7 +721,9 @@ class Generator(GenerationMixin, torch.nn.Module):
             d.attention_type == AttentionType.LINEAR for d in descriptors
         ) and len(all_states(descriptors)) == 2 * len(descriptors)
         if not kv_only:
-            return _FlatListCache(past_key_values_list, self.layer_cache_descriptors)
+            return CarriedStates.from_flat_list(
+                past_key_values_list, self.layer_cache_descriptors
+            )
         past_key_values = DynamicCache()
         keys = past_key_values_list[::2]
         values = past_key_values_list[1::2]
