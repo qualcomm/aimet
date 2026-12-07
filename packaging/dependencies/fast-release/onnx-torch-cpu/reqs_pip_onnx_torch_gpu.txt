@@ -4,6 +4,7 @@ holoviews
 hvplot>=0.10.0
 Jinja2>=3.0.3
 jsonschema
+ml_dtypes>=0.5.0
 keras
 matplotlib>=3
 networkx
