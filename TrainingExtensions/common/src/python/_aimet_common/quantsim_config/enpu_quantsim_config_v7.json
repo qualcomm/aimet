@@ -101,7 +101,10 @@
     {
       "params": {
         "weight": {
-          "is_symmetric": "False"
+          "is_quantized": "False"
+        },
+        "bias": {
+          "is_quantized": "False"
         }
       }
     },
@@ -109,7 +112,10 @@
     {
       "params": {
         "weight": {
-          "is_symmetric": "False"
+          "is_quantized": "False"
+        },
+        "bias": {
+          "is_quantized": "False"
         }
       }
     }

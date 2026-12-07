@@ -96,6 +96,28 @@
         "min": -1.0,
         "max": 1.0
       }
+    },
+    "LayerNormalization":
+    {
+      "params": {
+        "weight": {
+          "is_quantized": "False"
+        },
+        "bias": {
+          "is_quantized": "False"
+        }
+      }
+    },
+    "RMSNormalization":
+    {
+      "params": {
+        "weight": {
+          "is_quantized": "False"
+        },
+        "bias": {
+          "is_quantized": "False"
+        }
+      }
     }
   },
   "supergroup_pass_list":

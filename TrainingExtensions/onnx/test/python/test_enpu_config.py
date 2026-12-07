@@ -10,7 +10,7 @@ import onnx
 
 import aimet_onnx
 from aimet_onnx.quantsim import _apply_constraints
-from .models.test_models import RMSNorm
+from .models.test_models import RMSNorm, RMSNormWithCast
 
 
 class Add(nn.Module):
@@ -112,16 +112,28 @@ class TestEnpuConfig:
             (nn.BatchNorm1d(3), torch.randn(1, 3, 10)),
             (nn.BatchNorm2d(3), torch.randn(1, 3, 10, 10)),
             (nn.BatchNorm3d(3), torch.randn(1, 3, 5, 5, 5)),
+            (nn.LayerNorm(normalized_shape=10, bias=True), torch.randn(1, 10)),
+            (RMSNorm(dim=10, elementwise_affine=True), torch.randn(1, 10)),
+            (RMSNormWithCast(dim=10, elementwise_affine=True), torch.randn(1, 10)),
+        ],
+        ids=[
+            "BatchNorm1d",
+            "BatchNorm2d",
+            "BatchNorm3d",
+            "LayerNorm",
+            "RMSNorm",
+            "RMSNormWithCast",
         ],
     )
-    def test_batchnorm_params(
+    def test_norm_params_not_quantized(
         self, tmp_path: Path, config_file: str, model: nn.Module, input: torch.Tensor
     ):
         """
-        Batchnorm parameters should not be quantized
+        Normalization layer's parameters should not be quantized
         """
-        model.running_mean.copy_(torch.randn(3))
-        model.running_var.copy_(torch.randn(3).abs())
+        if isinstance(model, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+            model.running_mean.copy_(torch.randn(3))
+            model.running_var.copy_(torch.randn(3).abs())
 
         torch.onnx.export(
             model.eval(),
@@ -141,9 +153,59 @@ class TestEnpuConfig:
         assert sim.qc_quantize_op_dict["output"].enabled
         assert sim.qc_quantize_op_dict["output"].use_symmetric_encodings
         assert not sim.qc_quantize_op_dict["weight"].enabled
-        assert not sim.qc_quantize_op_dict["bias"].enabled
-        assert not sim.qc_quantize_op_dict["running_mean"].enabled
-        assert not sim.qc_quantize_op_dict["running_var"].enabled
+
+        if getattr(model, "bias", None) is not None:
+            assert not sim.qc_quantize_op_dict["bias"].enabled
+
+        if getattr(model, "running_mean", None) is not None:
+            assert not sim.qc_quantize_op_dict["running_mean"].enabled
+
+        if getattr(model, "running_var", None) is not None:
+            assert not sim.qc_quantize_op_dict["running_var"].enabled
+
+    def test_resize_additional_inputs_not_quantized(self, tmp_path: Path):
+        """
+        Additional inputs to Resize should not be quantized
+        """
+        model = onnx.helper.make_model(
+            onnx.helper.make_graph(
+                nodes=[
+                    onnx.helper.make_node(
+                        "Resize",
+                        ["input", "roi", "scales", "sizes"],
+                        ["output"],
+                        mode="nearest",
+                    )
+                ],
+                name="ResizeModel",
+                inputs=[
+                    onnx.helper.make_tensor_value_info(
+                        "input", onnx.TensorProto.FLOAT, [1, 3, 10, 10]
+                    ),
+                ],
+                outputs=[
+                    onnx.helper.make_tensor_value_info(
+                        "output", onnx.TensorProto.FLOAT, [1, 3, 20, 20]
+                    )
+                ],
+                initializer=[
+                    onnx.helper.make_tensor("roi", onnx.TensorProto.FLOAT, [0], []),
+                    onnx.helper.make_tensor(
+                        "scales", onnx.TensorProto.FLOAT, [4], [1.0, 1.0, 2.0, 2.0]
+                    ),
+                    onnx.helper.make_tensor(
+                        "sizes", onnx.TensorProto.INT64, [4], [1, 3, 20, 20]
+                    ),
+                ],
+            )
+        )
+
+        sim = aimet_onnx.QuantizationSimModel(model, config_file="enpu_v6")
+        assert sim.qc_quantize_op_dict.keys() == {"input", "output"}
+        assert sim.qc_quantize_op_dict["input"].enabled
+        assert sim.qc_quantize_op_dict["input"].use_symmetric_encodings
+        assert sim.qc_quantize_op_dict["output"].enabled
+        assert sim.qc_quantize_op_dict["output"].use_symmetric_encodings
 
     _enpu_v6_supergroups = [
         Sequential(nn.Conv2d(3, 3, 3), nn.ReLU()),

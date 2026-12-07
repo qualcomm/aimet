@@ -356,7 +356,9 @@ class RMSNorm(nn.Module):
         mul_rsqrt_pattern="mul_rsqrt",
     ):
         super().__init__()
-        self.weight = torch.randn(dim) if elementwise_affine else None
+        self.weight = (
+            torch.nn.Parameter(torch.randn(dim)) if elementwise_affine else None
+        )
         self.variance_epsilon = 0.003
         self.mul_for_pow = mul_for_pow
         self.mul_rsqrt_pattern = mul_rsqrt_pattern
