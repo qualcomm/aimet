@@ -34,6 +34,7 @@ from .models.style_decoders import (
     _VIT_D,
     _VIT_N,
     _VIT_D_L,
+    _attach_past_value_input,
     _export_to_onnx,
     _export_decoder_with_ids,
     _export_vit,
@@ -57,6 +58,7 @@ from aimet_onnx.utils import (
     OrtInferenceSession,
     ParamUtils,
     _run_session_to_numpy,
+    duplicate_shared_initializers,
     make_dummy_input,
 )
 
@@ -1633,6 +1635,71 @@ class TestApplySpinquant:
 
         w_after = numpy_helper.to_array(ParamUtils.get_param_by_name(model, embed_name))
         assert not np.array_equal(w_before, w_after)
+
+    @staticmethod
+    def _export_tied_decoder(decoder_cls):
+        """
+        Export decoder_cls with lm_head tied to embed_tokens and a nonuniform final norm.
+
+        Constant folding is disabled: it would fold lm_head's Transpose into a separate
+        initializer and so untie the weights by itself.
+        """
+        torch.manual_seed(0)
+        decoder = decoder_cls()
+        decoder.lm_head.weight = decoder.embed_tokens.weight
+        with torch.no_grad():
+            decoder.norm.weight.copy_(torch.linspace(0.5, 2.0, _H))
+        token_ids = torch.randint(0, _VOCAB, (_B, _SEQ))
+        model = _attach_past_value_input(
+            _export_to_onnx(decoder, token_ids, do_constant_folding=False)
+        )
+
+        roles = analyze_on_ir(model, to_ir(model))
+        lm_head_weight, _ = _get_weight_value(roles.lm_head[0])
+        assert lm_head_weight is roles.embed_tokens[0].inputs[0], (
+            "test setup: expected lm_head and embed_tokens to share one initializer"
+        )
+        return model, token_ids.numpy()
+
+    @pytest.mark.parametrize(
+        "decoder_cls",
+        [LlamaStyleDecoder, Qwen3StyleDecoder, Phi3StyleDecoder],
+    )
+    def test_r1_raises_on_tied_lm_head(self, decoder_cls):
+        """
+        Given: A decoder whose lm_head and embed_tokens share one initializer (tied weights)
+        When: apply_spinquant is called
+        Then: It raises an error pointing to duplicate_shared_initializers, and leaves the
+              model unchanged
+        """
+        model, _ = self._export_tied_decoder(decoder_cls)
+        original = onnx.ModelProto()
+        original.CopyFrom(model)
+
+        with pytest.raises(RuntimeError, match="duplicate_shared_initializers"):
+            apply_spinquant(model)
+
+        assert model == original
+
+    @pytest.mark.parametrize(
+        "decoder_cls",
+        [LlamaStyleDecoder, Qwen3StyleDecoder, Phi3StyleDecoder],
+    )
+    def test_r1_preserves_output_after_untying_lm_head(self, decoder_cls):
+        """
+        Given: A decoder with tied lm_head/embed_tokens, untied with
+               duplicate_shared_initializers as the error message recommends
+        When: apply_spinquant is called
+        Then: Output is preserved
+        """
+        model, token_ids = self._export_tied_decoder(decoder_cls)
+        assert duplicate_shared_initializers(model.graph) > 0
+
+        y_before = _run_model(model, token_ids)
+        apply_spinquant(model)
+        onnx.checker.check_model(model)
+
+        assert np.allclose(_run_model(model, token_ids), y_before, atol=1e-5)
 
     def test_r1_preserves_output_with_no_final_norm(self):
         """Model with no final norm layer should still work"""

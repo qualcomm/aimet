@@ -245,6 +245,32 @@ def _rotate_merger_linear2(merger_linear2: List[onnx_ir.Node], R_L: np.ndarray) 
         rotate_linear_weight(node, R_L, is_writing=True)
 
 
+def _check_lm_head_not_tied_to_embedding(role_map: IrLlmTopology) -> None:
+    """Raise if an lm_head reads the same initializer as an embed_tokens table.
+
+    R1 folds the final norm scale into lm_head and rotates the embedding table and
+    lm_head weight differently. On a single shared (tied) initializer those writes
+    collide, so the rotated model would no longer match the original.
+    """
+    embed_nodes = {
+        node.inputs[0]: node for node in role_map.embed_tokens if node.inputs
+    }
+    for node in role_map.lm_head:
+        weight_value, _ = get_weight_value(node)
+        embed_node = embed_nodes.get(weight_value)
+        if embed_node is None:
+            continue
+        raise RuntimeError(
+            f"lm_head node '{node.name}' and embed_tokens node '{embed_node.name}' share "
+            f"the weight initializer '{weight_value.name}' (tied word embeddings). R1 "
+            "rotation needs a separate copy of this weight for each of them.\n"
+            "Please call ``aimet_onnx.utils.duplicate_shared_initializers(onnx_model.graph)``"
+            " before calling apply_spinquant, so that each consumer takes a unique copy"
+            " of the initializer as input. (GenAI Lab's ONNX LLM pipeline already does"
+            " this before applying SpinQuant.)"
+        )
+
+
 def _validate_backbone_weights(
     analysis_ir: onnx_ir.Model, role_map: IrLlmTopology, hidden_size: int
 ) -> None:
@@ -286,6 +312,8 @@ def _validate_backbone_weights(
                 f"embed_tokens node '{node.name}': table '{node.inputs[0].name}' has "
                 f"shape {shape}, but shape[-1]={shape[-1]} != hidden_size={hidden_size}."
             )
+
+    _check_lm_head_not_tied_to_embedding(role_map)
 
     linear_nodes_with_role = [(node, False) for node in role_map.lm_head]
     for block in role_map.blocks:
