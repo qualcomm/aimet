@@ -167,3 +167,48 @@ def test_float_dtype_of_float16_value():
     value = onnx_ir.Value(name="v", type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT16))
 
     assert ir_utils.float_dtype(value) == np.float16
+
+
+def test_make_dummy_input_matches_declared_inputs():
+    """
+    Given: A model with a symbolic-batch float input, a fixed-shape bfloat16 input, a
+           scalar int64 input, an input with an unnamed dimension and an input without shape
+    When: make_dummy_input is called with dynamic_size=3
+    Then: Every input gets an array of its dtype, and symbolic dimensions take dynamic_size
+    """
+    inputs = [
+        onnx_ir.Value(
+            name="x",
+            type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
+            shape=onnx_ir.Shape(["batch", 4]),
+        ),
+        onnx_ir.Value(
+            name="y",
+            type=onnx_ir.TensorType(onnx_ir.DataType.BFLOAT16),
+            shape=onnx_ir.Shape([2, 5]),
+        ),
+        onnx_ir.Value(
+            name="z",
+            type=onnx_ir.TensorType(onnx_ir.DataType.INT64),
+            shape=onnx_ir.Shape([]),
+        ),
+        onnx_ir.Value(
+            name="unnamed_dim",
+            type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
+            shape=onnx_ir.Shape([None, 2]),
+        ),
+        onnx_ir.Value(name="no_shape", type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT)),
+    ]
+    graph = onnx_ir.Graph(inputs, [], nodes=[], opset_imports={"": 17})
+    model = onnx_ir.Model(graph, ir_version=9)
+
+    dummy = ir_utils.make_dummy_input(model, dynamic_size=3)
+
+    assert list(dummy) == ["x", "y", "z", "unnamed_dim", "no_shape"]
+    assert dummy["x"].shape == (3, 4) and dummy["x"].dtype == np.float32
+    assert dummy["y"].shape == (2, 5)
+    assert dummy["y"].dtype == onnx_ir.DataType.BFLOAT16.numpy()
+    assert dummy["z"].shape == () and dummy["z"].dtype == np.int64
+    # A dimension with neither a size nor a symbol gets size 0
+    assert dummy["unnamed_dim"].shape == (0, 2)
+    assert dummy["no_shape"].shape == ()

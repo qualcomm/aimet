@@ -29,6 +29,7 @@ from aimet_onnx.meta.operations import (  # pylint: disable=unused-import
     BIAS_INDEX,
     RUNNING_MEAN_INDEX,
     RUNNING_VAR_INDEX,
+    find_parameters,
 )
 from aimet_onnx.meta.product import Product
 from aimet_onnx.ir_utils import static_tensor
@@ -364,36 +365,48 @@ def _get_matmul_add_bias_idx(cg_op: Op) -> Optional[int]:
     :param cg_op: The MatMul op to analyse
     :return: The index of the bias input in the Add node, or None if not found
     """
-    if cg_op.type != "MatMul":
+    bias = matmul_add_bias(cg_op.get_module())
+    if bias is None:
         return None
+    (use,) = cg_op.get_module().outputs[0].uses()
+    return use.node.inputs.index(bias)
 
+
+def matmul_add_bias(node: onnx_ir.Node) -> Optional[onnx_ir.Value]:
+    """
+    Rank-1 static addend of the Add that alone consumes the output of MatMul ``node``.
+
+        x -> MatMul(W) -> Add -> y      returns b
+                           ^
+                           b
+
+    :param node: The MatMul node to analyse
+    :return: The bias value, or None if ``node`` is not a static MatMul followed by such an Add
+    """
     # Dynamic MatMul does not get fused with Add
-    if not cg_op.parameters:
+    if node.op_type != "MatMul" or not find_parameters(node):
         return None
 
-    # Ensure MatMul has exactly one consumer
-    consumers = cg_op.outputs[0].consumers
-    if len(consumers) != 1:
+    # Ensure MatMul output has exactly one consumer
+    (output,) = node.outputs
+    uses = output.uses()
+    if len(uses) != 1:
         return None
 
-    add_op = consumers[0]
-    if add_op.type != "Add":
+    add = uses[0].node
+    if add.op_type != "Add":
         return None
 
-    for inp1, inp2 in itertools.permutations(add_op.inputs):
-        # Ensure inp1 is the output of this MatMul (cg_op)
-        if inp1 not in cg_op.outputs:
+    for inp1, inp2 in itertools.permutations(add.inputs):
+        if inp1 is not output:
             continue
-
-        if len(inp1.consumers) > 1:
-            return None
 
         # The bias must be static itself, not read through an Identity: an Identity output is
         # not quantized, so the pass would find no bias quantizer to configure
-        param = static_tensor(inp2.value)
+        param = static_tensor(inp2)
         # TODO: Refine this check. Checks that param is static tensor with rank 1
         if param is not None and len(param.shape) == 1:
-            return add_op.inputs.index(inp2)
+            return inp2
 
     return None
 

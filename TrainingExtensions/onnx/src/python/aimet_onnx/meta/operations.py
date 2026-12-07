@@ -40,35 +40,11 @@ class Op(_Op):
         self._graph = graph
         self._parameters = {
             value.name: (graph.product_of(value), param_type)
-            for param_type, value in self._find_parameters().items()
+            for param_type, value in find_parameters(node).items()
         }
         self._output_shape = None
         self._is_anonymous = False
         self._op_info = OpInformation()
-
-    def _find_parameters(self) -> Dict[str, onnx_ir.Value]:
-        """
-        Parameters of the node by type, e.g. ``{"weight": W, "bias": B}`` for a Conv. A parameter
-        is an initializer or a ``Constant`` tensor, read directly or through Identity nodes (or,
-        for a MatMul weight, through a Transpose).
-        """
-        node = self._node
-        if node.op_type == "MatMul":
-            weight, _ = get_weight_value(node)
-            values = {"weight": weight}
-        else:
-            values = {
-                param_type: get_constant_value(node.inputs[index])
-                for param_type, index in _PARAMETER_INDICES.get(
-                    node.op_type, {}
-                ).items()
-                if index < len(node.inputs)
-            }
-        return {
-            param_type: value
-            for param_type, value in values.items()
-            if value is not None and _holds_tensor(value)
-        }
 
     def __repr__(self):
         return self.name
@@ -169,6 +145,28 @@ class Op(_Op):
             If.subgraphs == {"then_branch": [Add], "else_branch": []}
         """
         return self._graph.subgraphs_of(self._node)
+
+
+def find_parameters(node: onnx_ir.Node) -> Dict[str, onnx_ir.Value]:
+    """
+    Parameters of ``node`` by type, e.g. ``{"weight": W, "bias": B}`` for a Conv. A parameter
+    is an initializer or a ``Constant`` tensor, read directly or through Identity nodes (or,
+    for a MatMul weight, through a Transpose).
+    """
+    if node.op_type == "MatMul":
+        weight, _ = get_weight_value(node)
+        values = {"weight": weight}
+    else:
+        values = {
+            param_type: get_constant_value(node.inputs[index])
+            for param_type, index in _PARAMETER_INDICES.get(node.op_type, {}).items()
+            if index < len(node.inputs)
+        }
+    return {
+        param_type: value
+        for param_type, value in values.items()
+        if value is not None and _holds_tensor(value)
+    }
 
 
 def _holds_tensor(value: onnx_ir.Value) -> bool:

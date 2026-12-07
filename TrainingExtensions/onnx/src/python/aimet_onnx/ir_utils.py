@@ -32,7 +32,9 @@ def is_static(value: Optional[onnx_ir.Value]) -> bool:
     return static_tensor(value) is not None
 
 
-def set_static_tensor(value: onnx_ir.Value, array: np.ndarray) -> None:
+def set_static_tensor(
+    value: onnx_ir.Value, array: np.ndarray | onnx_ir.TensorProtocol
+) -> None:
     """Overwrite the constant tensor behind ``value`` with ``array``, in place.
 
     The write-side mirror of :func:`static_tensor`: it covers the same two forms,
@@ -45,7 +47,8 @@ def set_static_tensor(value: onnx_ir.Value, array: np.ndarray) -> None:
     ``value_info``), which cannot be expressed by swapping one tensor.
 
     :param value: The static Value to overwrite.
-    :param array: Replacement data, same shape and dtype as the current tensor.
+    :param array: Replacement data, same shape and dtype as the current tensor. A tensor
+        (e.g. an ``onnx_ir.LazyTensor``) is stored as is.
     :raises ValueError: If ``value`` is not static, if shape or dtype differ, or
         if the producing ``Constant`` node carries its data in an attribute form
         other than ``value`` (e.g. ``value_floats``).
@@ -57,7 +60,11 @@ def set_static_tensor(value: onnx_ir.Value, array: np.ndarray) -> None:
             "producer), so it has no constant tensor to overwrite."
         )
 
-    replacement = onnx_ir.tensor(array, name=current.name)
+    replacement = (
+        array
+        if isinstance(array, onnx_ir.TensorProtocol)
+        else onnx_ir.tensor(array, name=current.name)
+    )
     if tuple(replacement.shape) != tuple(current.shape):
         raise ValueError(
             f"Value '{value.name}': replacement shape {tuple(replacement.shape)} "
@@ -223,6 +230,28 @@ def get_constant_or_attribute_value(
     if isinstance(value, onnx_ir.Attr):
         return np.asarray(value.value)
     raise RuntimeError(f"Received unexpected type for value: {type(value)}")
+
+
+def make_dummy_input(
+    model: onnx_ir.Model, dynamic_size: int = 1
+) -> Dict[str, np.ndarray]:
+    """Return a random array for every graph input of ``model``, of its declared dtype and shape.
+
+    :param model: Model to create an input for
+    :param dynamic_size: Size of symbolic dimensions. A dimension with neither a size nor a
+        symbol gets size 0
+    :return: Dictionary of input name to array
+    """
+    inputs = {}
+    for value in model.graph.inputs:
+        shape = [
+            dim if isinstance(dim, int) else dynamic_size if dim.value else 0
+            for dim in (value.shape or ())
+        ]
+        inputs[value.name] = np.array(np.random.randn(*shape)).astype(
+            value.dtype.numpy()
+        )
+    return inputs
 
 
 def unique_name(base: str, existing: set[str]) -> str:

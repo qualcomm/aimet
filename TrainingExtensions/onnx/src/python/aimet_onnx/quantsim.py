@@ -59,11 +59,9 @@ from aimet_onnx.common.onnx._utils import (
     _derive_data_movement_op_encodings_ir,
     _is_htp_interpolation_op,
     _get_all_constants_ir,
-    _iterate_graph_nodes_recursive,
     _iterate_graphs_recursive,
     _iterate_graphs_recursive_ir,
     contains_tensor_type,
-    to_array,
     to_array_ir,
 )
 from aimet_onnx.graph_passes.cleanup import remove_duplicate_qdq_pairs
@@ -88,7 +86,7 @@ from aimet_onnx.common.quantsim_config.quantsim_config import _config_file_alias
 from aimet_onnx.common.connected_graph.product import Product
 from aimet_onnx.common.onnx._utils import _convert_version_ir
 from aimet_onnx import utils
-from aimet_onnx.meta.operations import Op
+from aimet_onnx.meta.operations import Op, find_parameters
 from aimet_onnx.meta.utils import (
     get_op_given_param_name,
     get_param_shape_using_connected_graph,
@@ -96,6 +94,7 @@ from aimet_onnx.meta.utils import (
 from aimet_onnx.meta.connectedgraph import (
     ConnectedGraph,
     WEIGHT_INDEX,
+    matmul_add_bias,
 )
 from aimet_onnx.qc_quantize_op import (
     QcQuantizeOp,
@@ -108,7 +107,6 @@ from aimet_onnx.utils import (
     _BFLOAT16,
     _run_session_to_numpy,
     build_session,
-    make_dummy_input,
     register_aimet_custom_ops,
     OrtInferenceSession,
 )
@@ -609,6 +607,10 @@ class QuantizationSimModel:
         )
         self._enable_non_float_cast_output_quantizers(model)
         self._hw_version = quantsim_configurator._get_hw_version()
+        # The MatmulAdd graph pass makes the Add addend after a MatMul the MatMul's bias
+        self._has_matmul_add_pass = (
+            "MatmulAdd" in quantsim_configurator._get_supergroup_pass_list()
+        )
         self._supported_kernels = quantsim_configurator.get_supported_kernels()
         self._op_to_supported_kernel = (
             quantsim_configurator.get_op_to_supported_kernels()
@@ -896,21 +898,19 @@ class QuantizationSimModel:
         :return: (If node name, branch attribute name), or None outside any If branch
         """
 
-        def find(graph: onnx.GraphProto) -> Optional[Tuple[str, str]]:
-            for node in graph.node:
-                for attr in node.attribute:
-                    if attr.type != onnx.AttributeProto.GRAPH:
-                        continue
-                    defined = {init.name for init in attr.g.initializer}
-                    defined.update(name for n in attr.g.node for name in n.output)
-                    if node.op_type == "If" and tensor_name in defined:
-                        return node.name, attr.name
-                    found = find(attr.g)
-                    if found:
-                        return found
-            return None
-
-        return find(self.model.graph())
+        model = onnx_ir.from_proto(self.model.model)
+        for node in model.graph.all_nodes():
+            if node.op_type != "If":
+                continue
+            for attr in node.attributes.values():
+                if attr.type != onnx_ir.AttributeType.GRAPH:
+                    continue
+                branch = attr.as_graph()
+                if tensor_name in branch.initializers or any(
+                    value.name == tensor_name for n in branch for value in n.outputs
+                ):
+                    return node.name, attr.name
+        return None
 
     def _get_param_names(self, model: onnx_ir.Model):
         """
@@ -1091,7 +1091,7 @@ class QuantizationSimModel:
         )
         observed_proto = onnx_ir.to_proto(observed)
         if dummy_input is None:
-            dummy_input = make_dummy_input(observed_proto)
+            dummy_input = ir_utils.make_dummy_input(observed)
         # The sim's providers, not just CPU: ORT's CPU EP lacks many bfloat16 kernels
         sess = OrtInferenceSession(
             observed_proto,
@@ -1758,7 +1758,9 @@ class QuantizationSimModel:
             overwrite: If true, overwrites all existing param encodings. Otherwise, only computes non-initialized param encodings
         """
         if dummy_input is None:
-            dummy_input = make_dummy_input(self.model.model)
+            dummy_input = ir_utils.make_dummy_input(
+                onnx_ir.from_proto(self.model.model)
+            )
 
         quantizers_to_calibrate = {
             name for name in self.param_names if self.qc_quantize_op_dict[name].enabled
@@ -1985,16 +1987,16 @@ class QuantizationSimModel:
         """
         # pylint: disable=redefined-builtin, protected-access
 
+        # Without quantizers, tensors carry the names the quantizers are keyed by
+        model = onnx_ir.from_proto(self.model.model)
+        ir_utils.remove_aimet_quantizers(model)
         matmul_ops = {
-            op: self._get_weight_and_bias(op)
-            for op in self.connected_graph.get_all_ops().values()
-            if op.type
-            in (
-                "Conv",
-                "Gemm",
-                "MatMul",
-                "ConvTranspose",
+            node: self._weight_and_bias_ir(node)
+            for graph in _iterate_graphs_recursive_ir(
+                model.graph, include_if=self._quantize_subgraphs
             )
+            for node in graph
+            if node.op_type in ("Conv", "Gemm", "MatMul", "ConvTranspose")
         }
 
         for op, (weight, bias) in matmul_ops.items():
@@ -2003,7 +2005,7 @@ class QuantizationSimModel:
             if weight is None:
                 continue
 
-            input, *_ = op.inputs
+            input, *_ = (inp for inp in op.inputs if inp is not None)
             input_qtzr = self._get_enabled_quantizer(input.name)
 
             if not (
@@ -2033,34 +2035,6 @@ class QuantizationSimModel:
                 # Handle weight adjustment for BQ and LPBQ quantizers
                 continue
 
-            if bias:
-                # Bias can be declared inside a Scan body or If branch
-                bias_proto = next(
-                    (
-                        init
-                        for graph in _iterate_graphs_recursive(self.model.graph())
-                        for init in graph.initializer
-                        if init.name == bias.name
-                    ),
-                    None,
-                )
-
-                if not bias_proto:
-                    bias_proto = next(
-                        (
-                            attr.t
-                            for node in _iterate_graph_nodes_recursive(
-                                self.model.graph()
-                            )
-                            if bias.name in node.output
-                            for attr in node.attribute
-                            if attr.type == onnx.AttributeProto.TENSOR
-                        ),
-                        None,
-                    )
-            else:
-                bias_proto = None
-
             weight_scale = weight_qtzr._get_scale()
             input_scale = input_qtzr._get_scale()
 
@@ -2068,7 +2042,9 @@ class QuantizationSimModel:
                 continue
 
             bias_float = (
-                to_array(bias_proto) if bias_proto else np.zeros_like(weight_scale)
+                ir_utils.static_tensor(bias).numpy()
+                if bias is not None
+                else np.zeros_like(weight_scale)
             )
             # A bias may be any tensor that broadcasts to the output, e.g. Gemm C or a
             # MatMul + Add addend of shape [M, N] or [1]. Overflow only depends on the largest
@@ -2521,6 +2497,25 @@ class QuantizationSimModel:
         else:
             num_out_channels = weight.shape[-2 if op.transposed_params else -1]
         return len(bias_shape) == 0 or (bias_shape[-1] == 1 and num_out_channels != 1)
+
+    def _weight_and_bias_ir(
+        self, node: onnx_ir.Node
+    ) -> tuple[onnx_ir.Value | None, onnx_ir.Value | None]:
+        """
+        Weight and bias that ``node`` reads directly, as :meth:`_get_weight_and_bias` finds them
+
+        :param node: Node of the model without quantizers
+        :return: (weight, bias), each None if ``node`` does not read one directly
+        """
+        params = {
+            param_type: value
+            for param_type, value in find_parameters(node).items()
+            if value in node.inputs
+        }
+        bias = params.get("bias")
+        if self._has_matmul_add_pass and node.op_type == "MatMul":
+            bias = matmul_add_bias(node)
+        return params.get("weight"), bias
 
     def _get_weight_and_bias(self, op: Op) -> tuple[Product | None, Product | None]:
         weight = None
@@ -3452,6 +3447,27 @@ class QuantizationSimModel:
         parameter into a single throwaway ONNX graph, which would overflow protobuf's 2GB
         message limit for large models.
 
+        See :meth:`_foldable_param_names` for which parameters are folded.
+
+        :param graph: IR graph to read QcQuantizeOp nodes and parameter values from.
+        :return: Mapping of parameter name to its quantize-dequantize'd value.
+        """
+        # Map every static value (initializer / Constant node) to its Value once, so
+        # the per-parameter lookups below are O(1). Scanning the whole graph per parameter
+        # would be quadratic and dominate export time on large models.
+        constants = _get_all_constants_ir(graph)
+
+        return {
+            name: _quantize_dequantize_param(
+                self.qc_quantize_op_dict[name], to_array_ir(constants[name])
+            )
+            for name in self._foldable_param_names(graph)
+        }
+
+    def _foldable_param_names(self, graph: onnx_ir.Graph) -> Set[str]:
+        """
+        Names of the parameters whose quantizers can be folded into their values.
+
         Only enabled, sub-int32 quantizers that still have a ``QcQuantizeOp`` node in the
         graph are folded:
 
@@ -3460,41 +3476,21 @@ class QuantizationSimModel:
         * params whose QcQuantizeOp node was already removed (e.g. a prior fold) are
           skipped, which keeps re-folding a no-op.
 
-        :param graph: IR graph to read QcQuantizeOp nodes and parameter values from.
-        :return: Mapping of parameter name to its quantize-dequantize'd value.
+        :param graph: IR graph to read QcQuantizeOp nodes from, including its subgraphs.
+        :return: Names of the foldable parameters.
         """
-        # Names of parameters (weights/biases) tracked by the connected graph whose
-        # quantizers are sub-int32.
-        param_names = {
-            product.name
-            for op in self.connected_graph.get_all_ops().values()
-            for product, _ in op.parameters.values()
-            if product.name in self.qc_quantize_op_dict
-            and self.qc_quantize_op_dict[product.name].bitwidth <= 32
-        }
-
-        # Map every static value (initializer / Constant node) to its Value once, so
-        # the per-parameter lookups below are O(1). Scanning the whole graph per parameter
-        # would be quadratic and dominate export time on large models.
-        constants = _get_all_constants_ir(graph)
-
-        qdq_parameters = {}
+        param_names = set(self.param_names)
+        names = set()
         for node in graph.all_nodes():
             if node.op_type != "QcQuantizeOp" or node.inputs[0].name not in param_names:
                 continue
-
-            param_name = node.inputs[0].name
-            quantizer = self.qc_quantize_op_dict[param_name]
-
-            # Skip disabled quantizers, and int32+ params (simulated in fp32, unreliable).
-            if not quantizer.enabled or quantizer.bitwidth >= 32:
+            # Quantizers added for loaded param encodings can sit on dynamic tensors
+            if not ir_utils.is_static(node.inputs[0]):
                 continue
-
-            qdq_parameters[param_name] = _quantize_dequantize_param(
-                quantizer, to_array_ir(constants[param_name])
-            )
-
-        return qdq_parameters
+            quantizer = self.qc_quantize_op_dict[node.inputs[0].name]
+            if quantizer.enabled and quantizer.bitwidth < 32:
+                names.add(node.inputs[0].name)
+        return names
 
     @staticmethod
     def _overwrite_parameters(
@@ -3627,10 +3623,11 @@ class QuantizationSimModel:
         # fold with garbage scales/offsets.
         self._compute_param_encodings(overwrite=False)
 
-        # Bake the quantize-dequantize'd values into the live model's initializers/constants,
+        # Bake the quantize-dequantize'd values into the model's initializers/constants,
         # one parameter at a time, so peak memory grows by the largest parameter rather than
         # by a copy of every parameter.
-        folded_param_names = self._fold_param_values_in_place()
+        model = onnx_ir.from_proto(self.model.model)
+        folded_param_names = self._fold_param_values_in_place(model)
 
         if not folded_param_names:
             return
@@ -3638,7 +3635,6 @@ class QuantizationSimModel:
         # Physically remove the folded params' QcQuantizeOp nodes from the graph. This rewires
         # consumers from the "<param>_qdq" tensor back to the raw parameter tensor, so the
         # session no longer runs quantize-dequantize for these params during inference.
-        model = onnx_ir.from_proto(self.model.model)
         nodes_to_remove = {
             node.name
             for node in model.graph.all_nodes()
@@ -3659,77 +3655,59 @@ class QuantizationSimModel:
 
         self._rebuild_session()
 
-    def _fold_param_values_in_place(self) -> Set[str]:
+    def _fold_param_values_in_place(self, model: onnx_ir.Model) -> Set[str]:
         """
-        Overwrite each foldable parameter of ``self.model.model`` with its quantize-dequantized
+        Overwrite each foldable parameter of ``model`` with its quantize-dequantized
         value, streaming one parameter at a time.
 
         Folds the same parameters as :meth:`_get_qdq_parameters`, with the same values, but
-        never holds more than one QDQ'd parameter in memory.
+        never holds more than one QDQ'd parameter in memory: each value is a
+        ``LazyTensor`` computed when it is read, e.g. by ``onnx_ir.to_proto``. Serialize
+        ``model`` before the quantizers' encodings change.
 
+        :param model: Model whose initializers and Constant nodes are updated in place
         :return: Names of the folded parameters
         """
-        model = self.model.model
-        # Names of parameters (weights/biases) tracked by the connected graph whose
-        # quantizers are sub-int32.
-        param_names = {
-            product.name
-            for op in self.connected_graph.get_all_ops().values()
-            for product, _ in op.parameters.values()
-            if product.name in self.qc_quantize_op_dict
-            and self.qc_quantize_op_dict[product.name].bitwidth <= 32
-        }
-        # Only params that still have a QcQuantizeOp node, so re-folding is a no-op.
-        to_fold = {
-            node.input[0]
-            for node in _iterate_graph_nodes_recursive(model.graph)
-            if node.op_type == "QcQuantizeOp" and node.input[0] in param_names
-        }
-        # Skip disabled quantizers, and int32+ params (simulated in fp32, unreliable).
-        to_fold = {
-            name
-            for name in to_fold
-            if self.qc_quantize_op_dict[name].enabled
-            and self.qc_quantize_op_dict[name].bitwidth < 32
-        }
+        graph = model.graph
+        to_fold = self._foldable_param_names(graph)
 
         # Same lookup as _overwrite_parameters. Params can be declared inside Scan bodies
-        tensors = {
-            init.name: init
-            for graph in _iterate_graphs_recursive(model.graph)
-            for init in graph.initializer
-            if init.name in to_fold
+        values = {
+            name: value
+            for subgraph in _iterate_graphs_recursive_ir(graph)
+            for name, value in subgraph.initializers.items()
+            if name in to_fold
         }
-        constant_nodes = {
-            node.output[0]: node
-            for node in _iterate_graph_nodes_recursive(model.graph)
-            if node.op_type == "Constant" and node.output[0] in to_fold
-        }
-        not_found = to_fold - tensors.keys() - constant_nodes.keys()
+        values.update(
+            (node.outputs[0].name, node.outputs[0])
+            for node in graph.all_nodes()
+            if node.op_type == "Constant" and node.outputs[0].name in to_fold
+        )
+        not_found = to_fold - values.keys()
         if not_found:
             raise RuntimeError(f"Couldn't find parameters: {list(not_found)}")
 
-        for name, node in constant_nodes.items():
+        for value in values.values():
+            node = value.producer()
             # ConnectedGraph only treats a Constant's 'value' tensor as a parameter
-            value = next((a.t for a in node.attribute if a.name == "value"), None)
-            if value is None:
+            if node is not None and "value" not in node.attributes:
                 raise RuntimeError(
                     f"Constant {node.name} holds its value in attribute "
-                    f"'{node.attribute[0].name}'; only the 'value' (tensor) form can be folded"
+                    f"'{next(iter(node.attributes))}'; only the 'value' (tensor) form can be folded"
                 )
-            tensors[name] = value
 
-        for name in sorted(to_fold):
-            tensor = tensors[name]
-            qdq_param = _quantize_dequantize_param(
-                self.qc_quantize_op_dict[name], to_array(tensor)
+        for name, value in values.items():
+            source = ir_utils.static_tensor(value)
+            quantizer = self.qc_quantize_op_dict[name]
+            folded = onnx_ir.LazyTensor(
+                lambda q=quantizer, t=source: onnx_ir.tensor(
+                    _quantize_dequantize_param(q, t.numpy())
+                ),
+                dtype=source.dtype,
+                shape=source.shape,
+                name=source.name,
             )
-            # A TensorProto holds its data in exactly one field; drop the typed one (e.g.
-            # float_data) the value may have been stored in
-            for field in _TENSOR_DATA_FIELDS:
-                tensor.ClearField(field)
-            tensor.raw_data = qdq_param.tobytes()
-            del qdq_param
+            ir_utils.set_static_tensor(value, folded)
 
         return to_fold
 
@@ -5632,16 +5610,6 @@ def _quantize_dequantize_param(
         # Plain-cast floats have no encoding, so mirror QcQuantizeOp and round-trip through float16
         return param_value.astype(np.float16).astype(param_value.dtype)
     return quantizer.quantize_dequantize(param_value)
-
-
-#: TensorProto fields a tensor's values can live in besides ``raw_data``
-_TENSOR_DATA_FIELDS = (
-    "float_data",
-    "int32_data",
-    "int64_data",
-    "double_data",
-    "uint64_data",
-)
 
 
 def _run_session(session: ort.InferenceSession, inputs: Dict[str, np.ndarray]):

@@ -8,7 +8,6 @@ import numpy as np
 import onnx
 import onnx_ir
 import pytest
-from unittest.mock import MagicMock
 import torch
 from aimet_onnx.common.connected_graph.connectedgraph_utils import (
     get_all_input_ops,
@@ -292,45 +291,32 @@ class TestConnectedGraph:
             cg = ConnectedGraph(onnx_ir.from_proto(model))
 
     def test_get_matmul_add_bias_idx(self):
-        """Identify bias index for MatMul_1 -> MatMul_2 -> Add pattern"""
-        # Create Products
-        matmul1_output = MagicMock()
-        matmul2_output = MagicMock()
-        bias_input = MagicMock()
-        bias_input.name = "bias"
-        bias_input.value = onnx_ir.Value(
-            name="bias", const_value=onnx_ir.tensor(np.zeros(64, np.float32))
+        """
+        Given: x -> MatMul_1(W1) -> MatMul_2(W2) -> Add(bias)
+        When: The bias index of each MatMul is looked up
+        Then: Only MatMul_2 is associated with the Add, whose bias is its second input
+        """
+        initializers = [
+            onnx.numpy_helper.from_array(np.ones((64, 64), np.float32), "W1"),
+            onnx.numpy_helper.from_array(np.ones((64, 64), np.float32), "W2"),
+            onnx.numpy_helper.from_array(np.zeros(64, np.float32), "bias"),
+        ]
+        graph = onnx.helper.make_graph(
+            [
+                onnx.helper.make_node("MatMul", ["x", "W1"], ["h"], name="MatMul_1"),
+                onnx.helper.make_node("MatMul", ["h", "W2"], ["m"], name="MatMul_2"),
+                onnx.helper.make_node("Add", ["m", "bias"], ["y"], name="Add"),
+            ],
+            "g",
+            [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 64])],
+            [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 64])],
+            initializer=initializers,
         )
+        cg = ConnectedGraph(onnx_ir.from_proto(onnx.helper.make_model(graph)))
+        ops = cg.get_all_ops()
 
-        # Create Add op
-        add_op = MagicMock()
-        add_op.type = "Add"
-        add_op.inputs = [matmul2_output, bias_input]
-
-        # Create MatMul_2 op
-        matmul2_op = MagicMock()
-        matmul2_op.type = "MatMul"
-        matmul2_op.inputs = [matmul1_output]
-        matmul2_op.outputs = [matmul2_output]
-        matmul2_output.producer = matmul2_op
-        matmul2_output.consumers = [add_op]
-
-        # Create MatMul_1 op
-        matmul1_op = MagicMock()
-        matmul1_op.type = "MatMul"
-        matmul1_op.outputs = [matmul1_output]
-        matmul1_output.producer = matmul1_op
-        matmul1_output.consumers = [matmul2_op]
-
-        # Test MatMul_1 → MatMul_2 → Add
-        bias_idx_1 = _get_matmul_add_bias_idx(matmul1_op)
-        bias_idx_2 = _get_matmul_add_bias_idx(matmul2_op)
-
-        # MatMul_1 should not be associated with the Add
-        assert not bias_idx_1
-
-        # MatMul_2 should be correctly associated with the Add
-        assert bias_idx_2 == 1  # bias is second input to Add
+        assert _get_matmul_add_bias_idx(ops["MatMul_1"]) is None
+        assert _get_matmul_add_bias_idx(ops["MatMul_2"]) == 1
 
     def test_ops_and_products_match_the_nodes_and_tensors(self):
         """A model with no control flow"""
