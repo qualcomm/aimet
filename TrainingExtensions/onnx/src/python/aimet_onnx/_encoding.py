@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import math
+import ml_dtypes
 import numpy as np
 import onnx
 from typing import Any, Literal, TypeVar, Type, TYPE_CHECKING
@@ -97,8 +98,13 @@ class EncodingBase(ABC):
             elif "int" in encoding_dict["output_dtype"]:
                 subcls = AffineEncoding
             elif encoding_dict["output_dtype"] == "float4e2m1":
-                # FP4 is only supported as MXFP4, so validate its e8m0 scales on load
-                subcls = _MXFP4Encoding
+                # FP4 is only supported as MXFP4 or NVFP4, so validate its scales on load.
+                # NVFP4 is the 2.1.0 form, with a quantized scale nested in y_scale.
+                subcls = (
+                    _NVFP4Encoding
+                    if isinstance(encoding_dict.get("y_scale"), dict)
+                    else _MXFP4Encoding
+                )
             else:
                 subcls = FloatEncoding
 
@@ -1895,6 +1901,196 @@ def _is_e8m0_representable(scale: np.ndarray) -> bool:
     return bool(
         np.all(mantissa == 0.5) and np.all((-126 <= exponent) & (exponent <= 128))
     )
+
+
+class _NVFP4Encoding(FloatEncoding):
+    """
+    NVIDIA FP4 (NVFP4) encoding: float4e2m1 elements with one scale per block. Each block
+    scale is a float8e4m3fn value times one float32 scale for the whole tensor,
+    ``meta_scale``.
+
+    ``scale`` holds the dequantized block scales, ``scale_q * meta_scale``, as in
+    ``aimet_torch.quantization.float.encoding._NVFP4Encoding``. NVFP4 is a weight-only
+    format, so the encoding is always blockwise.
+    """
+
+    # float32 scalar. Not a dataclass field: this subclass isn't a dataclass, and the scale
+    # validation in __post_init__ needs it before FloatEncoding.__init__ runs.
+    meta_scale: np.ndarray
+
+    def __init__(
+        self,
+        scale: np.ndarray,
+        meta_scale: np.ndarray | float,
+        channel_axis: int | Literal["auto"],
+        block_axis: int | Literal["auto"],
+        block_size: int,
+    ):
+        meta_scale = np.asarray(meta_scale, dtype=np.float32)
+        if meta_scale.size != 1:
+            raise ValueError(
+                f"NVFP4 meta_scale must be a scalar; got shape {meta_scale.shape}."
+            )
+        # Set before FloatEncoding.__init__, which validates the scales in __post_init__
+        object.__setattr__(self, "meta_scale", meta_scale.reshape(()))
+
+        exponent_bits, mantissa_bits, finite, unsigned_zero = _FLOAT4E2M1_FORMAT
+        super().__init__(
+            exponent_bits=exponent_bits,
+            mantissa_bits=mantissa_bits,
+            finite=finite,
+            unsigned_zero=unsigned_zero,
+            scale=scale,
+            channel_axis=channel_axis,
+            block_axis=block_axis,
+            block_size=block_size,
+        )
+
+    def __post_init__(self):
+        if self.scale is None:
+            raise ValueError("NVFP4 encoding requires a scale.")
+
+        super().__post_init__()
+
+        if self.block_axis is None:
+            raise ValueError(
+                "NVFP4 encoding must be blockwise; block_axis and block_size are required."
+            )
+
+        if not (np.isfinite(self.meta_scale) and self.meta_scale > 0):
+            raise ValueError(
+                f"NVFP4 meta_scale must be positive and finite; got {self.meta_scale}."
+            )
+
+        # scale is computed as float32(scale_q * meta_scale), so scale / meta_scale is
+        # within float32 rounding of a float8e4m3fn value
+        ratio = self.scale / np.float64(self.meta_scale)
+        if not (
+            np.all(ratio > 0)
+            and np.allclose(_round_to_float8e4m3fn(ratio), ratio, rtol=2**-20, atol=0)
+        ):
+            raise ValueError(
+                "NVFP4 scales must be positive float8e4m3fn values times meta_scale "
+                f"{self.meta_scale}; got\n{self.scale}"
+            )
+
+    @property
+    def scale_q(self) -> np.ndarray:
+        """Block scales as float8e4m3fn values (in float32), ``scale / meta_scale``."""
+        return _round_to_float8e4m3fn(self.scale / np.float64(self.meta_scale)).astype(
+            np.float32
+        )
+
+    def __repr__(self) -> str:
+        # Insert meta_scale before the closing parenthesis
+        return f"{super().__repr__()[:-1]}  meta_scale={self.meta_scale[()]!s},\n)"
+
+    def _allclose(
+        self,
+        other: FloatEncoding,
+        rtol: float,
+        atol: float,
+        allow_auto_axis: bool = False,
+    ) -> bool:
+        return bool(
+            isinstance(other, _NVFP4Encoding)
+            and np.allclose(self.meta_scale, other.meta_scale, rtol=rtol, atol=atol)
+            and super()._allclose(other, rtol, atol, allow_auto_axis=allow_auto_axis)
+        )
+
+    def to_qnn_encoding_dict(
+        self, encoding_version: str | None = None
+    ) -> dict[str, Any]:
+        # Only 2.1.0 can nest a quantized scale in y_scale, as aimet-torch exports NVFP4
+        if encoding_version != "2.1.0":
+            raise RuntimeError(
+                "NVFP4 encodings can only be exported to the 2.1.0 encoding format, which "
+                f"can describe their float8e4m3fn block scales; got {encoding_version}."
+            )
+
+        encoding_dict = self._to_2_0_0()
+        encoding_dict["y_scale"] = {
+            "x": self.scale_q.tolist(),
+            "x_scale": self.meta_scale.tolist(),
+            "input_dtype": "float8e4m3fn",
+        }
+        return encoding_dict
+
+    @classmethod
+    def from_qnn_encoding_dict(
+        cls,
+        encoding_dict: list | dict[str, Any],
+        input_shape: tuple[int, ...] | None = None,
+        default_channel_axis: int | None = None,
+        default_block_axis: int | None = None,
+    ) -> _NVFP4Encoding:
+        y_scale = encoding_dict.get("y_scale")
+        if not isinstance(y_scale, dict):
+            raise ValueError(
+                "NVFP4 encoding requires a 2.1.0 y_scale holding a float8e4m3fn quantized "
+                f"scale; got {y_scale!r}."
+            )
+        if y_scale.get("input_dtype") != "float8e4m3fn":
+            raise ValueError(
+                "NVFP4 block scales must be float8e4m3fn; got input_dtype "
+                f"{y_scale.get('input_dtype')!r}."
+            )
+        if any(key in y_scale for key in ("axis", "block_size")) or np.any(
+            np.array(y_scale.get("x_zero_point", 0))
+        ):
+            raise ValueError(
+                "NVFP4 block scales must be dequantized by a single meta_scale, with "
+                f"no axis, block_size, or zero point; got {y_scale}."
+            )
+
+        meta_scale = np.array(y_scale["x_scale"], dtype=np.float32)
+        if meta_scale.size != 1:
+            raise ValueError(
+                f"NVFP4 meta_scale must be a scalar; got shape {meta_scale.shape}."
+            )
+        # Dequantize the block scales as onnx::DequantizeLinear does, in float32
+        scale = np.array(y_scale["x"], dtype=np.float32) * meta_scale.reshape(())
+
+        # The rest of the dict is a blockwise float4e2m1 encoding with these block scales
+        encoding = FloatEncoding.from_qnn_encoding_dict(
+            {**encoding_dict, "y_scale": scale.tolist()},
+            input_shape=input_shape,
+            default_channel_axis=default_channel_axis,
+            default_block_axis=default_block_axis,
+        )
+        fmt = encoding._format  # pylint: disable=protected-access
+        if fmt != _FLOAT4E2M1_FORMAT:
+            raise ValueError(
+                f"NVFP4 encoding requires float4e2m1 elements; got {encoding.dtype}."
+            )
+
+        return cls(
+            scale=encoding.scale,
+            meta_scale=meta_scale,
+            channel_axis=encoding.channel_axis,
+            block_axis=encoding.block_axis,
+            block_size=encoding.block_size,
+        )
+
+    @classmethod
+    def from_quantizer(cls, qtzr: QcQuantizeOp) -> _NVFP4Encoding | None:
+        raise NotImplementedError(
+            "NVFP4 is not simulated by a QcQuantizeOp, so there is no quantizer to "
+            "create an NVFP4 encoding from."
+        )
+
+
+# Largest float8e4m3fn magnitude. Larger values have no encoding but NaN.
+_FLOAT8E4M3FN_MAX = 448.0
+
+
+def _round_to_float8e4m3fn(x: np.ndarray) -> np.ndarray:
+    """
+    Round ``x`` to the nearest float8e4m3fn value (ties to even), saturating at 448.
+    Returns float64.
+    """
+    clipped = np.clip(x, -_FLOAT8E4M3FN_MAX, _FLOAT8E4M3FN_MAX)
+    return clipped.astype(ml_dtypes.float8_e4m3fn).astype(np.float64)
 
 
 # ONNX floating point data types. These describe a format only; a scaled encoding pairs

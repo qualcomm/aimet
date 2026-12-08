@@ -12,6 +12,7 @@ from aimet_onnx._encoding import (
     LPBQEncoding,
     FloatEncoding,
     _MXFP4Encoding,
+    _NVFP4Encoding,
     _float16,
     _bfloat16,
     _float4e2m1,
@@ -730,3 +731,168 @@ def test_scaled_float16_encoding_still_loads_to_quantizer():
 
     assert qtzr.precision() == qtype.from_string("float16")
     assert qtzr.is_initialized()
+
+
+def _nvfp4_scale_q() -> np.ndarray:
+    """
+    (out_channels=3, num_blocks=2) grid of float8e4m3fn block scales, including the max
+    (448), the smallest subnormal (2**-9), and a value with all mantissa bits set (1.875).
+    """
+    return np.array([[448.0, 2.0**-9], [1.0, 1.875], [0.3125, 96.0]])
+
+
+def _nvfp4_encoding(meta_scale: float = 0.01) -> _NVFP4Encoding:
+    meta_scale = np.float32(meta_scale)
+    scale = _nvfp4_scale_q().astype(np.float32) * meta_scale
+    return _NVFP4Encoding(
+        scale, meta_scale, channel_axis=0, block_axis=1, block_size=16
+    )
+
+
+def test_nvfp4_encoding():
+    e = _nvfp4_encoding()
+
+    assert e.dtype == "float4e2m1"
+    assert e.bitwidth == 4
+    assert e.max_representable == 6.0
+    assert e.is_scaled
+    assert e._encoding_type().name == "PER_BLOCK"
+    assert e.meta_scale == np.float32(0.01)
+    assert e.meta_scale.dtype == np.float32
+    np.testing.assert_array_equal(e.scale_q, _nvfp4_scale_q())
+    assert "meta_scale=0.01" in repr(e)
+
+
+def test_nvfp4_encoding_2_1_0_round_trip():
+    """
+    2.1.0 nests NVFP4's float8e4m3fn block scales and float32 meta_scale in y_scale, as
+    aimet-torch exports it. Generic dispatch parses that as NVFP4.
+    """
+    e = _nvfp4_encoding()
+    d = e.to_qnn_encoding_dict("2.1.0")
+    assert d == {
+        "output_dtype": "float4e2m1",
+        "y_scale": {
+            "x": _nvfp4_scale_q().tolist(),
+            "x_scale": float(np.float32(0.01)),
+            "input_dtype": "float8e4m3fn",
+        },
+        "axis": 1,
+        "block_size": 16,
+    }
+
+    loaded = EncodingBase.from_qnn_encoding_dict(d, default_channel_axis=0)
+    assert type(loaded) is _NVFP4Encoding
+    assert loaded == e
+    assert _NVFP4Encoding.from_qnn_encoding_dict(d, default_channel_axis=0) == e
+
+    # aimet-torch may also write x_scale as a one-element list
+    d["y_scale"]["x_scale"] = [d["y_scale"]["x_scale"]]
+    assert EncodingBase.from_qnn_encoding_dict(d, default_channel_axis=0) == e
+
+
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+def test_nvfp4_encoding_requires_2_1_0(encoding_version):
+    with pytest.raises(RuntimeError, match="2.1.0"):
+        _nvfp4_encoding().to_qnn_encoding_dict(encoding_version)
+
+
+def test_nvfp4_encoding_equality_includes_meta_scale():
+    """The same block scales split differently between scale_q and meta_scale differ."""
+    scale = np.array([[2.0, 4.0], [1.0, 8.0], [0.5, 16.0]])
+    e = _NVFP4Encoding(scale, 0.5, channel_axis=0, block_axis=1, block_size=16)
+    other = _NVFP4Encoding(scale, 0.25, channel_axis=0, block_axis=1, block_size=16)
+    np.testing.assert_array_equal(other.scale_q, 2 * e.scale_q)
+    assert other != e
+    assert not other.allclose(e)
+    assert _NVFP4Encoding(scale, 0.5, channel_axis=0, block_axis=1, block_size=16) == e
+
+    mxfp4 = _MXFP4Encoding(np.ones((3, 2)), channel_axis=0, block_axis=1, block_size=16)
+    assert mxfp4 != _NVFP4Encoding(
+        np.ones((3, 2)), np.float32(1), channel_axis=0, block_axis=1, block_size=16
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_scale_q",
+    [1.0625, 480.0, 2.0**-10, 0.0, -1.0, np.inf, np.nan],
+    ids=[
+        "4_mantissa_bits",
+        "above_448",
+        "below_subnormal",
+        "zero",
+        "negative",
+        "inf",
+        "nan",
+    ],
+)
+def test_nvfp4_encoding_rejects_non_e4m3_scale(bad_scale_q):
+    scale_q = _nvfp4_scale_q()
+    scale_q[1, 0] = bad_scale_q
+    with pytest.raises(ValueError, match="float8e4m3fn"):
+        _NVFP4Encoding(scale_q * 0.5, 0.5, channel_axis=0, block_axis=1, block_size=16)
+
+
+@pytest.mark.parametrize(
+    "meta_scale",
+    [0.0, -1.0, np.inf, np.nan, [0.5, 0.5]],
+    ids=["zero", "negative", "inf", "nan", "vector"],
+)
+def test_nvfp4_encoding_rejects_bad_meta_scale(meta_scale):
+    with pytest.raises(ValueError, match="meta_scale"):
+        _NVFP4Encoding(
+            _nvfp4_scale_q(), meta_scale, channel_axis=0, block_axis=1, block_size=16
+        )
+
+
+def test_nvfp4_encoding_requires_blockwise():
+    with pytest.raises(ValueError, match="blockwise"):
+        _NVFP4Encoding(
+            np.array([0.5, 1.0]), 1.0, channel_axis=0, block_axis=None, block_size=None
+        )
+
+
+@pytest.mark.parametrize(
+    "y_scale, match",
+    [
+        ({"x": [[1.0]], "x_scale": 0.5}, "input_dtype"),
+        ({"x": [[1.0]], "x_scale": 0.5, "input_dtype": "float8e5m2"}, "input_dtype"),
+        (
+            {"x": [[1.0]], "x_scale": [0.5, 0.5], "input_dtype": "float8e4m3fn"},
+            "scalar",
+        ),
+        (
+            {"x": [[1.0]], "x_scale": 0.5, "input_dtype": "float8e4m3fn", "axis": 0},
+            "single meta_scale",
+        ),
+    ],
+    ids=["no_input_dtype", "e5m2", "vector_meta_scale", "per_channel_meta_scale"],
+)
+def test_nvfp4_encoding_dict_rejected(y_scale, match):
+    encoding_dict = {
+        "output_dtype": "float4e2m1",
+        "y_scale": y_scale,
+        "axis": 1,
+        "block_size": 16,
+    }
+    with pytest.raises(ValueError, match=match):
+        EncodingBase.from_qnn_encoding_dict(encoding_dict, default_channel_axis=0)
+
+
+def test_nvfp4_encoding_cannot_load_to_quantizer():
+    qtzr = QcQuantizeOp(
+        libquant_info.QcQuantizeInfo(),
+        quant_scheme=QuantScheme.post_training_tf,
+        op_mode=OpMode.quantizeDequantize,
+        bitwidth=8,
+        use_symmetric_encodings=True,
+        tensor_quantizer_params=TensorQuantizerParams(
+            tensor_shape=(3, 32), channel_axis=0, block_axis=1
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="float4e2m1"):
+        _nvfp4_encoding().load_to(qtzr)
+    assert not qtzr.is_initialized()
+
+    with pytest.raises(NotImplementedError):
+        _NVFP4Encoding.from_quantizer(qtzr)
