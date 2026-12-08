@@ -1129,3 +1129,53 @@ class TestVariableStatesPerLayer:
         assert cache.get_seq_length() == 7
         legacy = cache.to_legacy_cache()
         assert [len(layer) for layer in legacy] == [2, 3, 1]
+
+
+class TestStatesBeyondDescriptors:
+    """A downstream generator may emit more flat states than the descriptors
+    describe (AI Hub Models' Gemma4 emits one KV pair per layer *and head*).
+    The extras must be carried as plain KV states, never dropped."""
+
+    @staticmethod
+    def _descs():
+        return [
+            LayerCacheDescriptor(
+                layer_idx=i,
+                attention_type=AttentionType.FULL,
+                num_kv_heads=2,
+                head_dim=16,
+            )
+            for i in range(2)
+        ]
+
+    @staticmethod
+    def _states(kv_len, fill):
+        # 2 layers x 2 heads x (key, value) = 8 tensors; descriptors cover only 4
+        return [torch.full((1, 1, kv_len, 16), fill + n) for n in range(8)]
+
+    def test_extra_states_are_kept(self):
+        past, new = self._states(5, 0.0), self._states(3, 100.0)
+        result = get_past_keyval_with_shift(
+            past, new, length=6, layer_cache_descriptors=self._descs()
+        )
+        assert len(result) == 8
+        for n, state in enumerate(result):
+            assert state.shape == (1, 1, 6, 16)
+            # 5 past + 3 new clipped to the last 6: 3 past, then 3 new
+            assert state[0, 0, :, 0].tolist() == [float(n)] * 3 + [100.0 + n] * 3
+
+    def test_empty_past_keeps_extra_states(self):
+        new = self._states(3, 100.0)
+        result = get_past_keyval_with_shift(
+            [], new, length=8, layer_cache_descriptors=self._descs()
+        )
+        assert len(result) == 8
+        for got, expected in zip(result, new):
+            assert torch.equal(got, expected)
+
+    def test_empty_new_keeps_extra_states(self):
+        past = self._states(3, 0.0)
+        result = get_past_keyval_with_shift(
+            past, [], length=8, layer_cache_descriptors=self._descs()
+        )
+        assert len(result) == 8

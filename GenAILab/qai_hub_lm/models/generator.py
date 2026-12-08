@@ -103,13 +103,20 @@ def _flat_state_specs(
     """``(state, clip_fn)`` per flat state, in :func:`all_states` order.
 
     Without descriptors every layer is taken to be a full-attention
-    ``(key, value)`` pair.
+    ``(key, value)`` pair. States beyond those the descriptors describe are
+    taken to be plain ``(key, value)`` states too: a downstream generator may
+    emit more than the descriptors list (AI Hub Models' Gemma4 emits one pair
+    per layer *and head*), and :func:`get_past_keyval_with_shift` must carry
+    those along rather than drop them.
     """
-    if not layer_cache_descriptors:
-        from .utils.layer_cache import CacheState
+    from .utils.layer_cache import CacheState
 
-        kv = CacheState("kv", StateKind.APPEND, (), seq_dim=2)
-        return [(kv, lambda length: length)] * num_states
+    plain_kv = (
+        CacheState("kv", StateKind.APPEND, (), seq_dim=2),
+        lambda length: length,
+    )
+    if not layer_cache_descriptors:
+        return [plain_kv] * num_states
 
     specs = [
         (state, desc.clip_length)
@@ -121,6 +128,7 @@ def _flat_state_specs(
         (state, lambda length: length)
         for state in all_states(layer_cache_descriptors)[n_layer:]
     ]
+    specs += [plain_kv] * (num_states - len(specs))
     return specs
 
 
