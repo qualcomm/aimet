@@ -1011,6 +1011,7 @@ def _fold_linear_weight_transpose(onnx_model: onnx.ModelProto, base_dir):
 
     aliases = {}
     visited = set()
+    replaced_nodes: dict[str, onnx.NodeProto] = {}
 
     for weight in list(constants.values()):
         if weight.name in visited:
@@ -1072,7 +1073,6 @@ def _fold_linear_weight_transpose(onnx_model: onnx.ModelProto, base_dir):
         constants[weight_t.name] = weight_t
         aliases[weight_t.name] = weight.name
 
-        replaced_nodes: dict[str, onnx.NodeProto] = {}
         for qdq, transpose in qdq_transpose_pairs:
             qdq_copy = copy.deepcopy(qdq)
             qdq_copy.input[0] = weight_t.name
@@ -1106,6 +1106,7 @@ def _fold_linear_weight_transpose(onnx_model: onnx.ModelProto, base_dir):
                 # Transpose block_size in-place
                 block_size.ints[:] = block_size.ints[::-1]
 
+    if replaced_nodes:
         all_nodes = {}
         for node in onnx_model.graph.node:
             node = replaced_nodes.get(node.name, node)
