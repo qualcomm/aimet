@@ -108,11 +108,12 @@ def snap_to_mxfp4(
     return encoding, snapped, num_changed
 
 
-def quantize_dequantize_mxfp4(
+def _quantize_dequantize_fp4(
     tensor: np.ndarray, encoding: _MXFP4Encoding
 ) -> np.ndarray:
     """
-    Quantize-dequantize ``tensor`` with an existing MXFP4 encoding.
+    Quantize-dequantize ``tensor`` with an existing blockwise FP4 encoding. Use
+    :meth:`_MXFP4Encoding.quantize_dequantize` instead of calling this directly.
 
     Args:
         tensor: float16, bfloat16, float32, or float64 tensor
@@ -158,6 +159,82 @@ def quantize_dequantize_mxfp4(
         )
 
     return out
+
+
+def exact_int_grid_step(
+    tensor: np.ndarray, encoding: _MXFP4Encoding, qmin: int, qmax: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Per-channel step of the coarsest integer grid holding an MXFP4 tensor exactly.
+
+    In units of the half-step of its finest nonzero block, every value of an MXFP4 channel
+    is an integer: ``m * 2**(k_b - k_min)`` with ``m`` in {0, 1, 2, 3, 4, 6, 8, 12}. The
+    coarsest exact grid step is that unit times the gcd of those integers, and the channel
+    fits a ``[qmin, qmax]`` grid if its extreme values do. With qmax=127, that typically
+    means the channel's block scales span at most 3 octaves.
+
+    Args:
+        tensor: Tensor already on the MXFP4 grid of ``encoding``
+        encoding: MXFP4 encoding of ``tensor``, with integer axes
+        qmin: Smallest integer of the target grid
+        qmax: Largest integer of the target grid
+
+    Returns:
+        Tuple of (grid step per channel, whether the channel fits ``[qmin, qmax]``), both of
+        shape ``(num_channels,)``. Steps of channels that don't fit are meaningless.
+    """
+    channel_axis, block_axis = _normalize_axes(
+        tensor, encoding.channel_axis, encoding.block_axis, encoding.block_size
+    )
+    num_channels = tensor.shape[channel_axis]
+    step = np.zeros(num_channels, dtype=np.float64)
+    fits = np.zeros(num_channels, dtype=bool)
+
+    for index in _channel_chunks(tensor.shape, channel_axis):
+        chunk = tensor[index].astype(np.float64)
+        start = index[channel_axis].start
+        channels = slice(start, start + chunk.shape[channel_axis])
+
+        # Half-step of the finest nonzero block of each channel
+        x = _to_blocks(chunk, block_axis, encoding.block_size)
+        reduce_axes = tuple(
+            axis
+            for axis in range(x.ndim)
+            if axis not in (block_axis, _blocked_axis(channel_axis, block_axis))
+        )
+        block_scale = encoding.scale[index]
+        nonzero = (
+            np.abs(x).max(axis=reduce_axes, keepdims=True).reshape(block_scale.shape)
+            > 0
+        )
+        block_scale = np.where(nonzero, block_scale, np.inf)
+        block_scale = np.moveaxis(block_scale, channel_axis, 0)
+        unit = block_scale.reshape(block_scale.shape[0], -1).min(axis=1) / 2
+        has_values = np.isfinite(unit)
+
+        # Values as integers in units of `unit`. Ratios beyond 2**40 can't fit any integer
+        # grid of practical width, and would overflow int64.
+        rows = np.moveaxis(chunk, channel_axis, 0).reshape(len(unit), -1)
+        ratio = rows / np.where(has_values, unit, 1.0)[:, None]
+        exact = np.all(ratio == np.rint(ratio), axis=1) & (
+            np.max(np.abs(ratio), axis=1, initial=0) < 2.0**40
+        )
+        ints = np.where(exact[:, None], np.rint(ratio), 0).astype(np.int64)
+
+        gcd = np.gcd.reduce(np.abs(ints), axis=1)
+        safe_gcd = np.maximum(gcd, 1)
+        chunk_fits = (
+            has_values
+            & exact
+            & (gcd > 0)
+            & (np.max(ints, axis=1, initial=0) // safe_gcd <= qmax)
+            & (np.min(ints, axis=1, initial=0) // safe_gcd >= qmin)
+        )
+
+        step[channels] = np.where(chunk_fits, unit * gcd, 0.0)
+        fits[channels] = chunk_fits
+
+    return step, fits
 
 
 def _normalize_axes(

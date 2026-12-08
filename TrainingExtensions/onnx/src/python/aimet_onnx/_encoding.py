@@ -1866,6 +1866,23 @@ class _MXFP4Encoding(FloatEncoding):
             "create an MXFP4 encoding from."
         )
 
+    def quantize_dequantize(self, tensor: np.ndarray) -> np.ndarray:
+        """
+        Quantize-dequantize ``tensor`` to MXFP4 with this encoding's block scales, as in
+        ``aimet_torch.quantization.float.encoding.FloatEncoding.quantize_dequantize``.
+
+        Args:
+            tensor: float16, bfloat16, float32, or float64 tensor whose shape matches
+                this encoding's scales. The encoding must have integer channel/block axes
+
+        Returns:
+            Quantize-dequantized tensor in the dtype of ``tensor``
+        """
+        # pylint: disable=import-outside-toplevel, cyclic-import
+        from aimet_onnx._mxfp4 import _quantize_dequantize_fp4
+
+        return _quantize_dequantize_fp4(tensor, self)
+
 
 def _is_e8m0_representable(scale: np.ndarray) -> bool:
     """

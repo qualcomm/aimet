@@ -22,9 +22,10 @@ W_float ──► snap to MXFP4 ────────────────
             per block of input channels
 ```
 
-- **The FP4 stage never runs as a quantizer.** It's applied to the weight initializer once,
-  and the weight's `_MXFP4Encoding` is kept with its quantizer for export. This mirrors
-  aimet-torch, where the weight becomes a `DequantizedTensor` that carries an `_MXFP4Encoding`.
+- **The FP4 stage never runs as a quantizer.** Weights must already be MXFP4, so their values
+  are the FP4 stage's output. The sim recovers each weight's `_MXFP4Encoding` once and keeps
+  it for export. This mirrors aimet-torch, where the weight becomes a `DequantizedTensor` that
+  carries an `_MXFP4Encoding`.
 - **The INT8 stage is a normal per-channel symmetric `QcQuantizeOp`.** `compute_encodings`
   calibrates it.
 - **No C++ changes.** The FP4 math is numpy plus `ml_dtypes.float4_e2m1fn`.
@@ -59,7 +60,8 @@ from aimet_onnx.quantsim import set_mxfp4_int8_for_params
 model = onnx.load("model_mxfp4_weights.onnx")
 sim = QuantizationSimModel(model, param_type="int8", activation_type="int16")
 
-# 1. Mark layers as MXFP4-INT8. Raises if any selected weight isn't already MXFP4.
+# 1. Mark layers as MXFP4-INT8. Weights that aren't already MXFP4 are skipped with a
+#    warning, or raise with strict=True or nodes_to_include.
 set_mxfp4_int8_for_params(
     sim,
     block_size=32,
@@ -78,45 +80,81 @@ qdq_model = sim.to_onnx_qdq()
 ```
 
 `set_mxfp4_int8_for_params` is only available after creating the sim; there is no
-config-file or constructor option. Its signature mirrors `set_lpbq_for_params`. It can't
-be expressed through `set_param_type` / `QSpec`, because it rewrites the weight
-initializer, which a `QcQuantizeOp` has no access to.
+config-file or constructor option. Its signature and node selection rules mirror
+`set_lpbq_for_params`. Nodes selected by `op_types` that can't be MXFP4-INT8 (an
+unsupported op type, input channels not divisible by `block_size`, or a weight that isn't
+MXFP4) are skipped unless `strict=True`; nodes named in `nodes_to_include` raise. Weights
+skipped for not being MXFP4 are listed in a warning. Selecting by op type usually covers
+more weights than the MXFP4 ones: in MoE models, often only the experts are MXFP4. It can't
+be expressed through
+`set_param_type` / `QSpec`, because it reads the weight values, which a `QcQuantizeOp` has
+no access to.
 
 ### What `set_mxfp4_int8_for_params` does
 
 ```python
 def set_mxfp4_int8_for_params(sim, block_size=32, *, op_types=None,
-                              nodes_to_include=None, nodes_to_exclude=None):
+                              nodes_to_include=None, nodes_to_exclude=None, strict=None):
     # Check every weight before modifying any, so a failure leaves the sim unchanged
-    snapped = {}
+    encodings, not_mxfp4 = {}, {}
     for op in selected_ops(sim, op_types, nodes_to_include, nodes_to_exclude):
         weight_name, qtzr = weight_and_quantizer(sim, op)
         params = qtzr.tensor_quantizer_params    # Gemm/Conv [out, in]; MatMul [in, out]
 
-        w = read_initializer(sim.model, weight_name)
-        encoding, w_fp4, num_changed = snap_to_mxfp4(
-            w, params.channel_axis, params.block_axis, block_size)
+        encoding, _, num_changed = snap_to_mxfp4(
+            read_param(sim, weight_name), params.channel_axis, params.block_axis, block_size)
         if num_changed:
-            raise ValueError(f"{weight_name} is not MXFP4: {num_changed} elements off the grid")
-        snapped[weight_name] = (qtzr, encoding, w_fp4)
+            not_mxfp4[weight_name] = num_changed     # elements off the MXFP4 grid
+        else:
+            encodings[weight_name] = (qtzr, encoding)
 
-    for weight_name, (qtzr, encoding, w_fp4) in snapped.items():
-        overwrite_initializer(sim.model, weight_name, w_fp4)
+    if not_mxfp4:
+        if strict:                                   # always True with nodes_to_include
+            raise ValueError(f"Weights must already be MXFP4: {not_mxfp4}")
+        logger.warning("Skipping weights that aren't MXFP4: %s", not_mxfp4)
+
+    for weight_name, (qtzr, encoding) in encodings.items():
         qtzr.set_qspec(QSpec.per_channel(int8, symmetric=True))    # the live INT8 stage
-        qtzr._mxfp4_encoding = encoding                            # kept for export
-
-    sim._rebuild_session()
+        bias_quantizer_of(qtzr).enable_per_channel_quantization()  # as for LPBQ
+        sim._mxfp4_param_encodings[weight_name] = encoding         # kept for export
 ```
 
-The MXFP4 encoding has to stay attached wherever quantizers are copied or rebuilt:
-`QcQuantizeOp._copy`, `set_quantizers`, encoding save/load, and `fold_param_quantizers`.
+Because only weights that are already MXFP4 are accepted, snapping them changes nothing, so
+the weight initializers are never rewritten and the ORT session doesn't need rebuilding.
+
+The MXFP4 encodings live on the sim, keyed by weight name, rather than on the weight
+quantizers. An encoding describes the weight values, as it does in aimet-torch, where it
+lives on the weight tensor. Keying by name also keeps it when `set_quantizers` replaces
+quantizer objects. Export (PR 4) reads the encodings from there.
+
+### INT8 scale
+
+The INT8 stage can hold an MXFP4 channel exactly. In units of the half-step of the channel's
+finest nonzero block, every value is an integer `m * 2**(k_b - k_min)`, with `m` in
+{0, 1, 2, 3, 4, 6, 8, 12}. So the step `unit * gcd(values)` is an exact INT8 grid if the extreme
+values fit in [-128, 127]. That typically means the channel's block scales span at most
+3 octaves (`12 * 2**3 = 96`).
+
+A min/max scale (`amax / 127`) is almost never such a step. On Gaussian weights it moves about
+90% of the MXFP4 values. So after calibration, `compute_encodings` gives each MXFP4-INT8 channel
+that fits its exact step, and leaves the other channels on min/max.
+
+aimet-torch gets the same scales on most weights by trying a lossless decomposition
+(`_decompose_prequantized_tensor`) before min/max calibration. The two differ when only some
+channels fit. aimet-torch decides per tensor: if at least 90% of channels fit and the overall
+reconstruction error is small, the channels that don't fit get a least-squares-refined scale;
+otherwise every channel falls back to min/max. aimet-onnx decides per channel, so every channel
+that fits stays exact.
+
+NVFP4 can't be handled the same way. Its FP8 E4M3 block scales have 3-bit mantissas, which
+generally share no common factor, so a channel needs `12 * 15` or more INT8 levels.
 
 ## Pull requests
 
 | PR | Issue | Adds | Visibility |
 |---|---|---|---|
 | 1 | [#8476](https://github.com/qcom-ai-hub/aimet/issues/8476) | `float4e2m1` qtype alias, e2m1 max value of 6.0, `_MXFP4Encoding` (blockwise, e8m0 scales validated) | Internal |
-| 2 | [#8477](https://github.com/qcom-ai-hub/aimet/issues/8477) | `_mxfp4.snap_to_mxfp4` (scale recovery and snapping) and `quantize_dequantize_mxfp4` | Internal |
+| 2 | [#8477](https://github.com/qcom-ai-hub/aimet/issues/8477) | `_mxfp4.snap_to_mxfp4` (scale recovery and snapping) and MXFP4 quantize-dequantize, now `_MXFP4Encoding.quantize_dequantize` | Internal |
 | 3 | [#8478](https://github.com/qcom-ai-hub/aimet/issues/8478) | `set_mxfp4_int8_for_params`; the MXFP4 encoding persists in the sim | Public |
 | 4 | [#8479](https://github.com/qcom-ai-hub/aimet/issues/8479) | Back-to-back FP4 + INT8 Q/DQ export and JSON encodings; `from_onnx_qdq` rebuilds MXFP4-INT8 from that Q/DQ chain, so aimet-torch exports round-trip | Public behavior of the existing export and import APIs |
 
