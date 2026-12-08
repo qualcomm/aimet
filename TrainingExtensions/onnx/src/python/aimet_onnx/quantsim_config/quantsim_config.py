@@ -170,18 +170,22 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
         and output quantizers of an op
         """
         op_to_quantizers = {}
+        # A set: membership on the list is quadratic in the number of activations
+        activation_names = set(self._activation_names)
         for _, op in self._conn_graph.get_all_ops().items():
             if op.get_module() is None:
                 continue
             op_to_quantizers[op.name] = OpToQuantizers()
             for input_product in op.inputs:
-                self._populate_input_quantizer(
-                    op_to_quantizers[op.name], input_product.name
-                )
+                if input_product.name in activation_names:
+                    op_to_quantizers[op.name].input_quantizers.append(
+                        self._quant_ops_dict[input_product.name]
+                    )
             for output_product in op.outputs:
-                self._populate_output_quantizer(
-                    op_to_quantizers[op.name], output_product.name
-                )
+                if output_product.name in activation_names:
+                    op_to_quantizers[op.name].output_quantizers.append(
+                        self._quant_ops_dict[output_product.name]
+                    )
             for name, _ in op.parameters.items():
                 # Params inside control-flow bodies have no quantizer without subgraph quantization
                 if name not in self._quant_ops_dict:
@@ -191,28 +195,6 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
                 )
 
         return op_to_quantizers
-
-    def _populate_input_quantizer(
-        self, op_to_quantizers: OpToQuantizers, input_product: str
-    ):
-        """
-        Populate input and param quantizer for an op
-        """
-        if input_product in self._activation_names:
-            op_to_quantizers.input_quantizers.append(
-                self._quant_ops_dict[input_product]
-            )
-
-    def _populate_output_quantizer(
-        self, op_to_quantizers: OpToQuantizers, output_product: str
-    ):
-        """
-        Populates output quantizer for an op
-        """
-        if output_product in self._activation_names:
-            op_to_quantizers.output_quantizers.append(
-                self._quant_ops_dict[output_product]
-            )
 
     def _disable_all_quantizers(self):
         """
@@ -386,11 +368,12 @@ class QuantSimConfigurator(AimetCommonQuantSimConfigurator):
                     modified_quantize_ops,
                 )
 
+        param_names = set(self._param_names)
         for node in onnx_ir.traversal.RecursiveGraphIterator(self._model.graph):
             if node.op_type in CONSTANT_TYPE:
                 for activation_name in (output.name for output in node.outputs):
                     if (
-                        activation_name not in self._param_names
+                        activation_name not in param_names
                         and activation_name in self._quant_ops_dict
                         and self._quant_ops_dict[activation_name]
                         not in modified_quantize_ops

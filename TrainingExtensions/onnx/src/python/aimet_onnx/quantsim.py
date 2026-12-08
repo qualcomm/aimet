@@ -351,9 +351,10 @@ def compute_encodings(sim: "QuantizationSimModel"):
     }
     sim._is_computing_encodings = True  # pylint: disable=protected-access
     try:
+        activation_names = set(sim.activation_names)
         for op_name, qc_op in enabled_quantizers.items():
             qc_op.reset_encoding_stats()
-            if op_name in sim.activation_names:
+            if op_name in activation_names:
                 qc_op.op_mode = OpMode.updateStats
             else:
                 qc_op.op_mode = OpMode.oneShotQuantizeDequantize
@@ -980,16 +981,18 @@ class QuantizationSimModel:
             self._graphs_to_quantize_ir(model)
         )
 
+        params = set(self.param_names)
         valid_ops = self._get_ops_with_parameter()
         for op in valid_ops:
             for param_info in op.parameters.values():
                 param, _ = param_info
                 if (
                     param.name
-                    and param.name not in self.param_names
+                    and param.name not in params
                     and param.name not in body_params
                 ):
                     self.param_names.append(param.name)
+                    params.add(param.name)
 
     def _get_ops_with_parameter(self) -> List[Op]:
         """
@@ -1015,12 +1018,15 @@ class QuantizationSimModel:
             self.activation_dtypes = self._observe_activation_dtypes(model, dummy_input)
 
         graphs = self._graphs_to_quantize_ir(model)
+        # Membership is tested on sets: on the lists, it is quadratic in the number of tensors
+        activations = set(self.activation_names)
+        params = set(self.param_names)
 
         def is_new_activation(value: Optional[onnx_ir.Value]) -> bool:
             return (
                 value is not None
-                and value.name not in self.activation_names
-                and value.name not in self.param_names
+                and value.name not in activations
+                and value.name not in params
                 and self._is_tensor_quantizable(value, graphs)
             )
 
@@ -1028,17 +1034,20 @@ class QuantizationSimModel:
         for value in (value for graph in graphs for value in graph.inputs):
             if is_new_activation(value):
                 self.activation_names.append(value.name)
+                activations.add(value.name)
 
         # Capture intermediate activations and model outputs
         for node in (node for graph in graphs for node in graph):
             for value in node.inputs:
                 if is_new_activation(value):
                     self.activation_names.append(value.name)
+                    activations.add(value.name)
                     self.input_quantizers_name.append(value.name)
 
             for value in node.outputs:
                 if is_new_activation(value):
                     self.activation_names.append(value.name)
+                    activations.add(value.name)
 
     def _is_quantizable_dtype(self, name: str) -> bool:
         if name in self.activation_dtypes:
@@ -1566,6 +1575,7 @@ class QuantizationSimModel:
             .get("is_symmetric", False)
         )
         op_specific_config = quantsim_configurator.quantsim_configs.get("op_type", {})
+        param_names = set(self.param_names)
 
         for op in self.connected_graph.ordered_ops:
             if op.type not in ("Conv", "ConvTranspose", "Gemm", "MatMul"):
@@ -1573,7 +1583,7 @@ class QuantizationSimModel:
 
             op_weights = op.inputs[WEIGHT_INDEX]
             # Check if weights are constant
-            if op_weights.name in self.param_names:
+            if op_weights.name in param_names:
                 continue
 
             # If `op_type` overrides symmetry, use that. Otherwise, use default symmetry from config
@@ -1621,6 +1631,7 @@ class QuantizationSimModel:
         Apply exception rules to specific op. For example, a rule can override high bitwidth to GroupNorm op.
         """
         # pylint:disable = too-many-branches
+        param_names = set(self.param_names)
         for op in self.connected_graph.get_all_ops().values():
             _, output_quantizers, param_quantizers = self.get_op_quantizers(op)
 
@@ -1659,7 +1670,7 @@ class QuantizationSimModel:
 
             elif op.type == "MatMul":
                 # Apply exception rule only to dynamic matmuls
-                if op.inputs[1].name in self.param_names:
+                if op.inputs[1].name in param_names:
                     continue
                 target_quantizer_for_first_input = self._get_enabled_quantizer(
                     op.inputs[0].name
