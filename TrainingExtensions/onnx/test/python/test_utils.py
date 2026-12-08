@@ -5,6 +5,7 @@
 import gc
 import os
 import tempfile
+import types
 
 import onnx
 import onnx_ir
@@ -1379,3 +1380,58 @@ class TestORTInferenceSession:
         # Ensure temp directory is deleted after session manager is deleted
         gc.collect()
         assert not os.path.exists(model_dir)
+
+    @pytest.mark.parametrize("save_as_external_data", [True, False])
+    def test_onnx_ir_model_is_not_copied(self, monkeypatch, save_as_external_data):
+        """
+        An onnx_ir model is saved as is: its weights are not deep-copied (at LLM scale that
+        costs minutes and a second copy of the model in memory), the model is left unchanged,
+        and only initializers above 1 MiB are saved as external data
+        """
+        weight = np.random.randn(1024, 512).astype(np.float32)  # 2 MiB
+        bias = np.random.randn(512).astype(np.float32)  # 2 KiB
+        model = onnx_ir.from_proto(
+            models_for_tests.make_model(
+                helper.make_graph(
+                    [
+                        helper.make_node("MatMul", ["x", "weight"], ["xw"]),
+                        helper.make_node("Add", ["xw", "bias"], ["y"]),
+                    ],
+                    "graph",
+                    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1024])],
+                    [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 512])],
+                    initializer=[
+                        numpy_helper.from_array(weight, "weight"),
+                        numpy_helper.from_array(bias, "bias"),
+                    ],
+                )
+            )
+        )
+        serialized = onnx_ir.to_proto(model).SerializeToString()
+
+        def no_deepcopy(*_):
+            raise AssertionError("an onnx_ir model must not be deep-copied")
+
+        monkeypatch.setattr(utils, "copy", types.SimpleNamespace(deepcopy=no_deepcopy))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            session = OrtInferenceSession(
+                model,
+                ["CPUExecutionProvider"],
+                path=tmp_dir,
+                save_as_external_data=save_as_external_data,
+            )
+            assert onnx_ir.to_proto(model).SerializeToString() == serialized
+
+            saved = onnx.load(
+                os.path.join(tmp_dir, "model.onnx"), load_external_data=False
+            )
+            locations = {t.name: t.data_location for t in saved.graph.initializer}
+            assert locations["bias"] == TensorProto.DEFAULT
+            assert locations["weight"] == (
+                TensorProto.EXTERNAL if save_as_external_data else TensorProto.DEFAULT
+            )
+
+            x = np.random.randn(1, 1024).astype(np.float32)
+            (y,) = session.run(None, {"x": x})
+            np.testing.assert_allclose(y, x @ weight + bias, rtol=1e-4, atol=1e-4)
+            del session

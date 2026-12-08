@@ -6471,6 +6471,33 @@ class TestEncodingPropagation:
                 sim.session
         sim.session.run(None, make_dummy_input(model))
 
+    def test_session_build_does_not_copy_model(self):
+        """
+        Given: A sim (at LLM scale, a deep copy of its model costs minutes per session build
+               and a second copy of the model in memory)
+        When: Its session is rebuilt
+        Then: The sim model is neither deep-copied nor changed, and the session computes
+              exactly what a session built from the sim's ModelProto does
+        """
+        model = single_residual_model().model
+        dummy_input = make_dummy_input(model)
+        sim = QuantizationSimModel(model)
+        sim.compute_encodings([dummy_input])
+        serialized = sim.model.model.SerializeToString()
+
+        with patch.object(aimet_onnx.utils, "copy") as utils_copy:
+            utils_copy.deepcopy.side_effect = AssertionError("sim model deep-copied")
+            sim._rebuild_session()
+        assert sim.model.model.SerializeToString() == serialized
+
+        reference = OrtInferenceSession(
+            sim.model.model, sim.providers, session_options=sim._ort_session_options
+        )
+        for out, ref in zip(
+            sim.session.run(None, dummy_input), reference.run(None, dummy_input)
+        ):
+            np.testing.assert_array_equal(out, ref)
+
     def test_clamp_activation_encodings(self):
         model = models_for_tests.matmul_add_model()
         dummy_input = {

@@ -2904,7 +2904,8 @@ class QuantizationSimModel:
         self._sort_quantizer_nodes()
         self.session = None
         self.session = OrtInferenceSession(
-            self.model.model,
+            # As an onnx_ir model, the session saves it without deep-copying the weights
+            onnx_ir.from_proto(self.model.model),
             self.providers,
             session_options=self._ort_session_options,
             path=self._path,

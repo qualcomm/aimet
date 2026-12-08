@@ -635,7 +635,7 @@ class OrtInferenceSession(InferenceSession):
 
     def __init__(
         self,
-        model: Union[ModelProto, str],
+        model: Union[ModelProto, onnx_ir.Model, str],
         providers: List,
         session_options: SessionOptions = None,
         path: str = None,
@@ -644,7 +644,7 @@ class OrtInferenceSession(InferenceSession):
         """
         Build and return onnxruntime inference session
 
-        :param model: onnx model or path to onnx model
+        :param model: onnx model, onnx_ir model or path to onnx model
         :param providers: providers to execute onnxruntime
         :param session_options: onnxruntime session options
         :param path: path where to store model external data
@@ -652,11 +652,21 @@ class OrtInferenceSession(InferenceSession):
         """
 
         self.model_dir: Optional[str] = None
-        if isinstance(model, ModelProto):
+        if isinstance(model, (ModelProto, onnx_ir.Model)):
             if path is None:
                 self.model_dir = tempfile.mkdtemp()
                 path = self.model_dir
             model_path = os.path.join(path, "model.onnx")
+        if isinstance(model, onnx_ir.Model):
+            # onnx_ir.save leaves the model unchanged, so unlike a ModelProto it needs no copy
+            onnx_ir.save(
+                model,
+                model_path,
+                external_data="model.onnx.data" if save_as_external_data else None,
+                # Prevents Split's split_sizes input from being externalized
+                size_threshold_bytes=1024**2,
+            )
+        elif isinstance(model, ModelProto):
             # Use a deep copy to avoid memory accumulation in the original model.
             # Protobuf doesn't release memory when fields are cleared - it allocates new memory on reload.
             # This causes the ModelProto to grow by the weight size on each call. By operating on a
