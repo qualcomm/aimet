@@ -87,7 +87,7 @@ TfEncoding TfEnhancedEncodingAnalyzer<DTYPE>::computeEncoding(uint8_t bw, bool u
 
 template <typename DTYPE>
 std::tuple<DTYPE, int>
-TfEnhancedEncodingAnalyzer<DTYPE>::_findBestCandidate(uint8_t bw,
+TfEnhancedEncodingAnalyzer<DTYPE>::_findBestCandidate(DTYPE numSteps,
                                                       const std::vector<std::tuple<DTYPE, int>>& testCandidates) const
 {
     DTYPE bestDelta = -1;
@@ -112,7 +112,7 @@ TfEnhancedEncodingAnalyzer<DTYPE>::_findBestCandidate(uint8_t bw,
 
         std::tie(testDelta, testOffset) = candidate;
 
-        double cost = _quantAndSatCost(_stats, binCenters, bw, testDelta, testOffset);
+        double cost = _quantAndSatCost(_stats, binCenters, numSteps, testDelta, testOffset);
 
         // Remember the best encoding.
         if (cost < bestCost)
@@ -214,7 +214,10 @@ void TfEnhancedEncodingAnalyzer<DTYPE>::_pickTestCandidatesSymmetric(
     else
     {
         DTYPE absoluteMax = std::max(std::abs(maxVal), std::abs(minVal));
-        deltaMax          = absoluteMax / (numSteps / 2.0);
+        // The positive endpoint has floor(numSteps / 2) steps, not numSteps / 2.
+        // Keep the scale finite for the one-bit grid, which has no positive step.
+        DTYPE numPositiveSteps = std::max(std::floor(numSteps / 2), DTYPE(1));
+        deltaMax              = absoluteMax / numPositiveSteps;
 
         // Compute the offset - since we are finding symmetric candidates, offset can be computed given the delta
         testOffset = floor(-numSteps / 2);
@@ -271,62 +274,37 @@ std::tuple<DTYPE, DTYPE> TfEnhancedEncodingAnalyzer<DTYPE>::_findRangeOfAggregat
 }
 
 template <typename DTYPE>
-double TfEnhancedEncodingAnalyzer<DTYPE>::_quantAndSatCost(const PDF& pdf, const std::vector<DTYPE>& binCenters, int bw, DTYPE delta, int offset) const
+double TfEnhancedEncodingAnalyzer<DTYPE>::_quantAndSatCost(const PDF& pdf, const std::vector<DTYPE>& binCenters,
+                                                          DTYPE numSteps, DTYPE delta, int offset) const
 {
     // Given the TensorFlow fixed point format (delta and offset), we calculate
     // the smallest and biggest floating point values we can represent.
-    DTYPE minVal   = delta * offset;
-    DTYPE stepSize = pow(2, bw) - 1;
-    DTYPE maxVal   = delta * (offset + stepSize);
-    // Calculate the indices of the smallest and largest representable value.
-    DTYPE pdfStart = pdf.xLeft[0];
-    double pdfStep  = pdf.xLeft[1] - pdf.xLeft[0];
-    int minInd     = (int) std::floor((minVal - pdfStart) / pdfStep);
-    minInd         = std::min(std::max(0, minInd), PDF_SIZE - 1);
-    int maxInd     = (int) std::floor((maxVal - pdfStart) / pdfStep);
-    maxInd         = std::min(std::max(0, maxInd), PDF_SIZE - 1);
+    DTYPE minVal = delta * offset;
+    DTYPE maxVal = delta * (offset + numSteps);
 
-    // Calculate the saturation cost of the bottom part of the PDF.
     double satCostBottom = 0;
-    // Calculate the smallest value we can represent (middle of respective
-    // bucket).
-    DTYPE minValMiddleOfBucket = binCenters[minInd];
-    // Go through all buckets which go into saturation.
-    for (int i = 0; i < minInd; ++i)
+    double satCostTop    = 0;
+    double quantCost     = 0;
+    DTYPE invdelta       = 1 / delta;
+    for (int i = 0; i < PDF_SIZE; ++i)
     {
-        // Calculate the midpoint of this bin.
-        double midVal = binCenters[i];
-        // The saturation cost is the MSE.
-        satCostBottom += pdf.pdf[i] * pow(midVal - minValMiddleOfBucket, 2);
-    }
-
-    // Calculate the saturation cost of the top part of the PDF.
-    double satCostTop = 0;
-    // Calculate the largest value we can represent (middle of respective
-    // bucket).
-    DTYPE maxValMiddleOfBucket = binCenters[maxInd];
-    // Go through all buckets which go into saturation.
-    for (int i = maxInd; i < PDF_SIZE; ++i)
-    {
-        // Calculate the midpoint of this bin.
-        double midVal = binCenters[i];
-        // The saturation cost is the MSE.
-        satCostTop += pdf.pdf[i] * pow(midVal - maxValMiddleOfBucket, 2);
-    }
-
-    // Calculate the quantization cost in the middle part of the PDF.
-    double quantCost = 0;
-    DTYPE invdelta = 1 / delta;
-    // Go through all buckets which lie in the range we can represent.
-    for (int i = minInd; i < maxInd; ++i)
-    {
-        // The floating point value in the middle of this bucket.
         DTYPE floatVal = binCenters[i];
-        // The de-quantized value: this is 'floatVal' plus the quantization error.
-        // Note: floor executes faster than round, and edge-case rounding direction does not matter here.
-        DTYPE dequantized = floor(floatVal * invdelta + 0.5f) * delta;
-        // The quantization cost is the MSE.
-        quantCost += pdf.pdf[i] * pow(floatVal - dequantized, 2);
+        // Classify each bin using its midpoint and the actual encoding endpoints.
+        // Histogram indices cannot stand in for endpoints outside the histogram.
+        if (floatVal < minVal)
+        {
+            satCostBottom += pdf.pdf[i] * pow(double(floatVal) - minVal, 2);
+        }
+        else if (floatVal > maxVal)
+        {
+            satCostTop += pdf.pdf[i] * pow(double(floatVal) - maxVal, 2);
+        }
+        else
+        {
+            // Note: floor executes faster than round, and edge-case rounding direction does not matter here.
+            DTYPE dequantized = floor(floatVal * invdelta + 0.5f) * delta;
+            quantCost += pdf.pdf[i] * pow(floatVal - dequantized, 2);
+        }
     }
 
     // Calculate the total cost as the sum of quantization and saturation cost.
@@ -363,7 +341,7 @@ void TfEnhancedEncodingAnalyzer<DTYPE>::getComputedEncodings(int bw, TfEncoding&
     // Find the best candidate
     DTYPE bestDelta;
     int bestOffset;
-    std::tie(bestDelta, bestOffset) = _findBestCandidate(bw, testCandidates);
+    std::tie(bestDelta, bestOffset) = _findBestCandidate(numSteps, testCandidates);
 
     DTYPE bestMin = std::max(bestDelta * bestOffset, std::numeric_limits<DTYPE>::lowest());
     DTYPE bestMax = std::min(bestDelta * (bestOffset + numSteps), std::numeric_limits<DTYPE>::max());
