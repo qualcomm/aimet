@@ -7,6 +7,7 @@
 # pylint: disable=wrong-import-order
 from collections import Counter, defaultdict
 import contextlib
+import itertools
 import os
 from typing import (
     Any,
@@ -59,6 +60,7 @@ from aimet_onnx.common.onnx._utils import (
     _derive_data_movement_op_encodings_ir,
     _is_htp_interpolation_op,
     _get_all_constants_ir,
+    _get_all_constants,
     _iterate_graph_nodes_recursive,
     _iterate_graphs_recursive,
     _iterate_graphs_recursive_ir,
@@ -704,6 +706,11 @@ class QuantizationSimModel:
         based on a partially quantized ONNX QDQ model exported from
         aimet-torch (:func:`aimet_torch.onnx.export`) or other 3rd party tools.
 
+        .. note::
+            Only integer QuantizeLinear/DequantizeLinear nodes can be imported.
+            Floating-point ones, such as FP8 or FP4 (including MXFP4 and MXFP4-INT8 weights),
+            raise ``NotImplementedError``.
+
         Args:
             model: ONNX model that contains QuantizeLinear/DequantizeLinear
             strict:
@@ -764,6 +771,14 @@ class QuantizationSimModel:
             **kwargs: same as QuantizationSimModel.__init__
         """
         # pylint: disable=protected-access
+
+        float_qdq_nodes = _float_qdq_nodes(model)
+        if float_qdq_nodes:
+            raise NotImplementedError(
+                "Importing floating-point QuantizeLinear/DequantizeLinear nodes (e.g. FP8, "
+                "FP4/MXFP4) is not supported; only integer QDQ can be imported. Found: "
+                f"{float_qdq_nodes}"
+            )
 
         # Optimize Q->DQ->Q->DQ patterns by removing duplicate Q->DQ pairs
         removed_count, model = remove_duplicate_qdq_pairs(model)
@@ -1809,6 +1824,112 @@ class QuantizationSimModel:
             encoding["name"] = name
         return list(encoding_dict.values())
 
+    def _mxfp4_int8_param_names(self) -> List[str]:
+        """
+        Params exported as MXFP4-INT8: those with an MXFP4 encoding whose INT8 quantizer is
+        enabled. An MXFP4 param with a disabled quantizer is exported as MXFP4 only.
+        """
+        return [
+            name
+            for name in self._mxfp4_param_encodings
+            if self.qc_quantize_op_dict[name].enabled
+        ]
+
+    @staticmethod
+    def _insert_mxfp4_aliases(
+        model: onnx_ir.Model, param_names: Iterable[str]
+    ) -> Dict[str, onnx_ir.Node]:
+        """
+        Insert ``param -> Identity -> <param>_mxfp4 -> (consumers)`` for each param, so
+        that the INT8 stage of MXFP4-INT8 has a tensor of its own to carry its encoding.
+        The param itself carries the MXFP4 encoding. aimet-torch exports the same layout.
+
+        :param model: Model without AIMET quantizers
+        :param param_names: Params to insert an alias for
+        :return: Identity node inserted for each param, by param name
+        """
+        values = {
+            value.name: value
+            for graph in _iterate_graphs_recursive_ir(model.graph)
+            for value in itertools.chain(
+                graph.initializers.values(),
+                (node.outputs[0] for node in graph if node.op_type == "Constant"),
+            )
+        }
+        taken_names = {
+            value.name
+            for graph in _iterate_graphs_recursive_ir(model.graph)
+            for value in itertools.chain(
+                graph.inputs,
+                graph.initializers.values(),
+                (output for node in graph for output in node.outputs),
+            )
+        }
+
+        identities = {}
+        for name in param_names:
+            param = values[name]
+            uses = list(param.uses())
+
+            alias_name = f"{name}_mxfp4"
+            while alias_name in taken_names:
+                alias_name += "_"
+            taken_names.add(alias_name)
+
+            identity = onnx_ir.node("Identity", [param], name=alias_name)
+            identity.outputs[0].name = alias_name
+            identity.outputs[0].dtype = param.dtype
+            identity.outputs[0].shape = param.shape
+
+            producer = param.producer()
+            if producer is not None:
+                producer.graph.insert_after(producer, identity)
+            else:
+                graph = param.graph
+                if len(graph) > 0:
+                    graph.insert_before(next(iter(graph)), identity)
+                else:
+                    graph.append(identity)
+
+            for node, index in uses:
+                node.replace_input_with(index, identity.outputs[0])
+
+            identities[name] = identity
+
+        return identities
+
+    def _add_mxfp4_encodings(
+        self, model: onnx_ir.Model, encodings: List[dict]
+    ) -> List[dict]:
+        """
+        Add the MXFP4 stage of MXFP4-INT8 params to 2.0.0 ``encodings`` and ``model``.
+
+        Each MXFP4-INT8 param gets an alias (see :meth:`_insert_mxfp4_aliases`). The param
+        carries its MXFP4 encoding and the alias carries its INT8 encoding::
+
+            param [float4e2m1] -> Identity -> <param>_mxfp4 [int8] -> (consumers)
+
+        :param model: Model without AIMET quantizers. Aliases are inserted in place
+        :param encodings: 2.0.0 encodings, with each param's INT8 encoding under its name
+        :return: Encodings with the MXFP4 stage added
+        """
+        identities = self._insert_mxfp4_aliases(model, self._mxfp4_int8_param_names())
+        alias_names = {
+            name: identity.outputs[0].name for name, identity in identities.items()
+        }
+
+        encodings = [
+            {**enc, "name": alias_names[enc["name"]]}
+            if enc["name"] in alias_names
+            else enc
+            for enc in encodings
+        ]
+        encodings.extend(
+            {"name": name, **encoding.to_qnn_encoding_dict("2.0.0")}
+            for name, encoding in self._mxfp4_param_encodings.items()
+        )
+        return encodings
+
     def _export_encodings(
         self,
         model: onnx_ir.Model,
@@ -1853,6 +1974,11 @@ class QuantizationSimModel:
                     for enc in encodings
                 ]
 
+            if self._mxfp4_param_encodings:
+                # Done after force_activation_as, so the INT8 weight encodings stay signed
+                ir_utils.remove_aimet_quantizers(model)
+                encodings = self._add_mxfp4_encodings(model, encodings)
+
             if self._export_data_movement_op_output_quantizers:
                 ir_utils.remove_aimet_quantizers(model)
                 derived_encodings = _derive_data_movement_op_encodings_ir(
@@ -1869,6 +1995,11 @@ class QuantizationSimModel:
                 }
             )
         else:
+            if self._mxfp4_param_encodings:
+                raise RuntimeError(
+                    f"MXFP4 weights can't be exported to {encoding_version} encodings, which "
+                    "can't represent float4e2m1; use encoding version 2.0.0 or later."
+                )
             param_encodings = self._get_encodings(self.param_names, encoding_version)
             activation_encodings = self._get_encodings(
                 self.activation_names, encoding_version
@@ -3398,6 +3529,14 @@ class QuantizationSimModel:
                 onnx_opset_version,
             )
 
+        if onnx_opset_version < 23 and self._mxfp4_param_encodings:
+            desired_onnx_opset_version = max(desired_onnx_opset_version, 23)
+            logger.info(
+                "onnx::QuantizeLinear and DequantizeLinear with FP4 are only supported "
+                "in opset >= 23; got opset=%d",
+                onnx_opset_version,
+            )
+
         # _get_qdq_parameters applies each param quantizer via quantize_dequantize, which
         # needs a valid encoding. Compute encodings for any param quantizers that aren't
         # initialized yet so we don't fold with garbage scales/offsets (or raise on export
@@ -3487,17 +3626,61 @@ class QuantizationSimModel:
         if onnx_opset_version < desired_onnx_opset_version:
             _convert_version_ir(model, desired_onnx_opset_version)
 
-        model = _add_onnx_qdq_nodes_ir(
-            model,
-            **qdq_node_info,
-            onnx_opset=desired_onnx_opset_version,
-            prequantize_constants=prequantize_constants,
-        )
+        # MXFP4 QDQs go in first, so the INT8 QDQs of MXFP4-INT8 params can take their
+        # output, an existing tensor, as input
+        mxfp4_node_info = self._split_mxfp4_qdq_node_info(qdq_node_info)
+        for node_info in (mxfp4_node_info, qdq_node_info):
+            if node_info is mxfp4_node_info and not node_info["input_names"]:
+                continue
+            model = _add_onnx_qdq_nodes_ir(
+                model,
+                **node_info,
+                onnx_opset=desired_onnx_opset_version,
+                prequantize_constants=prequantize_constants,
+            )
 
         # Add metadata property to indicate the model is exported by AIMET and its version
         model.metadata_props["producer"] = f"aimet-onnx {aimet_onnx.__version__}"
 
         return model
+
+    def _split_mxfp4_qdq_node_info(
+        self, qdq_node_info: Dict[str, list]
+    ) -> Dict[str, list]:
+        """
+        Split the MXFP4 stage of MXFP4 params out of ``qdq_node_info`` of
+        :meth:`_to_onnx_qdq`, to be added to the model first::
+
+            param -> Q/DQ(float4e2m1) -> <param>_mxfp4_dq -> Q/DQ(int8) -> <param>_qdq
+
+        The INT8 QDQ of each MXFP4-INT8 param in ``qdq_node_info`` is moved onto the output
+        of its MXFP4 QDQ. That output isn't a constant, so the INT8 QDQ stays a runtime
+        QuantizeLinear even with ``prequantize_constants``, and only the MXFP4 weight is
+        stored quantized. An MXFP4 param with a disabled INT8 quantizer only gets the
+        MXFP4 QDQ.
+
+        :param qdq_node_info: QDQ nodes to add, by field. Updated in place
+        :return: MXFP4 QDQ nodes to add, by field
+        """
+        mxfp4_node_info = {field: [] for field in qdq_node_info}
+        input_names = qdq_node_info["input_names"]
+
+        for name, encoding in self._mxfp4_param_encodings.items():
+            if name in input_names:
+                mxfp4_output_name = f"{name}_mxfp4_dq"
+                input_names[input_names.index(name)] = mxfp4_output_name
+            else:
+                mxfp4_output_name = f"{name}_qdq"
+
+            mxfp4_node_info["input_names"].append(name)
+            mxfp4_node_info["output_names"].append(mxfp4_output_name)
+            mxfp4_node_info["node_name_prefixes"].append(f"{name}_mxfp4")
+            mxfp4_node_info["encodings"].append(encoding.to_qnn_encoding_dict("2.0.0"))
+            mxfp4_node_info["float_types"].append(
+                self.activation_dtypes.get(name, np.float32)
+            )
+
+        return mxfp4_node_info
 
     def _get_qdq_parameters(self, graph: onnx_ir.Graph) -> Dict[str, np.ndarray]:
         """
@@ -3509,7 +3692,9 @@ class QuantizationSimModel:
         parameter into a single throwaway ONNX graph, which would overflow protobuf's 2GB
         message limit for large models.
 
-        See :meth:`_foldable_param_names` for which parameters are folded.
+        See :meth:`_foldable_param_names` for which parameters are folded. MXFP4 params
+        are not: they are already on the MXFP4 grid, which is the value QAIRT expects ahead
+        of their MXFP4 and INT8 QDQs.
 
         :param graph: IR graph to read QcQuantizeOp nodes and parameter values from.
         :return: Mapping of parameter name to its quantize-dequantize'd value.
@@ -3524,6 +3709,7 @@ class QuantizationSimModel:
                 self.qc_quantize_op_dict[name], to_array_ir(constants[name])
             )
             for name in self._foldable_param_names(graph)
+            - self._mxfp4_param_encodings.keys()
         }
 
     def _foldable_param_names(self, graph: onnx_ir.Graph) -> Set[str]:
@@ -5711,6 +5897,46 @@ def _quantize_dequantize_param(
         # Plain-cast floats have no encoding, so mirror QcQuantizeOp and round-trip through float16
         return param_value.astype(np.float16).astype(param_value.dtype)
     return quantizer.quantize_dequantize(param_value)
+
+
+_FLOAT_QDQ_DTYPES = {
+    getattr(onnx.TensorProto, name)
+    for name in (
+        "FLOAT8E4M3FN",
+        "FLOAT8E4M3FNUZ",
+        "FLOAT8E5M2",
+        "FLOAT8E5M2FNUZ",
+        "FLOAT8E8M0",
+        "FLOAT4E2M1",
+    )
+    if hasattr(onnx.TensorProto, name)
+}
+
+
+def _float_qdq_nodes(model: ModelProto) -> List[str]:
+    """
+    Names of the QuantizeLinear/DequantizeLinear nodes of ``model`` that quantize to a
+    floating-point type, judged by their zero point, ``output_dtype``, or quantized input.
+    """
+    constants = _get_all_constants(model)
+    float_nodes = []
+
+    for node in _iterate_graph_nodes_recursive(model.graph):
+        if node.op_type not in ("QuantizeLinear", "DequantizeLinear"):
+            continue
+
+        dtypes = {attr.i for attr in node.attribute if attr.name == "output_dtype"}
+        quantized_inputs = node.input[2:3]
+        if node.op_type == "DequantizeLinear":
+            quantized_inputs = [*quantized_inputs, node.input[0]]
+        dtypes.update(
+            constants[name].data_type for name in quantized_inputs if name in constants
+        )
+
+        if dtypes & _FLOAT_QDQ_DTYPES:
+            float_nodes.append(node.name or node.output[0])
+
+    return float_nodes
 
 
 def _run_session(session: ort.InferenceSession, inputs: Dict[str, np.ndarray]):

@@ -1,12 +1,14 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import json
 from unittest import mock
 
 import numpy as np
 import onnx
 import pytest
 from onnx import helper, numpy_helper
+from packaging import version
 
 from aimet_onnx import QSpec, qtype, quantsim
 from aimet_onnx._mxfp4 import snap_to_mxfp4
@@ -364,3 +366,195 @@ def test_int8_stage_falls_back_to_min_max():
     assert all(d != m for d, m in zip(deltas[1:], min_max_deltas[1:]))
     changed = qtzr.quantize_dequantize(w_mxfp4.copy()) != w_mxfp4
     assert changed[0].any() and not changed[1:].any()
+
+
+def _mxfp4_int8_sim(layout, block_size=32):
+    build, op_type, channel_axis, block_axis = _LAYOUTS[layout]
+    model = build()
+    encoding = _make_mxfp4(model, "weight", channel_axis, block_axis, block_size)
+    weight = numpy_helper.to_array(_initializer(model, "weight")).copy()
+    sim = QuantizationSimModel(model, providers=CPU_PROVIDERS)
+    set_mxfp4_int8_for_params(sim, block_size=block_size, op_types=op_type)
+    sim.compute_encodings([make_dummy_input(sim.model.model)])
+    return sim, encoding, weight
+
+
+def _consumer(model: onnx.ModelProto, tensor_name: str) -> onnx.NodeProto:
+    (node,) = [node for node in model.graph.node if tensor_name in node.input]
+    return node
+
+
+def _constant(model: onnx.ModelProto, name: str) -> np.ndarray:
+    return numpy_helper.to_array(_initializer(model, name))
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_to_onnx_qdq_mxfp4_int8(layout):
+    """
+    When: an MXFP4-INT8 sim is exported to ONNX QDQ
+    Then: the weight stays on the MXFP4 grid and feeds an MXFP4 Q/DQ, followed by the
+          per-channel INT8 Q/DQ, as in aimet-torch's export
+    """
+    sim, mxfp4_encoding, weight = _mxfp4_int8_sim(layout)
+    qtzr = sim.qc_quantize_op_dict["weight"]
+
+    model = sim.to_onnx_qdq()
+    onnx.checker.check_model(model)
+
+    assert next(o.version for o in model.opset_import if o.domain == "") >= 23
+    assert not any(node.op_type == "Identity" for node in model.graph.node)
+    np.testing.assert_array_equal(_constant(model, "weight"), weight)
+
+    fp4_q = _consumer(model, "weight")
+    fp4_dq = _consumer(model, fp4_q.output[0])
+    int8_q = _consumer(model, fp4_dq.output[0])
+    int8_dq = _consumer(model, int8_q.output[0])
+    assert [n.op_type for n in (fp4_q, fp4_dq, int8_q, int8_dq)] == [
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "QuantizeLinear",
+        "DequantizeLinear",
+    ]
+
+    fp4_attrs = {a.name: onnx.helper.get_attribute_value(a) for a in fp4_q.attribute}
+    assert fp4_attrs == {"axis": mxfp4_encoding.block_axis, "block_size": 32}
+    np.testing.assert_array_equal(
+        _constant(model, fp4_q.input[1]), mxfp4_encoding.scale
+    )
+    assert _initializer(model, fp4_q.input[2]).data_type == onnx.TensorProto.FLOAT4E2M1
+
+    int8_attrs = {a.name: onnx.helper.get_attribute_value(a) for a in int8_q.attribute}
+    assert int8_attrs == {"axis": mxfp4_encoding.channel_axis}
+    assert _initializer(model, int8_q.input[2]).data_type == onnx.TensorProto.INT8
+    np.testing.assert_allclose(
+        _constant(model, int8_q.input[1]),
+        [e.delta for e in qtzr.get_encodings()],
+        rtol=1e-6,
+    )
+
+
+@pytest.mark.skipif(
+    version.parse(onnx.__version__) < version.parse("1.19.0"),
+    reason="Storing FP4 constants requires onnx >= 1.19",
+)
+def test_to_onnx_qdq_mxfp4_int8_prequantized():
+    """
+    When: exported with prequantize_constants
+    Then: the weight is stored as FP4 and dequantized, and the INT8 QDQ stays a runtime
+          QuantizeLinear on that, since its input isn't a constant
+    """
+    sim, mxfp4_encoding, weight = _mxfp4_int8_sim("gemm_transB")
+
+    model = sim.to_onnx_qdq(prequantize_constants=True)
+    onnx.checker.check_model(model)
+
+    weight_q = _initializer(model, "weight_q")
+    assert weight_q.data_type == onnx.TensorProto.FLOAT4E2M1
+    fp4_dq = _consumer(model, "weight_q")
+    int8_q = _consumer(model, fp4_dq.output[0])
+    int8_dq = _consumer(model, int8_q.output[0])
+    assert [n.op_type for n in (fp4_dq, int8_q, int8_dq)] == [
+        "DequantizeLinear",
+        "QuantizeLinear",
+        "DequantizeLinear",
+    ]
+
+    # The stored FP4 values dequantize back to the MXFP4 weight exactly
+    codes = numpy_helper.to_array(weight_q).astype(np.float32)
+    scale = np.repeat(mxfp4_encoding.scale, 32, axis=1)
+    np.testing.assert_array_equal(codes * scale, weight)
+
+
+def test_export_mxfp4_int8_encodings(tmp_path):
+    """
+    When: an MXFP4-INT8 sim is exported
+    Then: as in aimet-torch, the model routes the weight through an Identity alias. The
+          weight carries its MXFP4 encoding and the alias its signed INT8 encoding.
+    """
+    sim, mxfp4_encoding, weight = _mxfp4_int8_sim("gemm_transB")
+    qtzr = sim.qc_quantize_op_dict["weight"]
+
+    sim.export(str(tmp_path), "model", encoding_version="2.0.0")
+
+    model = onnx.load(tmp_path / "model.onnx")
+    onnx.checker.check_model(model)
+    identity = _consumer(model, "weight")
+    assert identity.op_type == "Identity"
+    assert identity.output[0] == "weight_mxfp4"
+    assert _consumer(model, "weight_mxfp4").op_type == "Gemm"
+    np.testing.assert_array_equal(_constant(model, "weight"), weight)
+
+    with open(tmp_path / "model.encodings") as f:
+        encodings = {e["name"]: e for e in json.load(f)["encodings"]}
+
+    assert encodings["weight"] == {
+        "name": "weight",
+        **mxfp4_encoding.to_qnn_encoding_dict("2.0.0"),
+    }
+    int8 = encodings["weight_mxfp4"]
+    assert int8["output_dtype"] == "int8"
+    assert int8["axis"] == 0
+    np.testing.assert_allclose(
+        int8["y_scale"], [e.delta for e in qtzr.get_encodings()], rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0"])
+def test_export_mxfp4_int8_legacy_encoding_version(tmp_path, encoding_version):
+    sim, _, _ = _mxfp4_int8_sim("matmul")
+    with pytest.raises(RuntimeError, match="2.0.0"):
+        sim.export(str(tmp_path), "model", encoding_version=encoding_version)
+
+
+def test_export_mxfp4_with_int8_disabled(tmp_path):
+    """With its INT8 quantizer disabled, an MXFP4 weight exports as MXFP4 only."""
+    sim, mxfp4_encoding, _ = _mxfp4_int8_sim("gemm_transB")
+    sim.qc_quantize_op_dict["weight"].enabled = False
+
+    sim.export(str(tmp_path), "model", encoding_version="2.0.0")
+    model = onnx.load(tmp_path / "model.onnx")
+    assert not any(node.op_type == "Identity" for node in model.graph.node)
+    with open(tmp_path / "model.encodings") as f:
+        encodings = {e["name"]: e for e in json.load(f)["encodings"]}
+    assert encodings["weight"]["output_dtype"] == "float4e2m1"
+    assert "weight_mxfp4" not in encodings
+
+    qdq = sim.to_onnx_qdq()
+    fp4_q = _consumer(qdq, "weight")
+    fp4_dq = _consumer(qdq, fp4_q.output[0])
+    assert _consumer(qdq, fp4_dq.output[0]).op_type == "Gemm"
+    np.testing.assert_array_equal(_constant(qdq, fp4_q.input[1]), mxfp4_encoding.scale)
+
+
+@pytest.mark.parametrize(
+    "prequantize_constants",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                version.parse(onnx.__version__) < version.parse("1.19.0"),
+                reason="Storing FP4 constants requires onnx >= 1.19",
+            ),
+        ),
+    ],
+)
+def test_from_onnx_qdq_rejects_mxfp4(prequantize_constants):
+    """Importing floating-point QDQ isn't supported, so it fails up front with a clear error."""
+    sim, _, _ = _mxfp4_int8_sim("gemm_transB")
+    model = sim.to_onnx_qdq(prequantize_constants=prequantize_constants)
+
+    with pytest.raises(NotImplementedError, match="floating-point") as e:
+        QuantizationSimModel.from_onnx_qdq(model, providers=CPU_PROVIDERS)
+    assert "weight_mxfp4_dq" in str(e.value)
+
+
+def test_from_onnx_qdq_rejects_fp8():
+    model = models_for_tests.weight_matmul_model(64, 24)
+    sim = QuantizationSimModel(
+        model, param_type="float8e4m3fn", providers=CPU_PROVIDERS
+    )
+    sim.compute_encodings([make_dummy_input(sim.model.model)])
+
+    with pytest.raises(NotImplementedError, match="floating-point"):
+        QuantizationSimModel.from_onnx_qdq(sim.to_onnx_qdq(), providers=CPU_PROVIDERS)

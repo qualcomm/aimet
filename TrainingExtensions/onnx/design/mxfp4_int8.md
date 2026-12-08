@@ -149,6 +149,71 @@ that fits stays exact.
 NVFP4 can't be handled the same way. Its FP8 E4M3 block scales have 3-bit mantissas, which
 generally share no common factor, so a channel needs `12 * 15` or more INT8 levels.
 
+### Converting MXFP4 to INT8 at runtime
+
+A runtime that stores MXFP4 weights but runs an INT8 x INT16 GEMM converts each block's FP4
+codes to INT8 as it goes. That conversion is the exported FP4 -> INT8 Q/DQ chain:
+
+| Step | When | Formula | In aimet-onnx |
+|---|---|---|---|
+| Block scale | Offline | `s_b = 2**(E_b - 127)`, from the stored e8m0 exponent | Recovered with the OCP rule (see [Scale rule](#scale-rule)) |
+| Dequantized weight | Offline | `w = fp4 * s_b` | The weight initializer itself |
+| Per-channel INT8 scale | Offline | `s_int8` | Exact grid step, else `amax / 127` (see [INT8 scale](#int8-scale)) |
+| Block ratio | Offline | `r_b = (s_b / 2) / s_int8` | Follows from `s_b` and `s_int8` |
+| Doubled FP4 value | Runtime | `fp4x2 = 2 * fp4`, an integer in [-12, 12], looked up from the 4-bit code | Not modeled; it's exact |
+| INT8 weight | Runtime | `w_int8 = clip(round(fp4x2 * r_b), -128, 127)` | INT8 Q/DQ on the MXFP4 DQ output |
+
+`fp4x2 * r_b = w / s_int8`, so the last step is the INT8 QuantizeLinear of the dequantized
+weight. Given the same `s_int8`, the sim and the runtime produce the same INT8 weights.
+
+The choice of `s_int8` decides whether the conversion is lossless. With a min/max scale, such as
+`2 * amax / 255` or aimet's `amax / 127`, `fp4x2 * r_b` is not an integer for most values. On
+Gaussian weights, rounding changes about 91% of the weights. `2 * amax / 255` also puts `amax`
+at 127.5 steps, so the largest weight always clips. With the exact grid step,
+`r_b = 2**(k_b - k_min) / gcd`, so `fp4x2 * r_b` is always an integer. Round and clip then do
+nothing, and the runtime's INT8 weights hold the MXFP4 weights exactly.
+
+### Export
+
+Both export paths follow aimet-torch's layout, and keep the weight on the MXFP4 grid rather
+than on the INT8 grid.
+
+- **`sim.export` (model + 2.0.0 JSON).** The model routes each MXFP4-INT8 weight through an
+  `Identity`, so the INT8 stage has a tensor to carry its encoding:
+
+  ```
+  weight [float4e2m1 encoding] -> Identity -> weight_mxfp4 [int8 encoding] -> MatMul
+  ```
+
+  The 0.6.1 and 1.0.0 schemas can't describe float4e2m1, so they raise.
+- **`sim.to_onnx_qdq`.** The MXFP4 Q/DQ and the INT8 Q/DQ are chained, and the opset is raised
+  to at least 23:
+
+  ```
+  weight -> Q/DQ(float4e2m1, e8m0 scales, axis, block_size) -> Q/DQ(int8, per-channel) -> MatMul
+  ```
+
+  The MXFP4 Q/DQs are inserted first, and each INT8 Q/DQ then takes the MXFP4 DQ output as
+  input. That output isn't a constant, so with `prequantize_constants` the weight is stored as
+  FP4 and the INT8 stage stays a runtime QuantizeLinear. (An `Identity` alias would be wrong
+  here: an Identity of a constant counts as a constant, so the INT8 stage would be folded
+  straight from the weight and the MXFP4 stage dropped.)
+- **INT8 rounding at ties.** MXFP4 weights must stay on the MXFP4 grid, so the exported INT8
+  stage re-quantizes them at runtime. In channels with an exact INT8 grid (see
+  [INT8 scale](#int8-scale)), `weight / int8_scale` is an integer, so export matches the sim.
+  In channels that keep a min/max scale, `weight / int8_scale` can land exactly on a half. The
+  sim's INT8 kernel rounds those ties differently from `onnx::QuantizeLinear`, which rounds half
+  to even, so the export can differ from the sim by one step there. Tracked in
+  [#8502](https://github.com/qcom-ai-hub/aimet/issues/8502).
+
+### Import
+
+`QuantizationSimModel.from_onnx_qdq` can't import MXFP4-INT8 models, including aimet-torch's
+exports. Its QDQ parser only understands integer QuantizeLinear/DequantizeLinear, so it can't
+import FP8 or FP4 Q/DQ of any kind. It checks for floating-point Q/DQ up front and raises
+`NotImplementedError`. Supporting it means teaching the shared parser in `_aimet_common` float
+zero points, then mapping the FP4 -> INT8 chain back to MXFP4-INT8.
+
 ## Pull requests
 
 | PR | Issue | Adds | Visibility |
@@ -156,7 +221,7 @@ generally share no common factor, so a channel needs `12 * 15` or more INT8 leve
 | 1 | [#8476](https://github.com/qcom-ai-hub/aimet/issues/8476) | `float4e2m1` qtype alias, e2m1 max value of 6.0, `_MXFP4Encoding` (blockwise, e8m0 scales validated) | Internal |
 | 2 | [#8477](https://github.com/qcom-ai-hub/aimet/issues/8477) | `_mxfp4.snap_to_mxfp4` (scale recovery and snapping) and MXFP4 quantize-dequantize, now `_MXFP4Encoding.quantize_dequantize` | Internal |
 | 3 | [#8478](https://github.com/qcom-ai-hub/aimet/issues/8478) | `set_mxfp4_int8_for_params`; the MXFP4 encoding persists in the sim | Public |
-| 4 | [#8479](https://github.com/qcom-ai-hub/aimet/issues/8479) | Back-to-back FP4 + INT8 Q/DQ export and JSON encodings; `from_onnx_qdq` rebuilds MXFP4-INT8 from that Q/DQ chain, so aimet-torch exports round-trip | Public behavior of the existing export and import APIs |
+| 4 | [#8479](https://github.com/qcom-ai-hub/aimet/issues/8479) | Back-to-back FP4 + INT8 Q/DQ export and JSON encodings; `from_onnx_qdq` rejects floating-point Q/DQ with a clear error | Public behavior of the existing export and import APIs |
 
 The PRs are stacked; each builds on the one before it.
 
@@ -166,6 +231,9 @@ The PRs are stacked; each builds on the one before it.
   the FP8 "fn" NaN convention to e2m1. That's harmless, because no `QcQuantizeOp` simulates
   FP4; FP4 encodings are rejected by `FloatEncoding.load_to`.
 - **ONNX Runtime can't run the FP4 Q/DQ.** The exported FP4 Q/DQ is valid opset 23, but ORT
-  1.23 on CPU can't load FLOAT4E2M1 tensors. The model is meant for QAIRT.
+  (as of 1.32) has no FP4 QuantizeLinear or DequantizeLinear kernels. The model is meant for
+  QAIRT.
+- **Storing FP4 constants needs onnx >= 1.19,** as for FP8. This affects `to_onnx_qdq` with
+  `prequantize_constants`.
 - **FP4 needs onnx >= 1.18 and ml_dtypes >= 0.5.** onnx 1.18 is the first with
   `TensorProto.FLOAT4E2M1`; ml_dtypes 0.5 is the first with `float4_e2m1fn`.
