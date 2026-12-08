@@ -369,11 +369,26 @@ def compute_encodings(sim: "QuantizationSimModel"):
             qc_op.op_mode = op_mode
         raise
     else:
+        moved = constants = None
         for op_name, qc_op in enabled_quantizers.items():
             if not qc_op.is_encoding_frozen():
                 try:
                     qc_op.compute_encodings()
                 except RuntimeError as e:
+                    if moved is None:
+                        model = onnx_ir.from_proto(sim.model.model)
+                        # Top-level params, quantized in the If branch reading them
+                        moved = sim._get_sole_consumer_branches(  # pylint: disable=protected-access
+                            model
+                        ).keys() & set(sim.param_names)
+                        constants = _get_all_constants_ir(model.graph)
+                    if op_name in moved:
+                        # It saw no data if its branch never ran. A param needs none: calibrate
+                        # it from its value, as its quantizer at top level would have been
+                        qc_op.update_encoding_stats(to_array_ir(constants[op_name]))
+                        qc_op.compute_encodings()
+                        qc_op.op_mode = OpMode.quantizeDequantize
+                        continue
                     branch = sim._if_branch_of(op_name)  # pylint: disable=protected-access
                     if branch is None:
                         raise
@@ -950,8 +965,9 @@ class QuantizationSimModel:
         #   cond -> If      then_branch: h, W_top  -> MatMul    W_top declared at top level
         #                   else_branch: h, W_else -> MatMul    W_else declared in the branch
         #
-        #   With subgraph quantization, W_top is quantized at top level and W_else inside
-        #   else_branch. Without it, neither is, since ConnectedGraph then holds no branch op.
+        #   With subgraph quantization, both are quantized inside their branch (see
+        #   _get_sole_consumer_branches). Without it, neither is, since ConnectedGraph then
+        #   holds no branch op.
         def tensors_of(graphs):
             names = set()
             for graph in graphs:
@@ -1142,12 +1158,19 @@ class QuantizationSimModel:
         tensors = self._get_tensors_to_quantize(model)
         graphs = self._graphs_to_rewire_ir(model)
         param_ops = self._get_param_ops()
+        branch_of = self._get_sole_consumer_branches(model)
         for names, is_param in (
             (self.param_names, True),
             (self.activation_names, False),
         ):
             for name in names:
-                self._insert_quantizer_ir(tensors[name], is_param, graphs, param_ops)
+                self._insert_quantizer_ir(
+                    tensors[name],
+                    is_param,
+                    graphs,
+                    param_ops,
+                    graph=branch_of.get(name) if is_param else None,
+                )
 
     def _get_tensors_to_quantize(
         self, model: onnx_ir.Model
@@ -1185,17 +1208,21 @@ class QuantizationSimModel:
         is_param: bool,
         graphs: Set[onnx_ir.Graph],
         param_ops: Dict[str, Tuple[Op, Optional[List[int]]]],
+        graph: Optional[onnx_ir.Graph] = None,
     ):
         """
-        Inserts a quantizer for ``value`` in the graph which defines it and adds it to
+        Inserts a quantizer for ``value`` in ``graph`` and adds it to
         `self.qc_quantize_op_dict` (see _add_quantization_nodes)
 
         :param value: Tensor to quantize
         :param is_param: True if the tensor is a parameter, False if it is an activation
         :param graphs: Graphs whose consumers of ``value`` read the quantizer output
         :param param_ops: Op and shape of each parameter by name
+        :param graph: Graph to insert the quantizer in, by default the graph which defines
+            ``value``
         """
-        graph = value.graph
+        if graph is None:
+            graph = value.graph
         input_name = value.name
         if input_name in self.qc_quantize_op_dict:
             raise RuntimeError(f"Quantizer already exists for tensor {input_name}")
@@ -1227,7 +1254,7 @@ class QuantizationSimModel:
                 graph.outputs[idx] = new_value
 
         producer = value.producer()
-        if producer is not None:
+        if producer is not None and producer.graph is graph:
             graph.insert_after(producer, quantize_node)
         elif len(graph):
             graph.insert_before(next(iter(graph)), quantize_node)
@@ -1289,6 +1316,44 @@ class QuantizationSimModel:
             for idx, tensor in enumerate(node.input):
                 if tensor == old_name:
                     node.input[idx] = new_name
+
+    def _get_sole_consumer_branches(
+        self, model: onnx_ir.Model
+    ) -> Dict[str, onnx_ir.Graph]:
+        """
+        Map each top-level tensor read only by nodes of one If branch to that branch.
+
+        A param quantizer in the graph declaring its param has no producer there. ORT's graph
+        optimizations slow down ~quadratically in the number of such nodes in one graph, and an
+        MoE declares every expert weight at top level, so the quantizer of a top-level param
+        goes in the branch reading it:
+
+            W_e (top level) -> If_e      then_branch: h, W_e -> QcQuantizeOp -> MatMul
+
+        It then runs only when its branch does. compute_encodings calibrates it from its value
+        if the branch never ran.
+        """
+        if not self._quantize_subgraphs:
+            return {}
+
+        branches = {
+            attr.as_graph()
+            for node in model.graph.all_nodes()
+            if node.op_type == "If"
+            for attr in node.attributes.values()
+            if attr.type == onnx_ir.AttributeType.GRAPH
+        }
+        top = model.graph
+        sole_consumer_branches = {}
+        for value in (
+            *top.inputs,
+            *top.initializers.values(),
+            *(value for node in top for value in node.outputs),
+        ):
+            consumers = {node.graph for node, _ in value.uses()}
+            if len(consumers) == 1 and consumers <= branches:
+                sole_consumer_branches[value.name] = consumers.pop()
+        return sole_consumer_branches
 
     def _get_param_ops(self) -> Dict[str, Tuple[Op, Optional[List[int]]]]:
         """

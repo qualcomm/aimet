@@ -6280,6 +6280,55 @@ def weighted_if_model():
     )
 
 
+def shared_weight_if_model():
+    """
+    An If whose branches both read one top-level weight by name:
+
+        x -> pre(Relu) -> h
+        cond -> the_if -> y      then_branch: h, w_top -> t_mm -> t_o
+                                 else_branch: h, w_top -> e_mm -> e_neg(Neg) -> e_o
+    """
+    w_top = numpy_helper.from_array(np.eye(DIM, dtype=np.float32), name="w_top")
+    return _control_flow_model(
+        helper.make_graph(
+            [
+                helper.make_node("Relu", ["x"], ["h"], name="pre"),
+                helper.make_node(
+                    "If",
+                    ["cond"],
+                    ["y"],
+                    name="the_if",
+                    then_branch=helper.make_graph(
+                        [
+                            helper.make_node(
+                                "MatMul", ["h", "w_top"], ["t_o"], name="t_mm"
+                            )
+                        ],
+                        "then",
+                        inputs=[],
+                        outputs=[_ti("t_o", [DIM, DIM])],
+                    ),
+                    else_branch=helper.make_graph(
+                        [
+                            helper.make_node(
+                                "MatMul", ["h", "w_top"], ["e_m"], name="e_mm"
+                            ),
+                            helper.make_node("Neg", ["e_m"], ["e_o"], name="e_neg"),
+                        ],
+                        "else",
+                        inputs=[],
+                        outputs=[_ti("e_o", [DIM, DIM])],
+                    ),
+                ),
+            ],
+            "outer",
+            inputs=[_ti("x", [DIM, DIM]), _ti("cond", [1], TensorProto.BOOL)],
+            outputs=[_ti("y", [DIM, DIM])],
+            initializer=[w_top],
+        )
+    )
+
+
 def if_constant_branch_model():
     """
     An If whose else branch returns a negative constant, which has no quantizer:

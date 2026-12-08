@@ -255,7 +255,7 @@ class TestSubgraphQuantizerInsertion:
         [
             (models_for_tests.if_model, [["thn_o"], ["els_o"]]),
             (models_for_tests.chained_if_model, [["t0_o"], [], ["t1_o"], []]),
-            (models_for_tests.weighted_if_model, [["t_o"], ["e_o", "w_else"]]),
+            (models_for_tests.weighted_if_model, [["t_o", "w_top"], ["e_o", "w_else"]]),
             (
                 models_for_tests.if_in_scan_model,
                 [["b_branch", "b_c", "b_co", "b_x"], ["t_o"], ["e_o"]],
@@ -269,8 +269,8 @@ class TestSubgraphQuantizerInsertion:
 
         """
         When: QuantizationSimModel is created with subgraph quantization
-        Then: 1) Tensors produced inside each branch, and params declared there, are
-                 quantized in that branch
+        Then: 1) Tensors produced inside each branch, and params declared or only read there,
+                 are quantized in that branch
               2) Activations of the top-level graph are quantized as without the flag
         """
         top, *bodies = [
@@ -289,7 +289,7 @@ class TestSubgraphQuantizerInsertion:
         # Top-level weights read only inside a branch become params with the flag
         assert [name for name in top if name not in sim.param_names] == top_off
 
-    def test_if_branch_params_are_quantized_where_declared(self):
+    def test_if_branch_params_are_quantized_in_their_branch(self):
         """An If whose then branch reads a top-level weight, and whose else branch its own"""
         sim = _sim(models_for_tests.weighted_if_model())
         branches = _if_branches(sim.model.model)
@@ -299,24 +299,50 @@ class TestSubgraphQuantizerInsertion:
         """
         When: QuantizationSimModel is created with subgraph quantization
         Then: 1) Both weights are params
-              2) The top-level weight is quantized at top level, the branch weight in its branch
+              2) Each weight is quantized in the branch that reads it, not at top level: a
+                 param quantizer at top level has no producer there, and ORT's graph
+                 optimizations slow down ~quadratically with such nodes (one per MoE expert
+                 weight)
               3) Each branch MatMul reads its weight's quantized output
         """
         assert {"w_top", "w_else"} <= set(sim.param_names)
-        top_quantized = {
-            n.input[0]
+        assert not any(
+            n.op_type == "QcQuantizeOp"
             for n in sim.model.model.graph.node
-            if n.op_type == "QcQuantizeOp"
-        }
-        assert "w_top" in top_quantized
-        assert any(
-            n.op_type == "QcQuantizeOp" and n.input[0] == "w_else"
-            for n in else_branch.node
+            if n.input[0] in sim.param_names
         )
+        for branch, weight in ((then_branch, "w_top"), (else_branch, "w_else")):
+            assert any(
+                n.op_type == "QcQuantizeOp" and n.input[0] == weight
+                for n in branch.node
+            )
         (t_mm,) = [n for n in then_branch.node if n.name == "t_mm"]
         (e_mm,) = [n for n in else_branch.node if n.name == "e_mm"]
         assert t_mm.input[1] == "w_top_qdq"
         assert e_mm.input[1] == "w_else_qdq"
+
+    def test_shared_weight_is_quantized_at_top_level(self):
+        """An If whose two branches read the same top-level weight"""
+        model = models_for_tests.shared_weight_if_model()
+        sim = _sim(model)
+
+        """
+        When: QuantizationSimModel is created with subgraph quantization
+        Then: 1) The weight is quantized once, at top level, where both branches can read it
+              2) Both branch MatMuls read its quantized output
+              3) The sim calibrates and runs through either branch
+        """
+        top = [n for n in sim.model.model.graph.node if n.op_type == "QcQuantizeOp"]
+        assert "w_top" in {n.input[0] for n in top}
+        branches = _if_branches(sim.model.model)
+        for attr, mm in (("then_branch", "t_mm"), ("else_branch", "e_mm")):
+            (node,) = [n for n in branches["the_if", attr].node if n.name == mm]
+            assert node.input[1] == "w_top_qdq"
+        sim.compute_encodings(
+            [_if_inputs(model, cond=True), _if_inputs(model, cond=False)]
+        )
+        for cond in (True, False):
+            sim.session.run(None, _if_inputs(model, cond=cond))
 
     @pytest.mark.parametrize(
         "names",
@@ -418,6 +444,29 @@ class TestSubgraphQuantizerInsertion:
         """
         with pytest.raises(RuntimeError, match=f"in {branch} of If node {if_name}"):
             sim.compute_encodings([_if_inputs(model, cond=cond)])
+
+    def test_top_level_param_of_a_branch_that_never_ran_is_calibrated(self):
+        """weighted_if_model, whose then branch holds the quantizer of top-level w_top"""
+        model = models_for_tests.weighted_if_model()
+        ran, never_ran = _sim(model), _sim(models_for_tests.weighted_if_model())
+
+        """
+        When: Calibrated with inputs that never take then_branch
+        Then: w_top gets the encoding it gets when then_branch runs, as it did when its
+              quantizer sat at top level and ran on every input: a param needs no data
+        """
+        ran.compute_encodings(
+            [_if_inputs(model, cond=True), _if_inputs(model, cond=False)]
+        )
+        never_ran.compute_encodings([_if_inputs(model, cond=False)])
+        expected, actual = (
+            [
+                (e.min, e.max, e.delta, e.offset, e.bw)
+                for e in sim.qc_quantize_op_dict["w_top"].get_encodings()
+            ]
+            for sim in (ran, never_ran)
+        )
+        assert actual == expected
 
     @pytest.mark.parametrize(
         "make_model, cond",
@@ -1126,10 +1175,22 @@ class TestSubgraphIfExport:
             node.op_type == "QcQuantizeOp" for graph in graphs for node in graph.node
         )
         quantized = _qdq_per_graph(qdq)
-        for graph, sim_graph in zip(quantized, _quantized_tensors_per_graph(sim)):
-            assert set(graph) >= {
-                name for name in sim_graph if sim.qc_quantize_op_dict[name].enabled
+        enabled = {name for name, q in sim.qc_quantize_op_dict.items() if q.enabled}
+        # A top-level param's quantizer sits in the If branch reading it, its Q/DQ at top level
+        for graph, sim_graph in zip(
+            quantized, _iterate_graphs_recursive(sim.model.model.graph)
+        ):
+            defined = {
+                *(inp.name for inp in sim_graph.input),
+                *(init.name for init in sim_graph.initializer),
+                *(
+                    out
+                    for node in sim_graph.node
+                    if node.op_type != "QcQuantizeOp"
+                    for out in node.output
+                ),
             }
+            assert set(graph) >= enabled & defined
         if flag:
             assert any(quantized[1:])
 
