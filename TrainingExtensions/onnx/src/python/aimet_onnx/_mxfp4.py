@@ -16,7 +16,7 @@ from typing import Iterator
 import ml_dtypes
 import numpy as np
 
-from aimet_onnx._encoding import _MXFP4Encoding
+from aimet_onnx._encoding import _MXFP4Encoding, _NVFP4Encoding
 
 # Largest e2m1 magnitude is 6.0 = 1.5 * 2**_E2M1_EMAX
 _E2M1_MAX = 6.0
@@ -109,15 +109,16 @@ def snap_to_mxfp4(
 
 
 def _quantize_dequantize_fp4(
-    tensor: np.ndarray, encoding: _MXFP4Encoding
+    tensor: np.ndarray, encoding: _MXFP4Encoding | _NVFP4Encoding
 ) -> np.ndarray:
     """
-    Quantize-dequantize ``tensor`` with an existing blockwise FP4 encoding. Use
-    :meth:`_MXFP4Encoding.quantize_dequantize` instead of calling this directly.
+    Quantize-dequantize ``tensor`` with an existing blockwise FP4 encoding. MXFP4 and NVFP4
+    share this element math; only their block scales differ. Use the encoding's
+    ``quantize_dequantize`` method instead of calling this directly.
 
     Args:
         tensor: float16, bfloat16, float32, or float64 tensor
-        encoding: MXFP4 encoding with integer channel/block axes
+        encoding: MXFP4 or NVFP4 encoding with integer channel/block axes
 
     Returns:
         Quantize-dequantized tensor in the dtype of ``tensor``

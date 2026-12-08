@@ -2079,6 +2079,23 @@ class _NVFP4Encoding(FloatEncoding):
             "create an NVFP4 encoding from."
         )
 
+    def quantize_dequantize(self, tensor: np.ndarray) -> np.ndarray:
+        """
+        Quantize-dequantize ``tensor`` to NVFP4 with this encoding's block scales, as in
+        ``aimet_torch.quantization.float.encoding.FloatEncoding.quantize_dequantize``.
+
+        Args:
+            tensor: float16, bfloat16, float32, or float64 tensor whose shape matches
+                this encoding's scales. The encoding must have integer channel/block axes
+
+        Returns:
+            Quantize-dequantized tensor in the dtype of ``tensor``
+        """
+        # pylint: disable=import-outside-toplevel, cyclic-import
+        from aimet_onnx._mxfp4 import _quantize_dequantize_fp4
+
+        return _quantize_dequantize_fp4(tensor, self)
+
 
 # Largest float8e4m3fn magnitude. Larger values have no encoding but NaN.
 _FLOAT8E4M3FN_MAX = 448.0
