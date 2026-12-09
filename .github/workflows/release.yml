@@ -67,7 +67,7 @@ jobs:
       push_to_github: true
       push_docs: true
       run_weekly: false
-      run_genai: false
+      run_genai: true
     secrets:
       AIMET_BOT_PUB_GITHUB_TOKEN: ${{ secrets.AIMET_BOT_PUB_GITHUB_TOKEN }}
       PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}

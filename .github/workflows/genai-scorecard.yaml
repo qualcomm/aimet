@@ -3,9 +3,11 @@
 ################################################################################
 # Tests AIMET quantization techniques on GenAI models in both Torch and ONNX.
 #
-# Two testing modes:
-# 1. Regression: Run all regression tests
-# 2. Ad-hoc: Run a user-provided config file
+# Run modes (recorded as run_mode in each run's metadata):
+# - regression_nightly / regression_weekly: the nightly / weekly regression
+#   suite. The schedules and the release workflow run these.
+# - acceptance: the acceptance suite. Pushes to develop and PRs run this.
+# - ad_hoc: a user-provided config file.
 #
 # Torch and ONNX tests run independently — neither waits for the other's
 # runner or build to finish. This avoids idle GPU time when the cluster is
@@ -40,14 +42,16 @@ on:
         required: true
         type: choice
         options:
-          - regression
+          - regression_nightly
+          - regression_weekly
+          - acceptance
           - ad_hoc
-        default: 'regression'
-      cadence:
-        description: 'Override cadence (nightly|weekly|acceptance). Blank = auto from schedule/event.'
+        default: 'regression_nightly'
+      models:
+        description: "Regression only: 'all', or a comma-separated list of model names (the last part of model_id, any case), e.g. 'llama-3.2-1b-instruct, qwen3-1.7b'"
         required: false
         type: string
-        default: ''
+        default: 'all'
       ad_hoc_config_b64:
         description: 'Base64-encoded config (ad-hoc only). Generate via: cat config.yaml | base64 -w 0'
         required: false
@@ -71,20 +75,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 ################################################################################
-# Cadence resolution
-# - cadence input (if set)    → that value (overrides everything below)
-# - schedule cron '0 9 * * *' → nightly
-# - schedule cron '0 1 * * 6' → weekly
-# - push / workflow_dispatch  → acceptance
+# Run mode resolution
+# - workflow_dispatch         → the run_mode input
+# - schedule cron '0 9 * * *' → regression_nightly
+# - schedule cron '0 1 * * 6' → regression_weekly
+# - push / pull_request       → acceptance
 ################################################################################
 env:
-  CADENCE: >-
+  RUN_MODE: >-
     ${{
-      github.event.inputs.cadence != '' && github.event.inputs.cadence ||
-      github.event.schedule == '0 9 * * *' && 'nightly' ||
-      github.event.schedule == '0 1 * * 6' && 'weekly' ||
+      github.event_name == 'workflow_dispatch' && github.event.inputs.run_mode ||
+      github.event.schedule == '0 9 * * *' && 'regression_nightly' ||
+      github.event.schedule == '0 1 * * 6' && 'regression_weekly' ||
       'acceptance'
     }}
+  # Free text from the dispatch form; scripts read it through env only.
+  MODELS: ${{ github.event.inputs.models || 'all' }}
   # Used by the genai-test step below so the test venv's Python version
   # always matches the wheel build.
   VER_PYTHON: "3.12"
@@ -156,12 +162,13 @@ jobs:
         env:
           AD_HOC_CONFIG_B64: ${{ github.event.inputs.ad_hoc_config_b64 }}
         run: |
-          bash scripts/all/resolve_genai_config.sh torch "${{ env.CADENCE }}" \
-            "${AD_HOC_CONFIG_B64}"
+          bash scripts/all/resolve_genai_config.sh torch "$RUN_MODE" "$AD_HOC_CONFIG_B64"
       - uses: ./.github/actions/genai-test
         with:
           variant: torch
           config: ${{ steps.config.outputs.path }}
+          run-mode: ${{ env.RUN_MODE }}
+          models: ${{ env.MODELS }}
           wheel-artifacts: torch-gpu-linux-x86-wheel, onnx-gpu-linux-x86-wheel
           python-version: ${{ env.VER_PYTHON }}
           run-args: ${{ github.event.inputs.run_args }}
@@ -190,12 +197,13 @@ jobs:
         env:
           AD_HOC_CONFIG_B64: ${{ github.event.inputs.ad_hoc_config_b64 }}
         run: |
-          bash scripts/all/resolve_genai_config.sh onnx "${{ env.CADENCE }}" \
-            "${AD_HOC_CONFIG_B64}"
+          bash scripts/all/resolve_genai_config.sh onnx "$RUN_MODE" "$AD_HOC_CONFIG_B64"
       - uses: ./.github/actions/genai-test
         with:
           variant: onnx
           config: ${{ steps.config.outputs.path }}
+          run-mode: ${{ env.RUN_MODE }}
+          models: ${{ env.MODELS }}
           wheel-artifacts: onnx-gpu-linux-x86-wheel
           python-version: ${{ env.VER_PYTHON }}
           run-args: ${{ github.event.inputs.run_args }}

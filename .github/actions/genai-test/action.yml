@@ -41,6 +41,13 @@ inputs:
   config:
     description: 'Path to test config YAML file (caller resolves this before invoking the action)'
     required: true
+  run-mode:
+    description: 'regression_nightly, regression_weekly, acceptance or ad_hoc; recorded as run_mode in run_metadata.json'
+    required: true
+  models:
+    description: "'all', or a comma-separated list of model names to run (regression run modes only)"
+    required: false
+    default: 'all'
   run-args:
     description: 'Space-separated runner flags for the primary run; each must be in ONLINE_RUN_FLAGS (GenAILab/bench/runner.py)'
     required: false
@@ -64,6 +71,22 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Check run mode
+      shell: bash
+      env:
+        # Through env: models is free text from the dispatch form.
+        RUN_MODE: ${{ inputs.run-mode }}
+        MODELS: ${{ inputs.models }}
+      run: |
+        case "$RUN_MODE" in
+          regression_nightly|regression_weekly|acceptance|ad_hoc) ;;
+          *) echo "Error: unknown run mode '$RUN_MODE'."; exit 1 ;;
+        esac
+        if [[ "$RUN_MODE" != regression_* && "$(printf '%s' "$MODELS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" != "all" ]]; then
+          echo "Error: models only applies to the regression run modes, not $RUN_MODE."
+          exit 1
+        fi
+
     # -------------------------------------------------------------------
     # Setup
     # -------------------------------------------------------------------
@@ -106,17 +129,35 @@ runs:
     # -------------------------------------------------------------------
     # Run tests
     # -------------------------------------------------------------------
+    - name: Select models
+      id: select
+      shell: bash
+      env:
+        # Through env: models is free text from the dispatch form.
+        CONFIG: ${{ inputs.config }}
+        RUN_MODE: ${{ inputs.run-mode }}
+        MODELS: ${{ inputs.models }}
+      run: |
+        # The runner runs every document of the config it's given, so a
+        # regression run limited to some models gets a filtered copy.
+        CONFIG_PATH="$CONFIG"
+        if [[ "$RUN_MODE" == regression_* && "$(printf '%s' "$MODELS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" != "all" ]]; then
+          CONFIG_PATH="GenAILab/scorecard_config_selected.yaml"
+          .venv/bin/python scripts/all/filter_genai_config.py "$CONFIG" "$CONFIG_PATH" "$MODELS"
+        fi
+        echo "path=$CONFIG_PATH" >> "$GITHUB_OUTPUT"
+
     - name: Validate config
       shell: bash
       env:
-        INPUT_CONFIG: ${{ inputs.config }}
+        CONFIG_PATH: ${{ steps.select.outputs.path }}
       run: |
-        if [ ! -s "${INPUT_CONFIG}" ]; then
-          echo "Error: Config file '${INPUT_CONFIG}' does not exist or is empty."
+        if [ ! -s "${CONFIG_PATH}" ]; then
+          echo "Error: Config file '${CONFIG_PATH}' does not exist or is empty."
           exit 1
         fi
-        echo "Using config: ${INPUT_CONFIG}"
-        cat "${INPUT_CONFIG}"
+        echo "Using config: ${CONFIG_PATH}"
+        cat "${CONFIG_PATH}"
 
     - name: Resolve cache directories
       id: cache-dirs
@@ -157,12 +198,13 @@ runs:
         QT_QPA_PLATFORM: "offscreen"
         # Through env, never ${{ }} in the script: the input is free text.
         RUN_ARGS: ${{ inputs.run-args }}
+        RUN_MODE: ${{ inputs.run-mode }}
         REF_NAME: ${{ github.ref_name }}
         MODEL_CACHE_DIR: ${{ steps.cache-dirs.outputs.model }}
         RECIPE_CACHE_DIR: ${{ steps.cache-dirs.outputs.recipe }}
         INPUT_HUGGINGFACE_TOKEN: ${{ inputs.huggingface-token }}
         INPUT_VARIANT: ${{ inputs.variant }}
-        INPUT_CONFIG: ${{ inputs.config }}
+        CONFIG_PATH: ${{ steps.select.outputs.path }}
       run: |
         source .venv/bin/activate
         export PYTHONPATH=$PYTHONPATH:$(pwd)
@@ -181,9 +223,16 @@ runs:
         ):
             sys.exit(f"--clear-* cache flags are not allowed on protected branch {ref!r}")
         PY_EOF
+        if [[ "$RUN_MODE" == regression_* ]]; then
+          # Regression numbers are published (the regression board), so they
+          # must come from real runs: a recipe cache hit replays the cached
+          # run's timings. Only the recipe cache is turned off; the model cache
+          # stays on and shared.
+          EXTRA_ARGS+=(--no-recipe-cache)
+        fi
         hf auth login --token ${INPUT_HUGGINGFACE_TOKEN}
         python -m GenAILab --framework ${INPUT_VARIANT} \
-          --config "${INPUT_CONFIG}" \
+          --config "${CONFIG_PATH}" \
           --force-export \
           --model-cache-dir "$MODEL_CACHE_DIR" \
           --recipe-cache-dir "$RECIPE_CACHE_DIR" \
@@ -196,6 +245,7 @@ runs:
       if: inputs.variant == 'torch'
       shell: bash
       env:
+        RUN_MODE: ${{ inputs.run-mode }}
         GIT_CLONE_PROTECTION_ACTIVE: "false"
         GIT_TERMINAL_PROMPT: "0"
         MPLBACKEND: "Agg"
@@ -218,13 +268,19 @@ runs:
         echo "Created $OUT_FILE with ${#FILES[@]} documents."
         cat "$OUT_FILE"
 
+        SECONDARY_ARGS=()
+        if [[ "$RUN_MODE" == regression_* ]]; then
+          SECONDARY_ARGS+=(--no-recipe-cache)
+        fi
+
         . .venv/bin/activate
         export PYTHONPATH=$PYTHONPATH:$(pwd)
         python -m GenAILab --framework onnx \
           --config "$OUT_FILE" \
           --results-dir GenAILab/artifacts/secondary_results \
           --export-dir GenAILab/artifacts/secondary_exports \
-          --force-export
+          --force-export \
+          "${SECONDARY_ARGS[@]}"
 
     # -------------------------------------------------------------------
     # Metadata + upload
@@ -233,22 +289,31 @@ runs:
       if: always()
       shell: bash
       env:
-        RUN_MODE: ${{ github.event.inputs.run_mode || 'regression' }}
-        INPUT_VARIANT: ${{ inputs.variant }}
+        # Through env: models and branch names are free text.
+        RUN_ID: ${{ github.run_id }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        ACTOR: ${{ github.actor }}
+        TRIGGER: ${{ github.event_name }}
+        RUN_MODE: ${{ inputs.run-mode }}
+        MODELS: ${{ inputs.models }}
+        VARIANT: ${{ inputs.variant }}
+        BRANCH: ${{ github.ref_name }}
+        COMMIT_SHA: ${{ github.sha }}
       run: |
         mkdir -p GenAILab/artifacts/results
-        cat > GenAILab/artifacts/results/run_metadata.json << METADATA_EOF
-        {
-          "run_id": "${GITHUB_RUN_ID}",
-          "run_url": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}",
-          "actor": "${GITHUB_ACTOR}",
-          "trigger": "${GITHUB_EVENT_NAME}",
-          "run_mode": "${RUN_MODE}",
-          "variant": "${INPUT_VARIANT}",
-          "branch": "${GITHUB_REF_NAME}",
-          "commit_sha": "${GITHUB_SHA}"
-        }
-        METADATA_EOF
+        python3 - << 'PY_EOF'
+        import json, os
+
+        # Normalized like scripts/all/filter_genai_config.py reads it, so the
+        # regression board can require models == "all" exactly.
+        models = os.environ["MODELS"].strip().lower()
+        if models != "all":
+            models = ",".join(m.strip() for m in models.split(",") if m.strip())
+        keys = ("run_id", "run_url", "actor", "trigger", "run_mode", "variant", "branch", "commit_sha")
+        metadata = {key: os.environ[key.upper()] for key in keys} | {"models": models}
+        with open("GenAILab/artifacts/results/run_metadata.json", "w") as f:
+            json.dump(metadata, f, indent=2)
+        PY_EOF
         # Secondary ONNX eval metadata (variant corrected to onnx)
         if [ -d GenAILab/artifacts/secondary_results ]; then
           sed 's/"variant": "torch"/"variant": "onnx"/' \

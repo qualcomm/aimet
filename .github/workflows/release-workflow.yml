@@ -113,13 +113,17 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'genai-scorecard.yaml',
-              ref: context.ref,
-              inputs: { cadence: 'weekly' },
-            });
+            // Both regression suites run on the release, so every nightly and
+            // weekly config gets a release result to compare against.
+            for (const run_mode of ['regression_nightly', 'regression_weekly']) {
+              await github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'genai-scorecard.yaml',
+                ref: context.ref,
+                inputs: { run_mode, models: 'all' },
+              });
+            }
 
   release_aimet_onnx_to_pypi:
     if: inputs.push_to_pypi
