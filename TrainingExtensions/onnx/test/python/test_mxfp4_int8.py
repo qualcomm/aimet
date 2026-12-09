@@ -465,7 +465,8 @@ def test_to_onnx_qdq_mxfp4_int8_prequantized():
     np.testing.assert_array_equal(codes * scale, weight)
 
 
-def test_export_mxfp4_int8_encodings(tmp_path):
+@pytest.mark.parametrize("encoding_version", ["2.0.0", "2.1.0"])
+def test_export_mxfp4_int8_encodings(tmp_path, encoding_version):
     """
     When: an MXFP4-INT8 sim is exported
     Then: as in aimet-torch, the model routes the weight through an Identity alias. The
@@ -474,7 +475,7 @@ def test_export_mxfp4_int8_encodings(tmp_path):
     sim, mxfp4_encoding, weight = _mxfp4_int8_sim("gemm_transB")
     qtzr = sim.qc_quantize_op_dict["weight"]
 
-    sim.export(str(tmp_path), "model", encoding_version="2.0.0")
+    sim.export(str(tmp_path), "model", encoding_version=encoding_version)
 
     model = onnx.load(tmp_path / "model.onnx")
     onnx.checker.check_model(model)

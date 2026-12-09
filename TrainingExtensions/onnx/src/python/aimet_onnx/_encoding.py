@@ -93,7 +93,12 @@ class EncodingBase(ABC):
             else:
                 subcls = FloatEncoding
         else:
-            if "per_block_int_scale" in encoding_dict:
+            # LPBQ spells its quantized scale per_block_int_scale in 2.0.0, and nests it
+            # in y_scale in 2.1.0
+            if "per_block_int_scale" in encoding_dict or (
+                "int" in encoding_dict["output_dtype"]
+                and isinstance(encoding_dict.get("y_scale"), dict)
+            ):
                 subcls = LPBQEncoding
             elif "int" in encoding_dict["output_dtype"]:
                 subcls = AffineEncoding
@@ -398,12 +403,13 @@ class AffineEncoding(EncodingBase):
         if encoding_version == "1.0.0":
             return self._to_1_0_0()
 
-        if encoding_version == "2.0.0":
+        if encoding_version in ("2.0.0", "2.1.0"):
+            # 2.1.0 only differs from 2.0.0 for encodings with a quantized scale (LPBQ)
             return self._to_2_0_0()
 
         raise ValueError(
             f"Unsupported encoding version: {encoding_version}. "
-            "Supported versions are: 0.6.1, 1.0.0, 2.0.0."
+            "Supported versions are: 0.6.1, 1.0.0, 2.0.0, 2.1.0."
         )
 
     def _to_0_6_1(self) -> list[dict[str, Any]]:
@@ -979,10 +985,12 @@ class LPBQEncoding(AffineEncoding):
             return self._to_1_0_0()
         if encoding_version == "2.0.0":
             return self._to_2_0_0()
+        if encoding_version == "2.1.0":
+            return self._to_2_1_0()
 
         raise ValueError(
             f"Unsupported encoding version: {encoding_version}. "
-            "Supported versions are: 1.0.0, 2.0.0."
+            "Supported versions are: 1.0.0, 2.0.0, 2.1.0."
         )
 
     def _should_permute_to_1_0_0_blockwise_ordering(self) -> bool:
@@ -1034,6 +1042,29 @@ class LPBQEncoding(AffineEncoding):
             "per_block_int_scale": self.per_block_int_scale.astype(np.int64).tolist(),
             "axis": self.block_axis,
             "block_size": self.block_size,
+        }
+
+    def _to_2_1_0(self) -> dict[str, Any]:
+        """
+        2.1.0 nests the integer block scales in y_scale, dequantized by the per-channel
+        float scales along the channel axis, as aimet-torch exports LPBQ.
+        """
+        encoding = self._to_2_0_0()
+        if not isinstance(self.channel_axis, int):
+            raise RuntimeError(
+                f"{type(self).__name__} with channel_axis={self.channel_axis!r} cannot be "
+                f"exported to 2.1.0 encoding format; got\n{self}"
+            )
+
+        return {
+            "output_dtype": encoding["output_dtype"],
+            "y_scale": {
+                "x": encoding["per_block_int_scale"],
+                "x_scale": self.per_channel_float_scale.flatten().tolist(),
+                "axis": self.channel_axis,
+            },
+            "axis": encoding["axis"],
+            "block_size": encoding["block_size"],
         }
 
     @classmethod
@@ -1140,14 +1171,28 @@ class LPBQEncoding(AffineEncoding):
         default_channel_axis: int | None = None,
         default_block_axis: int | None = None,  # pylint: disable=unused-argument
     ) -> LPBQEncoding:
-        per_channel_float_scale = np.array(
-            encoding_dict["per_channel_float_scale"], dtype=np.float64
-        )
-        per_block_int_scale = np.array(
-            encoding_dict["per_block_int_scale"], dtype=np.int64
-        )
         block_size = encoding_dict["block_size"]
         channel_axis = "auto" if default_channel_axis is None else default_channel_axis
+
+        if isinstance(encoding_dict.get("y_scale"), dict):
+            # 2.1.0: integer block scales nested in y_scale, with flat per-channel scales
+            y_scale = encoding_dict["y_scale"]
+            per_block_int_scale = np.array(y_scale["x"], dtype=np.int64)
+            per_channel_float_scale = np.array(y_scale["x_scale"], dtype=np.float64)
+            channel_axis = y_scale.get("axis", channel_axis)
+
+            block_axis = encoding_dict["axis"] % per_block_int_scale.ndim
+            shape = list(per_block_int_scale.shape)
+            shape[block_axis] = 1
+            if per_channel_float_scale.size == math.prod(shape):
+                per_channel_float_scale = per_channel_float_scale.reshape(shape)
+        else:
+            per_channel_float_scale = np.array(
+                encoding_dict["per_channel_float_scale"], dtype=np.float64
+            )
+            per_block_int_scale = np.array(
+                encoding_dict["per_block_int_scale"], dtype=np.int64
+            )
 
         return LPBQEncoding(
             per_channel_float_scale=per_channel_float_scale,
@@ -1511,12 +1556,13 @@ class FloatEncoding(EncodingBase):
         if encoding_version == "1.0.0":
             return self._to_1_0_0()
 
-        if encoding_version == "2.0.0":
+        if encoding_version in ("2.0.0", "2.1.0"):
+            # 2.1.0 only differs from 2.0.0 for encodings with a quantized scale (NVFP4)
             return self._to_2_0_0()
 
         raise ValueError(
             f"Unsupported encoding version: {encoding_version}. "
-            "Supported versions are: 0.6.1, 1.0.0, 2.0.0"
+            "Supported versions are: 0.6.1, 1.0.0, 2.0.0, 2.1.0"
         )
 
     def _assert_legacy_representable(self, encoding_version: str):

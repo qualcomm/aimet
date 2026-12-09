@@ -176,13 +176,23 @@ def _compare_encodings(dst, src):
 
 def _encodings_by_name(encodings: dict, encoding_version: str) -> dict:
     """Flatten an exported encodings file into ``{tensor name: encoding}``."""
-    if encoding_version == "2.0.0":
+    if encoding_version in ("2.0.0", "2.1.0"):
         return {enc["name"]: enc for enc in encodings["encodings"]}
     return {
         enc["name"]: enc
         for section in ("param_encodings", "activation_encodings")
         for enc in encodings[section]
     }
+
+
+def _is_lpbq_2_x(encoding: dict) -> bool:
+    """
+    Whether a 2.x encoding is LPBQ: per_channel_float_scale in 2.0.0, a y_scale holding the
+    quantized block scales in 2.1.0.
+    """
+    return "per_channel_float_scale" in encoding or isinstance(
+        encoding.get("y_scale"), dict
+    )
 
 
 def _scales(encoding: dict, scale_key: str) -> np.ndarray:
@@ -1311,7 +1321,7 @@ class TestQuantSim:
                     if key not in ("scale", "offset"):
                         assert sim_enc[key] == enc[key]
 
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     def test_load_partial_encodings_to_sim(self, tmp_dir, encoding_version: str):
         model = single_residual_model().model
         sim = QuantizationSimModel(copy.deepcopy(model))
@@ -1701,7 +1711,7 @@ class TestQuantSim:
             export_int32_bias=False
         )
 
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     def test_load_encodings_assertion(self, tmp_dir, encoding_version: str):
         model = single_residual_model().model
 
@@ -1722,7 +1732,7 @@ class TestQuantSim:
                 sim, os.path.join(tmp_dir, "onnx_sim.encodings"), strict=False
             )
 
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     def test_load_encodings_with_missing_quantizer(
         self, tmp_dir, encoding_version: str
     ):
@@ -1755,14 +1765,14 @@ class TestQuantSim:
         with (
             pytest.raises(RuntimeError)
             if encoding_version
-            == "2.0.0"  # 2.0.0 does not support adding new quantizers
+            in ("2.0.0", "2.1.0")  # 2.x does not support adding new quantizers
             else contextlib.nullcontext()
         ):
             load_encodings_to_sim(
                 sim_2, os.path.join(tmp_dir, "onnx_sim.encodings"), strict=False
             )
 
-        if encoding_version == "2.0.0":
+        if encoding_version in ("2.0.0", "2.1.0"):
             return
 
         loaded_quantized_tensors = {
@@ -1776,7 +1786,7 @@ class TestQuantSim:
             assert np.all(tensor1 == tensor2)
 
     @pytest.mark.parametrize("strict", [False, True])
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     def test_load_encodings_strict_and_non_strict(
         self, strict: bool, encoding_version: str
     ):
@@ -1898,7 +1908,7 @@ class TestQuantSim:
                     atol=sim.qc_quantize_op_dict[output_name].get_encodings()[0].delta,
                 )  # Bit flip is possible from recomputing min/max during load
 
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     @pytest.mark.parametrize("target_sim_type", [aimet_onnx.int8, aimet_onnx.float16])
     def test_load_encodings_per_channel_matmul(
         self, tmp_dir, encoding_version: str, target_sim_type: qtype
@@ -1949,7 +1959,7 @@ class TestQuantSim:
             ),
         ],
     )
-    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
     @pytest.mark.parametrize("strict", [True, False])
     def test_load_per_block_and_lpbq_encodings(
         self,
@@ -2014,12 +2024,10 @@ class TestQuantSim:
             else:
                 assert encodings_1["encodings"]
                 if is_lpbq:
-                    assert any(
-                        "per_channel_float_scale" in e for e in encodings_1["encodings"]
-                    )
+                    assert any(_is_lpbq_2_x(e) for e in encodings_1["encodings"])
                 else:
                     assert any(
-                        "block_size" in e and "per_channel_float_scale" not in e
+                        "block_size" in e and not _is_lpbq_2_x(e)
                         for e in encodings_1["encodings"]
                     )
 
@@ -2047,7 +2055,7 @@ class TestQuantSim:
             ),
         ],
     )
-    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
     def test_load_per_block_and_lpbq_conv_transpose(
         self, swap_quantizer_func, is_lpbq: bool, encoding_version: str
     ):
@@ -2087,18 +2095,16 @@ class TestQuantSim:
             else:
                 assert encodings_1["encodings"]
                 if is_lpbq:
-                    assert any(
-                        "per_channel_float_scale" in e for e in encodings_1["encodings"]
-                    )
+                    assert any(_is_lpbq_2_x(e) for e in encodings_1["encodings"])
                 else:
                     assert any(
-                        "block_size" in e and "per_channel_float_scale" not in e
+                        "block_size" in e and not _is_lpbq_2_x(e)
                         for e in encodings_1["encodings"]
                     )
             assert np.allclose(out1, out2)
 
     @pytest.mark.parametrize("strict", [False, True])
-    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
     def test_mismatching_lpbq_settings(self, strict: bool, encoding_version: str):
         torch.manual_seed(0)
         np.random.seed(0)
@@ -3107,7 +3113,7 @@ class TestQuantSim:
         )
 
     @pytest.mark.cuda
-    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
     def test_export_with_bfloat16_inputs_and_outputs(self, tmp_dir, encoding_version):
         """
         Given: Calibrated sims of a bfloat16-I/O model and its float32 equivalent
@@ -3163,7 +3169,7 @@ class TestQuantSim:
         for name, fp32_enc in encodings["fp32"].items():
             bf16_enc = encodings["bf16"][name]
             assert bf16_enc.keys() == fp32_enc.keys(), name
-            scale_key = "y_scale" if encoding_version == "2.0.0" else "scale"
+            scale_key = "y_scale" if encoding_version in ("2.0.0", "2.1.0") else "scale"
             np.testing.assert_allclose(
                 _scales(bf16_enc, scale_key),
                 _scales(fp32_enc, scale_key),
@@ -3524,7 +3530,7 @@ class TestQuantSim:
         assert activation_encodings["add_input2"]
         assert activation_encodings["mul_input2"]
 
-    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
     def test_load_float16_encodings(self, tmp_dir, encoding_version: str):
         model = models_for_tests.weight_matmul_model(10, 10)
         sim = QuantizationSimModel(
@@ -3759,7 +3765,7 @@ class TestQuantSim:
             ),
         ),
     )
-    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+    @pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
     def test_bq_lpbq_export_import(self, tmp_dir, lpbq, model, encoding_version: str):
         """
         When: Import BQ/LPBQ weights for linear layer in 1.0.0 format
@@ -8257,7 +8263,7 @@ def _set_float16(sim, names):
         qtzr.enabled = True
 
 
-@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
 @pytest.mark.parametrize(
     "param_dtype, activation_dtype, config_file",
     [
@@ -8296,7 +8302,7 @@ def test_encodings_to_onnx_qdq(
     encodings = _export_encodings(sim, tmp_dir, encoding_version)
 
     # export() enables int32 bias encodings for 2.0.0, so the golden must match
-    export_int32_bias = encoding_version == "2.0.0"
+    export_int32_bias = encoding_version in ("2.0.0", "2.1.0")
     expected = sim.to_onnx_qdq(export_int32_bias=export_int32_bias)
 
     qdq_model = encodings_to_onnx_qdq(model, encodings)
@@ -8374,7 +8380,7 @@ def test_encodings_to_onnx_qdq_prequantize_halfway_constants(dtype, zero_point):
             )
 
 
-@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
 def test_encodings_to_onnx_qdq_round_trip(tmp_dir, encoding_version):
     """
     Given: A model and its encodings
@@ -8392,7 +8398,7 @@ def test_encodings_to_onnx_qdq_round_trip(tmp_dir, encoding_version):
     # either exporter -- sim.to_onnx_qdq(export_int32_bias=True) does not round-trip them
     # either -- so they cannot be read back out of the graph.
     int32_names = set()
-    if encoding_version == "2.0.0":
+    if encoding_version in ("2.0.0", "2.1.0"):
         expected_names = {e["name"] for e in encodings["encodings"]}
         int32_names = {
             e["name"]
@@ -8696,10 +8702,7 @@ def test_encodings_to_onnx_qdq_missing_section(tmp_dir, encoding_version):
     model = single_residual_model(opset_version=21)
     sim = QuantizationSimModel(model, config_file="htp_v81")
     sim.compute_encodings([{"input": np.random.randn(1, 3, 32, 32).astype(np.float32)}])
-    # aimet-onnx cannot export 2.1.0; it shares 2.0.0's layout, so relabel.
-    export_version = "2.0.0" if encoding_version == "2.1.0" else encoding_version
-    exported = _export_encodings(sim, tmp_dir, export_version)
-    exported["version"] = encoding_version
+    exported = _export_encodings(sim, tmp_dir, encoding_version)
 
     for section in _ENCODING_SECTIONS[encoding_version]:
         encodings = {k: v for k, v in exported.items() if k != section}
@@ -8721,10 +8724,7 @@ def test_encodings_to_onnx_qdq_wrong_section_type(tmp_dir, encoding_version):
     model = single_residual_model(opset_version=21)
     sim = QuantizationSimModel(model, config_file="htp_v81")
     sim.compute_encodings([{"input": np.random.randn(1, 3, 32, 32).astype(np.float32)}])
-    # aimet-onnx cannot export 2.1.0; it shares 2.0.0's layout, so relabel.
-    export_version = "2.0.0" if encoding_version == "2.1.0" else encoding_version
-    exported = _export_encodings(sim, tmp_dir, export_version)
-    exported["version"] = encoding_version
+    exported = _export_encodings(sim, tmp_dir, encoding_version)
 
     for section, expected_type in _ENCODING_SECTIONS[encoding_version].items():
         # Swap in the type the *other* layout uses for this section.
@@ -8739,7 +8739,7 @@ def test_encodings_to_onnx_qdq_wrong_section_type(tmp_dir, encoding_version):
     "param_type, activation_type",
     [("int8", "int8"), ("int4", "int16"), ("float16", "float16")],
 )
-@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0", "2.1.0"])
 def test_encodings_to_onnx_qdq_validation_accepts_real_exports(
     tmp_dir, encoding_version, param_type, activation_type
 ):
@@ -8764,7 +8764,7 @@ def test_encodings_to_onnx_qdq_validation_accepts_real_exports(
     _validate_encodings(encodings, encoding_version)
 
 
-@pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0"])
+@pytest.mark.parametrize("encoding_version", ["1.0.0", "2.0.0", "2.1.0"])
 def test_encodings_to_onnx_qdq_validation_accepts_lpbq(tmp_dir, encoding_version):
     """
     Given: An LPBQ export, which carries per_channel_float_scale / per_block_int_scale rather
@@ -8781,6 +8781,61 @@ def test_encodings_to_onnx_qdq_validation_accepts_lpbq(tmp_dir, encoding_version
     encodings = _export_encodings(sim, tmp_dir, encoding_version)
 
     _validate_encodings(encodings, encoding_version)
+
+
+def test_encodings_to_onnx_qdq_lpbq_2_1_0(tmp_dir):
+    """
+    Given: An LPBQ sim exported in 2.1.0, whose LPBQ encodings nest their integer block
+           scales in y_scale
+    When: Converted to QDQ
+    Then: It gives the same Q/DQ grids as the 2.0.0 export
+    """
+    np.random.seed(0)
+    torch.manual_seed(0)
+    model = single_residual_model(opset_version=21)
+    sim = QuantizationSimModel(model, config_file="htp_v81")
+    # QDQ export only supports LPBQ on weights with two non-singleton dimensions
+    set_lpbq_for_params(sim, op_types=["Gemm"], bitwidth=4, block_size=4)
+    sim.compute_encodings([{"input": np.random.randn(1, 3, 32, 32).astype(np.float32)}])
+
+    encodings_2_1_0 = _export_encodings(sim, tmp_dir, "2.1.0")
+    assert any(isinstance(e["y_scale"], dict) for e in encodings_2_1_0["encodings"])
+    assert not any("per_block_int_scale" in e for e in encodings_2_1_0["encodings"])
+    encodings_2_0_0 = _export_encodings(sim, tmp_dir, "2.0.0")
+
+    assert _qdq_signature(encodings_to_onnx_qdq(model, encodings_2_1_0)) == (
+        _qdq_signature(encodings_to_onnx_qdq(model, encodings_2_0_0))
+    )
+
+
+@pytest.mark.parametrize(
+    "field, bad_value",
+    [("x_scale", 0.0), ("x_scale", -1.0), ("x_scale", float("nan")), ("x", "a")],
+)
+def test_encodings_to_onnx_qdq_lpbq_2_1_0_invalid_nested_scale(
+    tmp_dir, field, bad_value
+):
+    """
+    Given: A 2.1.0 LPBQ export whose nested y_scale holds a non-positive or non-finite float
+           scale (x_scale) or a non-numeric quantized scale (x)
+    When: Converted to QDQ
+    Then: It raises, naming the nested field
+    """
+    np.random.seed(0)
+    torch.manual_seed(0)
+    model = single_residual_model(opset_version=21)
+    sim = QuantizationSimModel(model, config_file="htp_v81")
+    set_lpbq_for_params(sim, op_types=["Gemm"], bitwidth=4, block_size=4)
+    sim.compute_encodings([{"input": np.random.randn(1, 3, 32, 32).astype(np.float32)}])
+    encodings = _export_encodings(sim, tmp_dir, "2.1.0")
+
+    entry = next(e for e in encodings["encodings"] if isinstance(e["y_scale"], dict))
+    values = np.array(entry["y_scale"][field], dtype=object)
+    values.flat[0] = bad_value
+    entry["y_scale"][field] = values.tolist()
+
+    with pytest.raises(ValueError, match=f"y_scale.{field}"):
+        encodings_to_onnx_qdq(model, encodings)
 
 
 def test_encodings_to_onnx_qdq_mixed_version_entry(tmp_dir):

@@ -1981,10 +1981,10 @@ class QuantizationSimModel:
         return identities
 
     def _add_mxfp4_encodings(
-        self, model: onnx_ir.Model, encodings: List[dict]
+        self, model: onnx_ir.Model, encodings: List[dict], encoding_version: str
     ) -> List[dict]:
         """
-        Add the MXFP4 stage of MXFP4-INT8 params to 2.0.0 ``encodings`` and ``model``.
+        Add the MXFP4 stage of MXFP4-INT8 params to 2.x ``encodings`` and ``model``.
 
         Each MXFP4-INT8 param gets an alias (see :meth:`_insert_mxfp4_aliases`). The param
         carries its MXFP4 encoding and the alias carries its INT8 encoding::
@@ -1992,7 +1992,8 @@ class QuantizationSimModel:
             param [float4e2m1] -> Identity -> <param>_mxfp4 [int8] -> (consumers)
 
         :param model: Model without AIMET quantizers. Aliases are inserted in place
-        :param encodings: 2.0.0 encodings, with each param's INT8 encoding under its name
+        :param encodings: 2.x encodings, with each param's INT8 encoding under its name
+        :param encoding_version: Version of ``encodings``, 2.0.0 or later
         :return: Encodings with the MXFP4 stage added
         """
         identities = self._insert_mxfp4_aliases(model, self._mxfp4_int8_param_names())
@@ -2007,7 +2008,7 @@ class QuantizationSimModel:
             for enc in encodings
         ]
         encodings.extend(
-            {"name": name, **encoding.to_qnn_encoding_dict("2.0.0")}
+            {"name": name, **encoding.to_qnn_encoding_dict(encoding_version)}
             for name, encoding in self._fp4_param_encodings.items()
         )
         return encodings
@@ -2060,7 +2061,9 @@ class QuantizationSimModel:
             if self._fp4_param_encodings:
                 # Done after force_activation_as, so the INT8 weight encodings stay signed
                 ir_utils.remove_aimet_quantizers(model)
-                encodings = self._add_mxfp4_encodings(model, encodings)
+                encodings = self._add_mxfp4_encodings(
+                    model, encodings, encoding_version
+                )
 
             if self._export_data_movement_op_output_quantizers:
                 ir_utils.remove_aimet_quantizers(model)
@@ -2844,7 +2847,7 @@ class QuantizationSimModel:
             Supported versions are: {sorted(quantsim.VALID_ENCODING_VERSIONS)}
         force_activation_as (str, optional):
             Force representing quantized activations as signed or unsigned integers.
-            This argument is only applicable for encoding version 2.0.0.
+            This argument is only applicable for encoding versions 2.0.0 and 2.1.0.
             For versions 0.6.1 and 1.0.0, this argument is ignored. (default: `"unsigned"`)
 
     Example:
@@ -2947,8 +2950,8 @@ class QuantizationSimModel:
 
             if encoding_version in ("0.6.1", "1.0.0"):
                 param_encodings = encodings["param_encodings"]
-            elif encoding_version == "2.0.0":
-                # For version 2.0.0, filter only parameter encodings
+            elif encoding_version in ("2.0.0", "2.1.0"):
+                # For version 2.x, filter only parameter encodings
                 param_names_set = set(self.param_names)
                 param_encodings = [
                     enc
@@ -4872,6 +4875,34 @@ def _integer_dtype_range(dtype: str) -> Optional[Tuple[int, int]]:
     return -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
 
 
+def _validate_scale_values(name: str, field: str, value: Any, must_be_positive: bool):
+    """
+    Check that a scale field holds numbers, and positive finite ones if ``must_be_positive``.
+
+    :param name: The tensor the entry belongs to, for the error message
+    :param field: The field holding ``value``, for the error message
+    :param value: A scalar or (nested) list of scalars
+    :param must_be_positive: False for quantized integer scales
+    :raises ValueError: If a value is missing, empty, non-numeric, or not a valid scale
+    """
+    flat = value if isinstance(value, (list, tuple)) else [value]
+    if value is None or not len(flat):
+        raise ValueError(f"Encoding for '{name}' has an empty '{field}'.")
+    # A non-positive or non-finite scale gives a degenerate or NaN grid, which ONNX
+    # runs without complaint.
+    for scalar in np.asarray(value, dtype=object).reshape(-1):
+        if not isinstance(scalar, (int, float)) or isinstance(scalar, bool):
+            raise ValueError(
+                f"Encoding for '{name}' has a non-numeric value in '{field}': "
+                f"{scalar!r}."
+            )
+        if must_be_positive and (not np.isfinite(scalar) or scalar <= 0):
+            raise ValueError(
+                f"Encoding for '{name}' has a non-positive or non-finite "
+                f"'{field}' ({scalar}). Scales must be finite and > 0."
+            )
+
+
 def _validate_zero_point(element: dict, name: str, dtype: str, encoding_version: str):
     """
     Check that zero points fit the quantized dtype.
@@ -5041,24 +5072,18 @@ def _validate_encoding_entry(entry: Any, name: str, encoding_version: str):
 
             for field in scales:
                 value = element[field]
-                flat = value if isinstance(value, (list, tuple)) else [value]
-                if not len(flat):
-                    raise ValueError(f"Encoding for '{name}' has an empty '{field}'.")
-                # A non-positive or non-finite scale gives a degenerate or NaN grid, which ONNX
-                # runs without complaint.
-                for scalar in np.asarray(value, dtype=object).reshape(-1):
-                    if not isinstance(scalar, (int, float)) or isinstance(scalar, bool):
-                        raise ValueError(
-                            f"Encoding for '{name}' has a non-numeric value in '{field}': "
-                            f"{scalar!r}."
-                        )
-                    if field != "per_block_int_scale" and (
-                        not np.isfinite(scalar) or scalar <= 0
-                    ):
-                        raise ValueError(
-                            f"Encoding for '{name}' has a non-positive or non-finite "
-                            f"'{field}' ({scalar}). Scales must be finite and > 0."
-                        )
+                if isinstance(value, dict) and encoding_version == "2.1.0":
+                    # 2.1.0 nests a quantized scale (e.g. LPBQ's integer block scales) in
+                    # y_scale, dequantized by a float x_scale
+                    parts = [
+                        (f"{field}.x", value.get("x"), False),
+                        (f"{field}.x_scale", value.get("x_scale"), True),
+                    ]
+                else:
+                    parts = [(field, value, field != "per_block_int_scale")]
+
+                for label, part, must_be_positive in parts:
+                    _validate_scale_values(name, label, part, must_be_positive)
 
             _validate_zero_point(element, name, dtype, encoding_version)
 
@@ -5693,12 +5718,12 @@ def load_encodings_to_sim(
         }
 
     # Delegate first, as the excess encodings may name tensors the ConnectedGraph doesn't know
-    if encoding_version == "2.0.0":
+    if encoding_version in ("2.0.0", "2.1.0"):
         _remove_delegatable_excess_encodings(quant_sim_model, all_encodings)
 
     _validate_encodings_to_load(quant_sim_model, all_encodings.keys())
 
-    if encoding_version == "2.0.0":
+    if encoding_version in ("2.0.0", "2.1.0"):
         param_names = set(quant_sim_model.param_names)
         for name, qtzr in all_quantizers.items():
             if name in all_encodings and name not in param_names:

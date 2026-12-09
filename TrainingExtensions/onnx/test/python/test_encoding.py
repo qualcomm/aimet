@@ -896,3 +896,79 @@ def test_nvfp4_encoding_cannot_load_to_quantizer():
 
     with pytest.raises(NotImplementedError):
         _NVFP4Encoding.from_quantizer(qtzr)
+
+
+@pytest.mark.parametrize(
+    "shape, channel_axis, block_axis",
+    [((10, 4), 0, 1), ((4, 10), 1, 0), ((10, 4, 1, 1), 0, 1)],
+    ids=["gemm", "matmul", "conv"],
+)
+def test_lpbq_encoding_2_1_0_round_trip(shape, channel_axis, block_axis):
+    """
+    2.1.0 nests LPBQ's integer block scales in y_scale, dequantized by the flat
+    per-channel float scales along the channel axis, as aimet-torch exports LPBQ.
+    """
+    rng = np.random.default_rng(0)
+    per_block_int_scale = rng.integers(1, 16, shape)
+    per_channel_shape = list(shape)
+    per_channel_shape[block_axis] = 1
+    per_channel_float_scale = rng.uniform(0.01, 0.1, per_channel_shape)
+    e = LPBQEncoding(
+        per_channel_float_scale=per_channel_float_scale,
+        per_block_int_scale=per_block_int_scale,
+        dtype="int4",
+        channel_axis=channel_axis,
+        block_axis=block_axis,
+        block_size=32,
+    )
+
+    d = e.to_qnn_encoding_dict("2.1.0")
+    assert d == {
+        "output_dtype": "int4",
+        "y_scale": {
+            "x": per_block_int_scale.tolist(),
+            "x_scale": per_channel_float_scale.flatten().tolist(),
+            "axis": channel_axis,
+        },
+        "axis": block_axis,
+        "block_size": 32,
+    }
+
+    loaded = EncodingBase.from_qnn_encoding_dict(d)
+    assert type(loaded) is LPBQEncoding
+    assert loaded.to_qnn_encoding_dict("2.0.0") == e.to_qnn_encoding_dict("2.0.0")
+    assert loaded.channel_axis == channel_axis
+
+
+def test_lpbq_encoding_2_1_0_requires_channel_axis():
+    e = LPBQEncoding(
+        per_channel_float_scale=np.full((3, 1, 1), 0.1),
+        per_block_int_scale=np.ones((3, 2, 1), dtype=np.int64),
+        dtype="int4",
+        channel_axis="auto",
+        block_axis=1,
+        block_size=32,
+    )
+    with pytest.raises(RuntimeError, match="2.1.0"):
+        e.to_qnn_encoding_dict("2.1.0")
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        AffineEncoding(
+            scale=np.array([0.5, 0.25]),
+            offset=np.zeros(2),
+            dtype="int8",
+            channel_axis=0,
+        ),
+        FloatEncoding(4, 3, True, False, scale=np.array(0.5)),
+        _MXFP4Encoding(np.ones((2, 2)), channel_axis=0, block_axis=1, block_size=32),
+        _float16,
+    ],
+    ids=["affine", "fp8", "mxfp4", "float16"],
+)
+def test_2_1_0_encoding_is_2_0_0_without_quantized_scale(encoding):
+    assert encoding.to_qnn_encoding_dict("2.1.0") == encoding.to_qnn_encoding_dict(
+        "2.0.0"
+    )
