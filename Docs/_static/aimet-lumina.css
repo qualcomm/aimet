@@ -577,10 +577,14 @@ html[data-theme="dark"] {
  * and the matching sidebar icon. */
 
 body { --aimet-section: var(--aimet-blue); --aimet-section-text: var(--aimet-blue-text); }
-body[data-aimet-section="tutorials"] { --aimet-section: var(--aimet-teal); --aimet-section-text: var(--aimet-teal); }
+body[data-aimet-section="guide"] { --aimet-section: var(--aimet-teal); --aimet-section-text: var(--aimet-teal); }
+body[data-aimet-section="genai"] { --aimet-section: var(--aimet-amber); --aimet-section-text: var(--aimet-amber); }
+body[data-aimet-section="examples"] { --aimet-section: var(--aimet-torch); --aimet-section-text: var(--aimet-torch); }
 body[data-aimet-section="techniques"] { --aimet-section: var(--aimet-violet); --aimet-section-text: var(--aimet-violet); }
-body[data-aimet-section="ptq"] { --aimet-section: var(--aimet-amber); --aimet-section-text: var(--aimet-amber); }
 body[data-aimet-section="api"] { --aimet-section: var(--aimet-blue); --aimet-section-text: var(--aimet-blue-text); }
+body[data-aimet-section="specs"] { --aimet-section: var(--aimet-teal); --aimet-section-text: var(--aimet-teal); }
+body[data-aimet-section="release"] { --aimet-section: var(--aimet-violet); --aimet-section-text: var(--aimet-violet); }
+body[data-aimet-section="glossary"] { --aimet-section: var(--aimet-teal); --aimet-section-text: var(--aimet-teal); }
 
 body[data-aimet-section] .lumina-article .body > section:first-of-type > h1:first-of-type::before {
     display: block;
@@ -592,11 +596,13 @@ body[data-aimet-section] .lumina-article .body > section:first-of-type > h1:firs
     letter-spacing: 0.08em;
     text-transform: uppercase;
 }
-body[data-aimet-section="overview"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Overview"; }
-body[data-aimet-section="tutorials"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Tutorials"; }
-body[data-aimet-section="techniques"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Techniques"; }
-body[data-aimet-section="ptq"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "PTQ Techniques"; }
-body[data-aimet-section="api"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "API Reference"; }
+body[data-aimet-section="overview"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Get started"; }
+body[data-aimet-section="guide"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Guide: Non-GenAI models"; }
+body[data-aimet-section="genai"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Guide: GenAI models"; }
+body[data-aimet-section="examples"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Examples"; }
+body[data-aimet-section="techniques"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Techniques reference"; }
+body[data-aimet-section="api"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "API reference"; }
+body[data-aimet-section="specs"] .lumina-article .body > section:first-of-type > h1:first-of-type::before { content: "Specifications"; }
 
 /* Title rule: a short bar in the section color under every page title
  * (not the landing page, whose hero headline has its own treatment). */
@@ -626,12 +632,31 @@ body[data-aimet-section="api"] .lumina-article .body > section:first-of-type > h
     background: color-mix(in srgb, var(--aimet-section) 70%, transparent);
 }
 
-/* Sidebar: each top-level section's icon wears its color. */
-.lumina-sidebar-nav > ul > li > a[href$="tutorials/index.html"] .lumina-sidebar-icon { color: var(--aimet-teal); }
-.lumina-sidebar-nav > ul > li > a[href$="techniques/index.html"]:not([href$="ptq_techniques/index.html"]) .lumina-sidebar-icon { color: var(--aimet-violet); }
-.lumina-sidebar-nav > ul > li > a[href$="ptq_techniques/index.html"] .lumina-sidebar-icon { color: var(--aimet-amber); }
-.lumina-sidebar-nav > ul > li > a[href$="apiref/index.html"] .lumina-sidebar-icon { color: var(--aimet-blue-text); }
-.lumina-sidebar-nav > ul > li > a[href$="overview/index.html"] .lumina-sidebar-icon { color: var(--aimet-blue-text); }
+/* Sidebar: each top-level section's icon wears its color.
+ * Links are relative ("guide/index.html" from the root, "../../guide/index.html" deeper), so match
+ * the whole path or a "/"-prefixed suffix; a bare suffix would let "guide/index.html" also match
+ * "genai_guide/index.html". The current section's own link is "index.html" or "../index.html",
+ * which can't be matched by target, so it takes the color from body[data-aimet-section]. */
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="get_started/index.html"], [href$="/get_started/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="overview"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-blue-text); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="guide/index.html"], [href$="/guide/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="guide"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-teal); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="genai_guide/index.html"], [href$="/genai_guide/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="genai"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-amber); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="examples/index.html"], [href$="/examples/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="examples"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-torch); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="techniques/index.html"], [href$="/techniques/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="techniques"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-violet); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="apiref/index.html"], [href$="/apiref/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="api"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-blue-text); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="specs/index.html"], [href$="/specs/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="specs"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-teal); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="release_notes.html"], [href$="/release_notes.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="release"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-violet); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="glossary.html"], [href$="/glossary.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="glossary"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-teal); }
+.lumina-sidebar-nav li.toctree-l1 > a:is([href="external/index.html"], [href$="/external/index.html"]) .lumina-sidebar-icon,
+body[data-aimet-section="external"] .lumina-sidebar-nav li.toctree-l1.current > a .lumina-sidebar-icon { color: var(--aimet-blue-text); }
 
 /* -- Framework tabs: ONNX blue, PyTorch orange -- */
 
@@ -737,12 +762,13 @@ html[data-theme="dark"] { --lumina-adm-tip: #2dd4bf; }
 
 /* Each card's tag takes the color of the doc section it links to, matching the
  * section colors above (body[data-aimet-section]). Keyed off the card's link target,
- * so card order in index.rst doesn't matter. Cards outside a colored section
- * (Release Notes, Glossary) keep the neutral tag. */
-.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="overview/"]) { --aimet-tag: var(--aimet-blue-text); }
-.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="tutorials/"]) { --aimet-tag: var(--aimet-teal); }
+ * so card order in index.rst doesn't matter. */
+.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="get_started/"]) { --aimet-tag: var(--aimet-blue-text); }
+.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="guide/"]) { --aimet-tag: var(--aimet-teal); }
+.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="genai_guide/"]) { --aimet-tag: var(--aimet-amber); }
+.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="examples/"]) { --aimet-tag: var(--aimet-torch); }
+.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="release_notes"]) { --aimet-tag: var(--aimet-violet); }
 .lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="techniques/"]) { --aimet-tag: var(--aimet-violet); }
-.lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="ptq_techniques/"]) { --aimet-tag: var(--aimet-amber); }
 .lumina-landing-content .aimet-cards .sd-col:has(a.sd-stretched-link[href^="apiref/"]) { --aimet-tag: var(--aimet-blue-text); }
 
 
@@ -787,4 +813,73 @@ html[data-theme="dark"] {
     --aimet-hw-text: var(--lumina-text-muted);
     --aimet-hw-screen: #3555df;
     --aimet-hw-ring: #55639a;
+}
+
+/* Non-GenAI guide diagrams (images/guide/*.svg). Light keeps the original artwork colors; dark keeps each
+ * hue but darkens the pastel fills, so the text on them switches to light ink. */
+html:root,
+html[data-theme="light"] {
+    --aimet-gd-ink: var(--lumina-text);
+    --aimet-gd-fill-ink: #000000;      /* text on the pastel fills */
+    --aimet-gd-arrow: #020b3f;
+    --aimet-gd-blue: #2a2aea;          /* brand boxes, panel borders, notes */
+    --aimet-gd-violet: #5700eb;        /* export box, Lite MP frame and arrows */
+    --aimet-gd-violet-text: #833aff;   /* "Using aimet-onnx" */
+    --aimet-gd-plum: #69207a;          /* AIMET-ONNX box */
+    --aimet-gd-lavender: #cdb0ff;
+    --aimet-gd-periwinkle: #93a3fc;
+    --aimet-gd-slate: #909ab8;
+    --aimet-gd-gray: #d9d9d9;
+    --aimet-gd-group: #d1d7e2;         /* box that groups other boxes */
+    --aimet-gd-panel: #eff1f5;         /* aimet-onnx / aimet-torch panels */
+    --aimet-gd-card: #ffffff;
+    --aimet-gd-tile-edge: #020b3f;     /* black ONNX / PyTorch logo tiles */
+    --aimet-gd-good: #1b5238;
+    --aimet-gd-warn: #c00000;
+    --aimet-gd-step: #0070c0;
+    --aimet-gd-dot-1: #ff5e1f;         /* precision dots, best performance ... */
+    --aimet-gd-dot-2: #ff9300;
+    --aimet-gd-dot-3: #7b682e;
+    --aimet-gd-dot-4: #92d050;
+    --aimet-gd-dot-5: #1b5238;
+    --aimet-gd-dot-6: #008f00;         /* ... to best accuracy */
+    --aimet-gd-flow-box: #d8d8d8;      /* troubleshooting flowchart */
+    --aimet-gd-flow-start: #bfdce6;
+    --aimet-gd-flow-fix: #e8bd98;
+    --aimet-gd-flow-end: #c7d5a5;
+    --aimet-gd-flow-panel: #f2f2f2;
+    --aimet-gd-flow-edge: #939393;
+}
+
+html[data-theme="dark"] {
+    --aimet-gd-ink: var(--lumina-text);
+    --aimet-gd-fill-ink: #e6e8ef;
+    --aimet-gd-arrow: #aeb6d0;
+    --aimet-gd-blue: #4a4af0;
+    --aimet-gd-violet: #7c3aed;
+    --aimet-gd-violet-text: #a78bfa;
+    --aimet-gd-plum: #86339b;
+    --aimet-gd-lavender: #4b3a7a;
+    --aimet-gd-periwinkle: #3b4bb0;
+    --aimet-gd-slate: #4b5577;
+    --aimet-gd-gray: #3a3f4b;
+    --aimet-gd-group: #2a3145;
+    --aimet-gd-panel: #1a1e2b;
+    --aimet-gd-card: var(--lumina-bg);
+    --aimet-gd-tile-edge: #4b5577;
+    --aimet-gd-good: #4ade80;
+    --aimet-gd-warn: #f87171;
+    --aimet-gd-step: #60a5fa;
+    --aimet-gd-dot-1: #ff6a30;
+    --aimet-gd-dot-2: #ffa020;
+    --aimet-gd-dot-3: #a8914a;
+    --aimet-gd-dot-4: #9ad85c;
+    --aimet-gd-dot-5: #2f8a5f;
+    --aimet-gd-dot-6: #22b322;
+    --aimet-gd-flow-box: #3a3f4b;
+    --aimet-gd-flow-start: #24465a;
+    --aimet-gd-flow-fix: #6b4530;
+    --aimet-gd-flow-end: #3e4a2a;
+    --aimet-gd-flow-panel: #1a1e2b;
+    --aimet-gd-flow-edge: #6b7280;
 }

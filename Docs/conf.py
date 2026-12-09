@@ -58,11 +58,16 @@ def _add_landing_script(app, pagename, templatename, context, doctree):
 # <body data-aimet-section="..."> so _static/aimet-lumina.css can color its eyebrow
 # label and title rule by section. Pages outside these prefixes get no section color.
 _AIMET_SECTIONS = {
-    'overview': 'overview',
-    'tutorials': 'tutorials',
+    'get_started': 'overview',
+    'guide': 'guide',
+    'genai_guide': 'genai',
+    'examples': 'examples',
     'techniques': 'techniques',
-    'ptq_techniques': 'ptq',
     'apiref': 'api',
+    'specs': 'specs',
+    'release_notes': 'release',
+    'glossary': 'glossary',
+    'external': 'external',
 }
 
 

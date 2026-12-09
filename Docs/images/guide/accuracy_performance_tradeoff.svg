@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="aimet-gd" viewBox="20 14 970 172" role="img" aria-labelledby="gd-tradeoff-title gd-tradeoff-desc" data-lumina-zoom="">
+  <title id="gd-tradeoff-title">Accuracy and performance trade-off</title>
+  <desc id="gd-tradeoff-desc">Precisions from best performance to best accuracy: W8A8, W8A16, W16A16, and float.</desc>
+  <!--
+    Traced from the original PNG diagram of the same name; edit this file directly. Inlined into the page
+    (`.. raw:: html` with `:file:`) so the colors read the aimet-gd color tokens in _static/aimet-lumina.css and
+    follow the light/dark toggle. The fallback values are the light palette, used when the file is opened on its
+    own. Selectors are scoped to .aimet-gd and ids are prefixed (gd-tradeoff-) because an inline SVG shares the page's CSS
+    and ids; several of these diagrams can be on one page, and their identical style blocks don't conflict.
+  -->
+  <style>
+    .aimet-gd { width: 100%; height: auto; display: block; margin-block: 1.75rem;
+      font-family: var(--lumina-font-sans, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif); }
+    .aimet-gd.gd-narrow { max-width: 34rem; margin-inline: auto; }
+    .aimet-gd text { fill: var(--aimet-gd-ink, #1e2230); }
+    .aimet-gd .gd-arrow { stroke: var(--aimet-gd-arrow, #020b3f); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-arrow-v { stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-head { fill: var(--aimet-gd-arrow, #020b3f); }
+    .aimet-gd .gd-head-v { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-white { fill: #ffffff; }
+    .aimet-gd .gd-on-fill { fill: var(--aimet-gd-fill-ink, #000000); }
+    .aimet-gd .gd-mono { font-family: var(--lumina-font-mono, ui-monospace, Menlo, Consolas, monospace); }
+    .aimet-gd .gd-bold { font-weight: 700; }
+    .aimet-gd .gd-t-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-t-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-t-violet-text { fill: var(--aimet-gd-violet-text, #833aff); }
+    .aimet-gd .gd-t-good { fill: var(--aimet-gd-good, #1b5238); }
+    .aimet-gd .gd-t-warn { fill: var(--aimet-gd-warn, #c00000); }
+    .aimet-gd .gd-t-step { fill: var(--aimet-gd-step, #0070c0); }
+    .aimet-gd .gd-t-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-t-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-tile { fill: #000000; stroke: var(--aimet-gd-tile-edge, #020b3f); stroke-width: 1; }
+    .aimet-gd .gd-frame { fill: none; stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1; }
+    .aimet-gd .gd-panel { fill: var(--aimet-gd-panel, #eff1f5); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-group { fill: var(--aimet-gd-group, #d1d7e2); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-card { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-flow-panel { fill: none; stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; stroke-dasharray: 6 4; }
+    .aimet-gd .gd-flow-panel.gd-filled { fill: var(--aimet-gd-flow-panel, #f2f2f2); }
+    .aimet-gd .gd-flow-shape { stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-flow-diamond { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-f-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-f-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-f-plum { fill: var(--aimet-gd-plum, #69207a); }
+    .aimet-gd .gd-f-lavender { fill: var(--aimet-gd-lavender, #cdb0ff); }
+    .aimet-gd .gd-f-periwinkle { fill: var(--aimet-gd-periwinkle, #93a3fc); }
+    .aimet-gd .gd-f-slate { fill: var(--aimet-gd-slate, #909ab8); }
+    .aimet-gd .gd-f-gray { fill: var(--aimet-gd-gray, #d9d9d9); }
+    .aimet-gd .gd-f-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-f-dot-2 { fill: var(--aimet-gd-dot-2, #ff9300); }
+    .aimet-gd .gd-f-dot-3 { fill: var(--aimet-gd-dot-3, #7b682e); }
+    .aimet-gd .gd-f-dot-4 { fill: var(--aimet-gd-dot-4, #92d050); }
+    .aimet-gd .gd-f-dot-5 { fill: var(--aimet-gd-dot-5, #1b5238); }
+    .aimet-gd .gd-f-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-f-flow-box { fill: var(--aimet-gd-flow-box, #d8d8d8); }
+    .aimet-gd .gd-f-flow-start { fill: var(--aimet-gd-flow-start, #bfdce6); }
+    .aimet-gd .gd-f-flow-fix { fill: var(--aimet-gd-flow-fix, #e8bd98); }
+    .aimet-gd .gd-f-flow-end { fill: var(--aimet-gd-flow-end, #c7d5a5); }
+  </style>
+  <defs>
+    <marker id="gd-tradeoff-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="gd-tradeoff-head-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head-v" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <path class="gd-arrow" d="M39,112.5 H943"/>
+  <circle class="gd-f-dot-1" cx="127.5" cy="112.5" r="15.5"/>
+  <text x="127.5" y="172" font-size="20" text-anchor="middle">W8A8</text>
+  <circle class="gd-f-dot-3" cx="373" cy="112.5" r="15.5"/>
+  <text x="373" y="172" font-size="20" text-anchor="middle">W8A16</text>
+  <circle class="gd-f-dot-4" cx="619" cy="112.5" r="15.5"/>
+  <text x="619" y="172" font-size="20" text-anchor="middle">W16A16</text>
+  <circle class="gd-f-dot-6" cx="865" cy="112.5" r="15.5"/>
+  <text x="865" y="172" font-size="20" text-anchor="middle">Float</text>
+  <text class="gd-t-dot-1 gd-bold" x="127.5" y="45.0" font-size="17" text-anchor="middle">Best</text>
+  <text class="gd-t-dot-1 gd-bold" x="127.5" y="67.0" font-size="17" text-anchor="middle">Performance</text>
+  <text class="gd-t-dot-6 gd-bold" x="865" y="45.0" font-size="17" text-anchor="middle">Best</text>
+  <text class="gd-t-dot-6 gd-bold" x="865" y="67.0" font-size="17" text-anchor="middle">Accuracy</text>
+</svg>

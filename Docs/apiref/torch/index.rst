@@ -26,7 +26,6 @@ aimet_torch API
     aimet_torch.visualization_tools <interactive_visualization>
     aimet_torch.layer_output_utils <layer_output_generation>
     aimet_torch.peft <peft_lora>
-    aimet_torch.compress <compress>
     aimet_torch.experimental.omniquant <omniquant>
     aimet_torch.spinquant <spinquant>
 
@@ -52,7 +51,6 @@ aimet_torch API
 - :ref:`aimet_torch.visualization_tools <api-torch-interactive-visualization>`
 - :ref:`aimet_torch.layer_output_utils <apiref-torch-layer-output-generation>`
 - :ref:`aimet_torch.peft <apiref-torch-peft-lora>`
-- :ref:`aimet_torch.compress <apiref-torch-compress>`
 - :ref:`aimet_torch.experimental.omniquant <apiref-torch-omniquant>`
 - :ref:`aimet_torch.spinquant <apiref-torch-spinquant>`
 

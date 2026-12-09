@@ -12,6 +12,7 @@ aimet_onnx API
     aimet_onnx.apply_seq_mse <seq_mse>
     aimet_onnx.adascale <adascale>
     aimet_onnx.spinquant <spinquant>
+    aimet_onnx.llm_configurator <llm_configurator>
     aimet_onnx.quantsim.set_grouped_blockwise_quantization_for_weights <lpbq>
     aimet_onnx.quantsim.set_mxfp4_int8_for_params <mxfp4_int8>
     aimet_onnx.quantsim.set_nvfp4_int8_for_params <nvfp4_int8>
@@ -34,6 +35,7 @@ aimet_onnx API
 - :ref:`aimet_onnx.apply_seq_mse <apiref-onnx-seq-mse>`
 - :ref:`aimet_onnx.adascale <apiref-onnx-adascale>`
 - :ref:`aimet_onnx.spinquant <apiref-onnx-spinquant>`
+- :ref:`aimet_onnx.llm_configurator <apiref-onnx-llm-configurator>`
 - :ref:`aimet_onnx.quantsim.set_lpbq_for_params <apiref-onnx-lpbq>`
 - :ref:`aimet_onnx.quantsim.set_mxfp4_int8_for_params <apiref-onnx-mxfp4-int8>`
 - :ref:`aimet_onnx.quantsim.set_nvfp4_int8_for_params <apiref-onnx-nvfp4-int8>`

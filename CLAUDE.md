@@ -9,7 +9,7 @@ AIMET (AI Model Efficiency Toolkit) is a software toolkit for quantizing trained
 ## Build Commands
 
 `scripts/all/build_and_test.py` is the canonical way to build and test AIMET (used by CI and
-documented in `Docs/overview/install/build_from_source.rst`). It manages venv creation, system
+documented in `Docs/get_started/build_from_source.rst`). It manages venv creation, system
 dependency installation, and CMake/scikit-build-core configuration -- prefer it over invoking
 CMake or pip directly.
 

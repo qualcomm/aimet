@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="aimet-gd" viewBox="-2 -4 1006 162" role="img" aria-labelledby="gd-basic-title gd-basic-desc" data-lumina-zoom="">
+  <title id="gd-basic-title">Recommended quantization workflow</title>
+  <desc id="gd-basic-desc">A PyTorch model is exported to ONNX, the ONNX model is optimized, and AIMET-ONNX applies post-training quantization. The result is a QDQ ONNX model that runs on QNN or ONNX Runtime.</desc>
+  <!--
+    Traced from the original PNG diagram of the same name; edit this file directly. Inlined into the page
+    (`.. raw:: html` with `:file:`) so the colors read the aimet-gd color tokens in _static/aimet-lumina.css and
+    follow the light/dark toggle. The fallback values are the light palette, used when the file is opened on its
+    own. Selectors are scoped to .aimet-gd and ids are prefixed (gd-basic-) because an inline SVG shares the page's CSS
+    and ids; several of these diagrams can be on one page, and their identical style blocks don't conflict.
+  -->
+  <style>
+    .aimet-gd { width: 100%; height: auto; display: block; margin-block: 1.75rem;
+      font-family: var(--lumina-font-sans, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif); }
+    .aimet-gd.gd-narrow { max-width: 34rem; margin-inline: auto; }
+    .aimet-gd text { fill: var(--aimet-gd-ink, #1e2230); }
+    .aimet-gd .gd-arrow { stroke: var(--aimet-gd-arrow, #020b3f); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-arrow-v { stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-head { fill: var(--aimet-gd-arrow, #020b3f); }
+    .aimet-gd .gd-head-v { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-white { fill: #ffffff; }
+    .aimet-gd .gd-on-fill { fill: var(--aimet-gd-fill-ink, #000000); }
+    .aimet-gd .gd-mono { font-family: var(--lumina-font-mono, ui-monospace, Menlo, Consolas, monospace); }
+    .aimet-gd .gd-bold { font-weight: 700; }
+    .aimet-gd .gd-t-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-t-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-t-violet-text { fill: var(--aimet-gd-violet-text, #833aff); }
+    .aimet-gd .gd-t-good { fill: var(--aimet-gd-good, #1b5238); }
+    .aimet-gd .gd-t-warn { fill: var(--aimet-gd-warn, #c00000); }
+    .aimet-gd .gd-t-step { fill: var(--aimet-gd-step, #0070c0); }
+    .aimet-gd .gd-t-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-t-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-tile { fill: #000000; stroke: var(--aimet-gd-tile-edge, #020b3f); stroke-width: 1; }
+    .aimet-gd .gd-frame { fill: none; stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1; }
+    .aimet-gd .gd-panel { fill: var(--aimet-gd-panel, #eff1f5); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-group { fill: var(--aimet-gd-group, #d1d7e2); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-card { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-flow-panel { fill: none; stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; stroke-dasharray: 6 4; }
+    .aimet-gd .gd-flow-panel.gd-filled { fill: var(--aimet-gd-flow-panel, #f2f2f2); }
+    .aimet-gd .gd-flow-shape { stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-flow-diamond { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-f-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-f-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-f-plum { fill: var(--aimet-gd-plum, #69207a); }
+    .aimet-gd .gd-f-lavender { fill: var(--aimet-gd-lavender, #cdb0ff); }
+    .aimet-gd .gd-f-periwinkle { fill: var(--aimet-gd-periwinkle, #93a3fc); }
+    .aimet-gd .gd-f-slate { fill: var(--aimet-gd-slate, #909ab8); }
+    .aimet-gd .gd-f-gray { fill: var(--aimet-gd-gray, #d9d9d9); }
+    .aimet-gd .gd-f-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-f-dot-2 { fill: var(--aimet-gd-dot-2, #ff9300); }
+    .aimet-gd .gd-f-dot-3 { fill: var(--aimet-gd-dot-3, #7b682e); }
+    .aimet-gd .gd-f-dot-4 { fill: var(--aimet-gd-dot-4, #92d050); }
+    .aimet-gd .gd-f-dot-5 { fill: var(--aimet-gd-dot-5, #1b5238); }
+    .aimet-gd .gd-f-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-f-flow-box { fill: var(--aimet-gd-flow-box, #d8d8d8); }
+    .aimet-gd .gd-f-flow-start { fill: var(--aimet-gd-flow-start, #bfdce6); }
+    .aimet-gd .gd-f-flow-fix { fill: var(--aimet-gd-flow-fix, #e8bd98); }
+    .aimet-gd .gd-f-flow-end { fill: var(--aimet-gd-flow-end, #c7d5a5); }
+  </style>
+  <defs>
+    <marker id="gd-basic-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="gd-basic-head-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head-v" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="gd-tile" x="0" y="58" width="44" height="44" rx="7.04"/>
+  <path d="M21.1,63.3 L14.2,74.9 A11.0,11.0 0 1 0 29.8,74.9" fill="none" stroke="#ee4c2c" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="28.8" cy="68.6" r="2.2" fill="#ee4c2c"/>
+  <path class="gd-arrow" d="M45,80 H96" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-f-violet" x="98" y="56" width="129" height="49" rx="0"/>
+  <text class="gd-white" x="162.5" y="85.4" font-size="14" text-anchor="middle">Export to ONNX</text>
+  <path class="gd-arrow" d="M227,80 H265" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-tile" x="267" y="58" width="44" height="44" rx="7.04"/>
+  <polygon points="289.0,65.0 276.0,72.5 276.0,87.5 289.0,95.0 302.0,87.5 302.0,72.5" fill="#bdbdbd" stroke="#3a3a3a" stroke-width="0.9"/>
+  <polygon points="289.0,65.0 276.0,72.5 289.0,72.5" fill="#e6e6e6" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="276.0,72.5 276.0,87.5 282.5,83.7" fill="#9e9e9e" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="276.0,87.5 289.0,95.0 282.5,83.7" fill="#d4d4d4" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="289.0,95.0 302.0,87.5 295.5,83.7" fill="#7d7d7d" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="302.0,87.5 302.0,72.5 295.5,83.7" fill="#f0f0f0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="302.0,72.5 289.0,65.0 289.0,72.5" fill="#b0b0b0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="289.0,72.5 282.5,83.7 295.5,83.7" fill="#fafafa" stroke="#3a3a3a" stroke-width="0.7"/>
+  <circle cx="289.0" cy="65.0" r="1.23" fill="#3a3a3a"/>
+  <circle cx="276.0" cy="72.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="276.0" cy="87.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="289.0" cy="95.0" r="1.23" fill="#3a3a3a"/>
+  <circle cx="302.0" cy="87.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="302.0" cy="72.5" r="1.23" fill="#3a3a3a"/>
+  <text class="gd-t-blue gd-bold" x="289" y="124" font-size="16" text-anchor="middle">ONNX</text>
+  <path class="gd-arrow" d="M312,80 H360" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-f-blue" x="362" y="56" width="136" height="49" rx="0"/>
+  <text class="gd-white" x="430.0" y="76.3" font-size="14" text-anchor="middle">Optimize ONNX</text>
+  <text class="gd-white" x="430.0" y="94.5" font-size="14" text-anchor="middle">Model</text>
+  <path class="gd-arrow" d="M498,80 H529" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-group" x="531" y="43" width="157" height="75" rx="12"/>
+  <rect class="gd-f-plum" x="543" y="56" width="130" height="49" rx="0"/>
+  <text class="gd-white" x="608.0" y="85.4" font-size="14" text-anchor="middle">AIMET-ONNX</text>
+  <text class="gd-t-blue gd-bold" x="610" y="141" font-size="16" text-anchor="middle">PTQ</text>
+  <path class="gd-arrow" d="M688,80 H721" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-tile" x="723" y="58" width="44" height="44" rx="7.04"/>
+  <polygon points="745.0,65.0 732.0,72.5 732.0,87.5 745.0,95.0 758.0,87.5 758.0,72.5" fill="#bdbdbd" stroke="#3a3a3a" stroke-width="0.9"/>
+  <polygon points="745.0,65.0 732.0,72.5 745.0,72.5" fill="#e6e6e6" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="732.0,72.5 732.0,87.5 738.5,83.7" fill="#9e9e9e" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="732.0,87.5 745.0,95.0 738.5,83.7" fill="#d4d4d4" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="745.0,95.0 758.0,87.5 751.5,83.7" fill="#7d7d7d" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="758.0,87.5 758.0,72.5 751.5,83.7" fill="#f0f0f0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="758.0,72.5 745.0,65.0 745.0,72.5" fill="#b0b0b0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="745.0,72.5 738.5,83.7 751.5,83.7" fill="#fafafa" stroke="#3a3a3a" stroke-width="0.7"/>
+  <circle cx="745.0" cy="65.0" r="1.23" fill="#3a3a3a"/>
+  <circle cx="732.0" cy="72.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="732.0" cy="87.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="745.0" cy="95.0" r="1.23" fill="#3a3a3a"/>
+  <circle cx="758.0" cy="87.5" r="1.23" fill="#3a3a3a"/>
+  <circle cx="758.0" cy="72.5" r="1.23" fill="#3a3a3a"/>
+  <text class="gd-t-blue gd-bold" x="745" y="126" font-size="16" text-anchor="middle">QDQ</text>
+  <text class="gd-t-blue gd-bold" x="745" y="147" font-size="16" text-anchor="middle">ONNX</text>
+  <path class="gd-arrow" d="M768,80 H818"/>
+  <path class="gd-arrow" d="M818,80 V23 H866" marker-end="url(#gd-basic-head)"/>
+  <path class="gd-arrow" d="M818,80 V129 H866" marker-end="url(#gd-basic-head)"/>
+  <rect class="gd-f-blue" x="869" y="0" width="133" height="45" rx="0"/>
+  <text class="gd-white" x="935.5" y="27.4" font-size="14" text-anchor="middle">QNN</text>
+  <rect class="gd-f-blue" x="869" y="107" width="133" height="45" rx="0"/>
+  <text class="gd-white" x="935.5" y="134.4" font-size="14" text-anchor="middle">ONNX-Runtime</text>
+</svg>

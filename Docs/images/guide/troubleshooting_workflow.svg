@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="aimet-gd gd-narrow" viewBox="10 10 580 1170" role="img" aria-labelledby="gd-debug-title gd-debug-desc" data-lumina-zoom="">
+  <title id="gd-debug-title">Quantization debugging workflow</title>
+  <desc id="gd-debug-desc">Start from the quantized model and set weight and activation bit widths to 32. If the error is not close to zero, fix the model. Otherwise, for activations and then weights, quantize all tensors; if the error is too large, fix the problem (range setting or adjusting CLE for activations; AdaRound, per-channel quantization, or CLE for weights). If it is still too large, go layer by layer: quantize each tensor, visualize it and fix it while the error is too large. When done, quantize the model; if the error is still too large, apply QAT. The result is the final quantized model.</desc>
+  <!--
+    Traced from the original PNG diagram of the same name; edit this file directly. Inlined into the page
+    (`.. raw:: html` with `:file:`) so the colors read the aimet-gd color tokens in _static/aimet-lumina.css and
+    follow the light/dark toggle. The fallback values are the light palette, used when the file is opened on its
+    own. Selectors are scoped to .aimet-gd and ids are prefixed (gd-debug-) because an inline SVG shares the page's CSS
+    and ids; several of these diagrams can be on one page, and their identical style blocks don't conflict.
+  -->
+  <style>
+    .aimet-gd { width: 100%; height: auto; display: block; margin-block: 1.75rem;
+      font-family: var(--lumina-font-sans, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif); }
+    .aimet-gd.gd-narrow { max-width: 34rem; margin-inline: auto; }
+    .aimet-gd text { fill: var(--aimet-gd-ink, #1e2230); }
+    .aimet-gd .gd-arrow { stroke: var(--aimet-gd-arrow, #020b3f); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-arrow-v { stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-head { fill: var(--aimet-gd-arrow, #020b3f); }
+    .aimet-gd .gd-head-v { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-white { fill: #ffffff; }
+    .aimet-gd .gd-on-fill { fill: var(--aimet-gd-fill-ink, #000000); }
+    .aimet-gd .gd-mono { font-family: var(--lumina-font-mono, ui-monospace, Menlo, Consolas, monospace); }
+    .aimet-gd .gd-bold { font-weight: 700; }
+    .aimet-gd .gd-t-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-t-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-t-violet-text { fill: var(--aimet-gd-violet-text, #833aff); }
+    .aimet-gd .gd-t-good { fill: var(--aimet-gd-good, #1b5238); }
+    .aimet-gd .gd-t-warn { fill: var(--aimet-gd-warn, #c00000); }
+    .aimet-gd .gd-t-step { fill: var(--aimet-gd-step, #0070c0); }
+    .aimet-gd .gd-t-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-t-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-tile { fill: #000000; stroke: var(--aimet-gd-tile-edge, #020b3f); stroke-width: 1; }
+    .aimet-gd .gd-frame { fill: none; stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1; }
+    .aimet-gd .gd-panel { fill: var(--aimet-gd-panel, #eff1f5); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-group { fill: var(--aimet-gd-group, #d1d7e2); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-card { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-flow-panel { fill: none; stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; stroke-dasharray: 6 4; }
+    .aimet-gd .gd-flow-panel.gd-filled { fill: var(--aimet-gd-flow-panel, #f2f2f2); }
+    .aimet-gd .gd-flow-shape { stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-flow-diamond { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-f-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-f-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-f-plum { fill: var(--aimet-gd-plum, #69207a); }
+    .aimet-gd .gd-f-lavender { fill: var(--aimet-gd-lavender, #cdb0ff); }
+    .aimet-gd .gd-f-periwinkle { fill: var(--aimet-gd-periwinkle, #93a3fc); }
+    .aimet-gd .gd-f-slate { fill: var(--aimet-gd-slate, #909ab8); }
+    .aimet-gd .gd-f-gray { fill: var(--aimet-gd-gray, #d9d9d9); }
+    .aimet-gd .gd-f-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-f-dot-2 { fill: var(--aimet-gd-dot-2, #ff9300); }
+    .aimet-gd .gd-f-dot-3 { fill: var(--aimet-gd-dot-3, #7b682e); }
+    .aimet-gd .gd-f-dot-4 { fill: var(--aimet-gd-dot-4, #92d050); }
+    .aimet-gd .gd-f-dot-5 { fill: var(--aimet-gd-dot-5, #1b5238); }
+    .aimet-gd .gd-f-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-f-flow-box { fill: var(--aimet-gd-flow-box, #d8d8d8); }
+    .aimet-gd .gd-f-flow-start { fill: var(--aimet-gd-flow-start, #bfdce6); }
+    .aimet-gd .gd-f-flow-fix { fill: var(--aimet-gd-flow-fix, #e8bd98); }
+    .aimet-gd .gd-f-flow-end { fill: var(--aimet-gd-flow-end, #c7d5a5); }
+  </style>
+  <defs>
+    <marker id="gd-debug-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="gd-debug-head-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head-v" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="gd-flow-panel" x="27" y="259" width="347" height="762" rx="0"/>
+  <text x="30" y="251" font-size="11" text-anchor="start">for X ∈ {Activations, Weights}</text>
+  <rect class="gd-flow-panel gd-filled" x="73" y="585" width="269" height="428" rx="0"/>
+  <text x="78" y="578" font-size="11" text-anchor="start">for layer L = 0, …, N</text>
+  <ellipse class="gd-f-flow-start" cx="207" cy="52" rx="54" ry="31" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207" y="48.4" font-size="12" text-anchor="middle">Quantized</text>
+  <text class="gd-on-fill" x="207" y="64.0" font-size="12" text-anchor="middle">Model</text>
+  <path class="gd-arrow" d="M207,83 V116" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="118" width="124" height="39" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="141.7" font-size="12" text-anchor="middle">Set b<tspan font-size="8" dy="3">w</tspan><tspan dy="-3"> = b</tspan><tspan font-size="8" dy="3">a</tspan><tspan dy="-3"> = 32</tspan></text>
+  <path class="gd-arrow" d="M207,157 V174" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="207,176 265,207 207,238 149,207"/>
+  <text x="207" y="211" font-size="12" text-anchor="middle">error ≈ 0?</text>
+  <path class="gd-arrow" d="M265,207 H376"/>
+  <path class="gd-arrow" d="M376,207 V159" marker-end="url(#gd-debug-head)"/>
+  <text class="gd-bold" x="290" y="200" font-size="11" text-anchor="middle">NO</text>
+  <rect class="gd-f-flow-box" x="324.0" y="118" width="104" height="39" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="376.0" y="141.7" font-size="12" text-anchor="middle">Fix model</text>
+  <path class="gd-arrow" d="M376,118 V60 H263" marker-end="url(#gd-debug-head)"/>
+  <text class="gd-bold" x="222" y="252" font-size="11" text-anchor="start">YES</text>
+  <path class="gd-arrow" d="M207,238 V264" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="266" width="124" height="49" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="286.9" font-size="12" text-anchor="middle">Quantize all tensors</text>
+  <text class="gd-on-fill" x="207.0" y="302.5" font-size="12" text-anchor="middle">in X</text>
+  <path class="gd-arrow" d="M207,315 V334" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="207,336 265,367 207,398 149,367"/>
+  <text x="207" y="371" font-size="12" text-anchor="middle">error &lt; ε?</text>
+  <text class="gd-bold" x="140" y="360" font-size="11" text-anchor="middle">YES</text>
+  <path class="gd-arrow" d="M149,367 H50"/>
+  <text class="gd-bold" x="222" y="412" font-size="11" text-anchor="start">NO</text>
+  <path class="gd-arrow" d="M207,398 V428" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="152.0" y="430" width="110" height="42" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="455.2" font-size="12" text-anchor="middle">Fix problem</text>
+  <text x="95" y="413" font-size="11" text-anchor="middle">Activations</text>
+  <path class="gd-arrow" d="M70,416 H120"/>
+  <path class="gd-arrow" d="M152,451 H142 V432"/>
+  <path class="gd-arrow" d="M142,451 V465"/>
+  <path class="gd-arrow" d="M142,432 H136" marker-end="url(#gd-debug-head)"/>
+  <path class="gd-arrow" d="M142,465 H136" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-fix" x="52" y="424" width="84" height="16" rx="8" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="94.0" y="435.3" font-size="9.5" text-anchor="middle">Range setting</text>
+  <rect class="gd-f-flow-fix" x="52" y="457" width="84" height="16" rx="8" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="94.0" y="468.3" font-size="9.5" text-anchor="middle">Adjust CLE</text>
+  <text x="320" y="413" font-size="11" text-anchor="middle">Weights</text>
+  <path class="gd-arrow" d="M300,416 H340"/>
+  <path class="gd-arrow" d="M262,451 H272 V432"/>
+  <path class="gd-arrow" d="M272,451 V471"/>
+  <path class="gd-arrow" d="M272,432 H280" marker-end="url(#gd-debug-head)"/>
+  <path class="gd-arrow" d="M272,451 H280" marker-end="url(#gd-debug-head)"/>
+  <path class="gd-arrow" d="M272,471 H280" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-fix" x="282" y="424" width="84" height="16" rx="8" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="324.0" y="435.3" font-size="9.5" text-anchor="middle">AdaRound</text>
+  <rect class="gd-f-flow-fix" x="282" y="443" width="84" height="16" rx="8" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="324.0" y="454.3" font-size="9.5" text-anchor="middle">Per channel</text>
+  <rect class="gd-f-flow-fix" x="282" y="463" width="84" height="16" rx="8" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="324.0" y="474.3" font-size="9.5" text-anchor="middle">CLE</text>
+  <path class="gd-arrow" d="M207,472 V489" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="207,491 265,522 207,553 149,522"/>
+  <text x="207" y="526" font-size="12" text-anchor="middle">error &lt; ε?</text>
+  <text class="gd-bold" x="140" y="515" font-size="11" text-anchor="middle">YES</text>
+  <path class="gd-arrow" d="M149,522 H50"/>
+  <text class="gd-bold" x="222" y="572" font-size="11" text-anchor="start">NO</text>
+  <path class="gd-arrow" d="M207,553 V595" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="597" width="124" height="39" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="620.7" font-size="12" text-anchor="middle">Set b<tspan font-size="8" dy="3">w</tspan><tspan dy="-3"> = b</tspan><tspan font-size="8" dy="3">a</tspan><tspan dy="-3"> = 32</tspan></text>
+  <path class="gd-arrow" d="M207,636 V660" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="662" width="124" height="46" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="689.2" font-size="12" text-anchor="middle">Quantize tensor ℤ<tspan font-size="8" dy="-5">L</tspan></text>
+  <path class="gd-arrow" d="M207,708 V715" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="207,717 265,748 207,779 149,748"/>
+  <text x="207" y="752" font-size="12" text-anchor="middle">error &lt; ε?</text>
+  <text class="gd-bold" x="132" y="741" font-size="11" text-anchor="middle">YES</text>
+  <path class="gd-arrow" d="M149,748 H113"/>
+  <text class="gd-bold" x="214" y="795" font-size="11" text-anchor="start">NO</text>
+  <path class="gd-arrow" d="M207,779 V804" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="806" width="124" height="46" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="833.2" font-size="12" text-anchor="middle">Visualize tensor ℤ<tspan font-size="8" dy="-5">L</tspan></text>
+  <path class="gd-arrow" d="M207,852 V878" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="880" width="124" height="46" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="899.4" font-size="12" text-anchor="middle">Fix problem in</text>
+  <text class="gd-on-fill" x="207.0" y="915.0" font-size="12" text-anchor="middle">tensor ℤ<tspan font-size="8" dy="-5">L</tspan></text>
+  <path class="gd-arrow" d="M207,926 V942" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="207,944 265,975 207,1006 149,975"/>
+  <text x="207" y="979" font-size="12" text-anchor="middle">error &lt; ε?</text>
+  <text class="gd-bold" x="132" y="968" font-size="11" text-anchor="middle">YES</text>
+  <path class="gd-arrow" d="M149,975 H113"/>
+  <path class="gd-arrow" d="M113,975 V612" marker-end="url(#gd-debug-head)"/>
+  <path class="gd-arrow" d="M73,762 H50"/>
+  <path class="gd-arrow" d="M50,762 V270" marker-end="url(#gd-debug-head)"/>
+  <text class="gd-bold" x="54" y="778" font-size="11" text-anchor="start">END</text>
+  <text class="gd-bold" x="388" y="672" font-size="11" text-anchor="start">END</text>
+  <path class="gd-arrow" d="M374,655 H527"/>
+  <path class="gd-arrow" d="M527,655 V793" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="475.0" y="795" width="104" height="40" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="527.0" y="819.2" font-size="12" text-anchor="middle">Quantize model</text>
+  <path class="gd-arrow" d="M527,835 V1009" marker-end="url(#gd-debug-head)"/>
+  <polygon class="gd-flow-diamond" points="527,1010 583,1042 527,1074 471,1042"/>
+  <text x="527" y="1046" font-size="12" text-anchor="middle">error &lt; ε?</text>
+  <text class="gd-bold" x="456" y="1036" font-size="11" text-anchor="middle">NO</text>
+  <path class="gd-arrow" d="M471,1069 H271" marker-end="url(#gd-debug-head)"/>
+  <path class="gd-arrow" d="M471,1042 V1069"/>
+  <text class="gd-bold" x="542" y="1112" font-size="11" text-anchor="start">YES</text>
+  <path class="gd-arrow" d="M527,1074 V1140"/>
+  <path class="gd-arrow" d="M527,1140 H435" marker-end="url(#gd-debug-head)"/>
+  <text class="gd-bold" x="222" y="1032" font-size="11" text-anchor="start">NO</text>
+  <path class="gd-arrow" d="M207,1006 V1044" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-box" x="145.0" y="1046" width="124" height="46" rx="0" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="207.0" y="1073.2" font-size="12" text-anchor="middle">QAT</text>
+  <path class="gd-arrow" d="M207,1092 V1140"/>
+  <path class="gd-arrow" d="M207,1140 H318" marker-end="url(#gd-debug-head)"/>
+  <rect class="gd-f-flow-end" x="320" y="1117" width="115" height="46" rx="10" stroke="var(--aimet-gd-flow-edge, #939393)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="377.5" y="1136.4" font-size="12" text-anchor="middle">Final quantized</text>
+  <text class="gd-on-fill" x="377.5" y="1152.0" font-size="12" text-anchor="middle">model</text>
+</svg>

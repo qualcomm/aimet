@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="aimet-gd" viewBox="25 25 945 385" role="img" aria-labelledby="gd-detailed-title gd-detailed-desc" data-lumina-zoom="">
+  <title id="gd-detailed-title">Detailed quantization workflow</title>
+  <desc id="gd-detailed-desc">Using aimet-onnx: step 1 finds a baseline single precision (float16, w16a16, w8a16, w8a8); step 2 applies some mixed precision with Quant Analyzer and Lite MP; step 3 applies automatic mixed precision (AMP); if further latency optimization is needed, step 4 applies advanced PTQ techniques like AdaRound. If absolutely needed, step 5 applies quantization-aware training using aimet-torch. Steps 1 to 3 lead to a deployment-ready model once accuracy and latency are good, which runs on AI Hub, QNN, or ONNX Runtime. Steps 4 and 5 loop back to step 1.</desc>
+  <!--
+    Traced from the original PNG diagram of the same name; edit this file directly. Inlined into the page
+    (`.. raw:: html` with `:file:`) so the colors read the aimet-gd color tokens in _static/aimet-lumina.css and
+    follow the light/dark toggle. The fallback values are the light palette, used when the file is opened on its
+    own. Selectors are scoped to .aimet-gd and ids are prefixed (gd-detailed-) because an inline SVG shares the page's CSS
+    and ids; several of these diagrams can be on one page, and their identical style blocks don't conflict.
+  -->
+  <style>
+    .aimet-gd { width: 100%; height: auto; display: block; margin-block: 1.75rem;
+      font-family: var(--lumina-font-sans, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif); }
+    .aimet-gd.gd-narrow { max-width: 34rem; margin-inline: auto; }
+    .aimet-gd text { fill: var(--aimet-gd-ink, #1e2230); }
+    .aimet-gd .gd-arrow { stroke: var(--aimet-gd-arrow, #020b3f); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-arrow-v { stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1.3; fill: none; }
+    .aimet-gd .gd-head { fill: var(--aimet-gd-arrow, #020b3f); }
+    .aimet-gd .gd-head-v { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-white { fill: #ffffff; }
+    .aimet-gd .gd-on-fill { fill: var(--aimet-gd-fill-ink, #000000); }
+    .aimet-gd .gd-mono { font-family: var(--lumina-font-mono, ui-monospace, Menlo, Consolas, monospace); }
+    .aimet-gd .gd-bold { font-weight: 700; }
+    .aimet-gd .gd-t-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-t-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-t-violet-text { fill: var(--aimet-gd-violet-text, #833aff); }
+    .aimet-gd .gd-t-good { fill: var(--aimet-gd-good, #1b5238); }
+    .aimet-gd .gd-t-warn { fill: var(--aimet-gd-warn, #c00000); }
+    .aimet-gd .gd-t-step { fill: var(--aimet-gd-step, #0070c0); }
+    .aimet-gd .gd-t-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-t-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-tile { fill: #000000; stroke: var(--aimet-gd-tile-edge, #020b3f); stroke-width: 1; }
+    .aimet-gd .gd-frame { fill: none; stroke: var(--aimet-gd-violet, #5700eb); stroke-width: 1; }
+    .aimet-gd .gd-panel { fill: var(--aimet-gd-panel, #eff1f5); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-group { fill: var(--aimet-gd-group, #d1d7e2); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-card { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-blue, #2a2aea); stroke-width: 1; }
+    .aimet-gd .gd-flow-panel { fill: none; stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; stroke-dasharray: 6 4; }
+    .aimet-gd .gd-flow-panel.gd-filled { fill: var(--aimet-gd-flow-panel, #f2f2f2); }
+    .aimet-gd .gd-flow-shape { stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-flow-diamond { fill: var(--aimet-gd-card, #ffffff); stroke: var(--aimet-gd-flow-edge, #939393); stroke-width: 1; }
+    .aimet-gd .gd-f-blue { fill: var(--aimet-gd-blue, #2a2aea); }
+    .aimet-gd .gd-f-violet { fill: var(--aimet-gd-violet, #5700eb); }
+    .aimet-gd .gd-f-plum { fill: var(--aimet-gd-plum, #69207a); }
+    .aimet-gd .gd-f-lavender { fill: var(--aimet-gd-lavender, #cdb0ff); }
+    .aimet-gd .gd-f-periwinkle { fill: var(--aimet-gd-periwinkle, #93a3fc); }
+    .aimet-gd .gd-f-slate { fill: var(--aimet-gd-slate, #909ab8); }
+    .aimet-gd .gd-f-gray { fill: var(--aimet-gd-gray, #d9d9d9); }
+    .aimet-gd .gd-f-dot-1 { fill: var(--aimet-gd-dot-1, #ff5e1f); }
+    .aimet-gd .gd-f-dot-2 { fill: var(--aimet-gd-dot-2, #ff9300); }
+    .aimet-gd .gd-f-dot-3 { fill: var(--aimet-gd-dot-3, #7b682e); }
+    .aimet-gd .gd-f-dot-4 { fill: var(--aimet-gd-dot-4, #92d050); }
+    .aimet-gd .gd-f-dot-5 { fill: var(--aimet-gd-dot-5, #1b5238); }
+    .aimet-gd .gd-f-dot-6 { fill: var(--aimet-gd-dot-6, #008f00); }
+    .aimet-gd .gd-f-flow-box { fill: var(--aimet-gd-flow-box, #d8d8d8); }
+    .aimet-gd .gd-f-flow-start { fill: var(--aimet-gd-flow-start, #bfdce6); }
+    .aimet-gd .gd-f-flow-fix { fill: var(--aimet-gd-flow-fix, #e8bd98); }
+    .aimet-gd .gd-f-flow-end { fill: var(--aimet-gd-flow-end, #c7d5a5); }
+  </style>
+  <defs>
+    <marker id="gd-detailed-head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="gd-detailed-head-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="gd-head-v" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="gd-panel" x="78" y="109" width="695" height="249" rx="45"/>
+  <rect class="gd-panel" x="793" y="113" width="166" height="245" rx="35"/>
+  <path class="gd-arrow" d="M151,155 V58"/>
+  <path class="gd-arrow" d="M320,130 V58"/>
+  <path class="gd-arrow" d="M481,176 V58"/>
+  <path class="gd-arrow" d="M151,58 H702" marker-end="url(#gd-detailed-head)"/>
+  <text class="gd-t-good gd-bold" x="588" y="52" font-size="13.5" text-anchor="middle">Good accuracy &amp; latency</text>
+  <rect class="gd-card" x="704" y="38" width="97" height="43" rx="8"/>
+  <text x="752.5" y="56.4" font-size="12.5" text-anchor="middle">Deployment</text>
+  <text x="752.5" y="71.4" font-size="12.5" text-anchor="middle">ready model</text>
+  <path class="gd-arrow" d="M801,57.5 H836" marker-end="url(#gd-detailed-head)"/>
+  <rect class="gd-f-blue" x="838" y="33" width="121" height="47" rx="0"/>
+  <text class="gd-white" x="898.5" y="46.4" font-size="12.5" text-anchor="middle">AI Hub</text>
+  <text class="gd-white" x="898.5" y="60.9" font-size="12.5" text-anchor="middle">QNN</text>
+  <text class="gd-white" x="898.5" y="75.4" font-size="12.5" text-anchor="middle">ONNX-RUNTIME</text>
+  <rect class="gd-tile" x="34" y="180" width="36" height="36" rx="5.76"/>
+  <polygon points="52.0,185.8 41.4,191.9 41.4,204.1 52.0,210.2 62.6,204.1 62.6,191.9" fill="#bdbdbd" stroke="#3a3a3a" stroke-width="0.9"/>
+  <polygon points="52.0,185.8 41.4,191.9 52.0,191.9" fill="#e6e6e6" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="41.4,191.9 41.4,204.1 46.7,201.1" fill="#9e9e9e" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="41.4,204.1 52.0,210.2 46.7,201.1" fill="#d4d4d4" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="52.0,210.2 62.6,204.1 57.3,201.1" fill="#7d7d7d" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="62.6,204.1 62.6,191.9 57.3,201.1" fill="#f0f0f0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="62.6,191.9 52.0,185.8 52.0,191.9" fill="#b0b0b0" stroke="#3a3a3a" stroke-width="0.7"/>
+  <polygon points="52.0,191.9 46.7,201.1 57.3,201.1" fill="#fafafa" stroke="#3a3a3a" stroke-width="0.7"/>
+  <circle cx="52.0" cy="185.8" r="1.01" fill="#3a3a3a"/>
+  <circle cx="41.4" cy="191.9" r="1.01" fill="#3a3a3a"/>
+  <circle cx="41.4" cy="204.1" r="1.01" fill="#3a3a3a"/>
+  <circle cx="52.0" cy="210.2" r="1.01" fill="#3a3a3a"/>
+  <circle cx="62.6" cy="204.1" r="1.01" fill="#3a3a3a"/>
+  <circle cx="62.6" cy="191.9" r="1.01" fill="#3a3a3a"/>
+  <path class="gd-arrow" d="M70,198 H101" marker-end="url(#gd-detailed-head)"/>
+  <rect class="gd-f-gray" x="103" y="155" width="97" height="85" rx="15" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-on-fill gd-mono" x="151.5" y="177.5" font-size="12.5" text-anchor="middle">float16</text>
+  <text class="gd-on-fill gd-mono" x="151.5" y="193.8" font-size="12.5" text-anchor="middle">w16a16</text>
+  <text class="gd-on-fill gd-mono" x="151.5" y="210.0" font-size="12.5" text-anchor="middle">w8a16</text>
+  <text class="gd-on-fill gd-mono" x="151.5" y="226.2" font-size="12.5" text-anchor="middle">w8a8</text>
+  <path class="gd-arrow" d="M200,194 H251" marker-end="url(#gd-detailed-head)"/>
+  <rect class="gd-group" x="253" y="130" width="134" height="135" rx="28"/>
+  <rect class="gd-f-lavender" x="269" y="142" width="103" height="44" rx="6" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="320.5" y="168.4" font-size="12.5" text-anchor="middle">Quant Analyzer</text>
+  <text class="gd-bold" x="320.5" y="201" font-size="13" text-anchor="middle">+</text>
+  <rect class="gd-f-slate" x="269" y="207" width="103" height="44" rx="6" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-on-fill" x="320.5" y="233.4" font-size="12.5" text-anchor="middle">Lite MP</text>
+  <path class="gd-arrow" d="M387,198 H431" marker-end="url(#gd-detailed-head)"/>
+  <rect class="gd-f-periwinkle" x="433" y="176" width="96" height="44" rx="8" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-white" x="481.0" y="202.4" font-size="12.5" text-anchor="middle">AMP</text>
+  <text class="gd-t-warn gd-bold" x="584" y="160.6" font-size="13" text-anchor="middle">Need further</text>
+  <text class="gd-t-warn gd-bold" x="584" y="176.6" font-size="13" text-anchor="middle">latency</text>
+  <text class="gd-t-warn gd-bold" x="584" y="192.6" font-size="13" text-anchor="middle">optimization</text>
+  <path class="gd-arrow" d="M529,200 H638" marker-end="url(#gd-detailed-head)"/>
+  <rect class="gd-f-periwinkle" x="640" y="166" width="110" height="65" rx="10" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-white" x="695.0" y="188.0" font-size="11.5" text-anchor="middle">Advanced AIMET</text>
+  <text class="gd-white" x="695.0" y="202.5" font-size="11.5" text-anchor="middle">PTQ Techniques</text>
+  <text class="gd-white" x="695.0" y="217.0" font-size="11.5" text-anchor="middle">like AdaRound</text>
+  <path class="gd-arrow" d="M752,199 H823" marker-end="url(#gd-detailed-head)"/>
+  <text class="gd-t-warn gd-bold" x="876" y="160" font-size="13" text-anchor="middle">If absolutely needed</text>
+  <rect class="gd-f-periwinkle" x="825" y="172" width="111" height="60" rx="10" stroke="var(--aimet-gd-blue, #2a2aea)" stroke-width="1.2"/>
+  <text class="gd-white" x="880.5" y="206.4" font-size="12.5" text-anchor="middle">QAT</text>
+  <text x="141" y="284.9" font-size="12.5" text-anchor="middle"><tspan class="gd-t-step">Step 1:</tspan> Find baseline</text>
+  <text x="141" y="299.9" font-size="12.5" text-anchor="middle">single precision</text>
+  <text x="318" y="294.4" font-size="12.5" text-anchor="middle"><tspan class="gd-t-step">Step 2:</tspan> Some mixed precision</text>
+  <text x="481" y="288.9" font-size="12.5" text-anchor="middle"><tspan class="gd-t-step">Step 3:</tspan> Automatic mixed</text>
+  <text x="481" y="303.9" font-size="12.5" text-anchor="middle">precision</text>
+  <text x="673" y="289.9" font-size="12.5" text-anchor="middle"><tspan class="gd-t-step">Step 4:</tspan> Advanced PTQ</text>
+  <text x="673" y="304.9" font-size="12.5" text-anchor="middle">techniques</text>
+  <text x="859" y="288.9" font-size="12.5" text-anchor="middle"><tspan class="gd-t-step">Step 5:</tspan> Quantization</text>
+  <text x="859" y="303.9" font-size="12.5" text-anchor="middle">aware training</text>
+  <text class="gd-t-violet-text gd-bold" x="446" y="343" font-size="13.5" text-anchor="middle">Using aimet-onnx</text>
+  <text class="gd-t-violet-text gd-bold" x="876" y="340" font-size="13.5" text-anchor="middle">Using aimet-torch</text>
+  <path class="gd-arrow" d="M737,231 V395" marker-end="url(#gd-detailed-head)"/>
+  <path class="gd-arrow" d="M917,232 V395" marker-end="url(#gd-detailed-head)"/>
+  <path class="gd-arrow" d="M917,397 H52 V218" marker-end="url(#gd-detailed-head)"/>
+</svg>

@@ -291,7 +291,7 @@ if __name__ == "__main__":
         type=str,
         default=default_logdir,
         help="Path to a directory for logging.\
-                              Default value is 'benchmark_output/weight_svd_<Y-m-d-H-M-S>'",
+                              Default value is 'benchmark_output/QAT<Y-m-d-H-M-S>'",
     )
 
     parser.add_argument(

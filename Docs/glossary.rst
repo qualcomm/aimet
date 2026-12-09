@@ -24,7 +24,7 @@ Glossary
       A technique used to minimize :term:`quantization` errors by carefully selecting how to round weights. AdaRound is especially powerful in retaining accuracy of models that undergo aggressive :term:`quantization`.
 
    AI Model Efficiency Toolkit
-      An open-source software library providing a suite of :term:`quantization` and :term:`compression` technologies that reduce the computational load and memory usage of deep learning models.
+      An open-source software library providing a suite of :term:`quantization` technologies that reduce the computational load and memory usage of deep learning models.
 
    AIMET
       :term:`AI Model Efficiency Toolkit`.

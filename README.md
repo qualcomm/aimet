@@ -3,7 +3,7 @@
 
 [<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-overview.png" width="90" height="40">](https://qualcomm.github.io/aimet-pages/releases/latest/index.html)
 [<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-docs.png" width="90" height="40">](https://qualcomm.github.io/aimet-pages/releases/latest/index.html)
-[<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-install.png" width="90" height="40">](https://qualcomm.github.io/aimet-pages/releases/latest/overview/install/quick-start.html)
+[<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-install.png" width="90" height="40">](https://qualcomm.github.io/aimet-pages/releases/latest/get_started/quick_start.html)
 [<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-forum.png" width="90" height="40">](https://github.com/qualcomm/aimet/discussions)
 [<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-slack.png" width="90" height="40">](https://qualcomm-ai-hub.slack.com/archives/C08JKBE0UHY)
 [<img src="https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/readme/button-new.png" width="90" height="40">](https://qualcomm.github.io/aimet-pages/releases/latest/release_notes.html)
@@ -15,7 +15,7 @@
 AIMET improves the runtime performance of deep learning models by reducing compute load and memory footprint.
 Models quantized with AIMET facilitate its deployment on edge devices like mobile phones or laptops by reducing memory footprint.
 
-AIMET employs post-training and fine-tuning techniques to minimize accuracy loss during quantization and compression.
+AIMET employs post-training and fine-tuning techniques to minimize accuracy loss during quantization.
 AIMET supports models from the ONNX and PyTorch frameworks.
 
 ![How AIMET works](https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/how-it-works.png)
@@ -29,7 +29,6 @@ You can find models quantized with AIMET on [Qualcomm AI Hub Models](https://git
 ![Benefits of AIMET](https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/AImodelEfficency.png)
 
 * **Advanced quantization techniques**: Inference using integer runtimes is significantly faster than using floating-point runtimes. For example, models run 5x-15x faster on the Qualcomm Hexagon DSP than on the Qualcomm Kyro CPU. In addition, 8-bit precision models have a 4x smaller footprint than 32-bit precision models. However, maintaining model accuracy when quantizing ML models is often challenging. AIMET solves this using novel techniques like Data-Free Quantization that provide state-of-the-art INT8 results on several popular models.
-* **Supports advanced model compression techniques** that enable models to run faster at inference-time and require less memory
 * **AIMET is designed to automate optimization** of neural networks avoiding time-consuming and tedious manual tweaking. AIMET also provides user-friendly APIs that allow users to make calls directly from their [PyTorch](https://pytorch.org) pipelines.
 
 Please visit the [AIMET on Github Pages](https://qualcomm.github.io/aimet-pages/index.html) for more details.
@@ -38,32 +37,32 @@ Please visit the [AIMET on Github Pages](https://qualcomm.github.io/aimet-pages/
 
 [aimet-onnx](https://pypi.org/project/aimet-onnx/) and [aimet-torch](https://pypi.org/project/aimet-torch/) is available on PyPI.
 
-Check our [Quick Start](https://qualcomm.github.io/aimet-pages/releases/latest/overview/install/quick-start.html) to get started with latest AIMET package.
+Check our [Quick Start](https://qualcomm.github.io/aimet-pages/releases/latest/get_started/quick_start.html) to get started with latest AIMET package.
 
 ### Build from source
 
-To build the latest AIMET code from the source, see [Build, install and run AIMET from source](https://qualcomm.github.io/aimet-pages/releases/latest/overview/install/build_from_source.html#build-from-source)
+To build the latest AIMET code from the source, see [Build, install and run AIMET from source](https://qualcomm.github.io/aimet-pages/releases/latest/get_started/build_from_source.html#build-from-source)
 
 
 ## Supported Features
 
 ### Post-Training Quantization(PTQ)
 
-[Check out guide](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/ptq.html) to get started on PTQ technique.
+[Check out guide](https://qualcomm.github.io/aimet-pages/releases/latest/guide/calibrate.html) to get started on PTQ technique.
 
 Following table summarizes basic technique such as `Calibration` to advanced techniques such as `SeqMSE` and `Adaptive Rounding(AdaRound)` that you can use with AIMET.
 
 | Technique | ONNX | PyTorch | What does it do? |
 | -- | -- | -- | -- |
-| [Calibration](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/ptq.html) | ✅ | ✅ | Computes Quantization parameters |
-| [AdaRound](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/adaround.html) | ✅ | ✅ | Rounds quantized weights |
-| [SeqMSE](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/seq_mse.html) | ✅ | ✅ | Optimizes encodings for each layer |
-| [BatchNorm Folding](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/bnf.html) | ✅ | ✅ | Folds batchnorm to bridge the gap between simulation and on-target |
-| [Cross Layer Equalization](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/cle.html) | ✅ | ✅ | Rescales the weight to reduce range imbalance |
-| [BatchNorm re-estimation](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/bn.html) | ✅ | ✅ | Re-estimates batchnorm statistics |
-| [AdaScale](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/adascale.html) | ✅ | ✅ | Learns per-weight scales via blockwise optimization to minimize quantization error |
-| [OmniQuant](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/omniquant.html) | ❌ | ✅ | Optimizes quantized weights |
-| [SpinQuant](https://qualcomm.github.io/aimet-pages/releases/latest/ptq_techniques/spinquant.html) | ✅ | ✅ | Reduces activation outliers via Hadamard rotations |
+| [Calibration](https://qualcomm.github.io/aimet-pages/releases/latest/guide/calibrate.html) | ✅ | ✅ | Computes Quantization parameters |
+| [AdaRound](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/weight_optimization/adaround.html) | ✅ | ✅ | Rounds quantized weights |
+| [SeqMSE](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/weight_optimization/seq_mse.html) | ✅ | ✅ | Optimizes encodings for each layer |
+| [BatchNorm Folding](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/transforms/bnf.html) | ✅ | ✅ | Folds batchnorm to bridge the gap between simulation and on-target |
+| [Cross Layer Equalization](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/transforms/cle.html) | ✅ | ✅ | Rescales the weight to reduce range imbalance |
+| [BatchNorm re-estimation](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/transforms/bn.html) | ✅ | ✅ | Re-estimates batchnorm statistics |
+| [AdaScale](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/weight_optimization/adascale.html) | ✅ | ✅ | Learns per-weight scales via blockwise optimization to minimize quantization error |
+| [OmniQuant](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/weight_optimization/omniquant.html) | ❌ | ✅ | Optimizes quantized weights |
+| [SpinQuant](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/transforms/spinquant.html) | ✅ | ✅ | Reduces activation outliers via Hadamard rotations |
 
 ### Quantization Aware Training(QAT)
 
@@ -73,18 +72,11 @@ If you want to use both QAT and some of the advanced [PTQ techniques from AIMET]
 
 ![QAT workflow](https://qaihub-public-assets.s3.us-west-2.amazonaws.com/aimet/docs/assets/images/workflow/qat.png)
 
-Check detailed [QAT guide here](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/qat.html)
-
-### Model Compression
-
-* *Spatial SVD*: Tensor decomposition technique to split a large layer into two smaller ones
-* *Channel Pruning*: Removes redundant input channels from a layer and reconstructs layer weights
-* *Per-layer compression-ratio selection*: Automatically selects how much to compress each layer in the model
+Check detailed [QAT guide here](https://qualcomm.github.io/aimet-pages/releases/latest/techniques/training/qat.html)
 
 ### Visualization
 
 * *Weight ranges*: Inspect visually if a model is a candidate for applying the Cross Layer Equalization technique. And the effect after applying the technique
-* *Per-layer compression sensitivity*: Visually get feedback about the sensitivity of any given layer in the model to compression
 
 ## Results
 AIMET can quantize an existing 32-bit floating-point model to an 8-bit fixed-point model without sacrificing much accuracy and without model fine-tuning.
@@ -176,29 +168,6 @@ The DFQ method applied to several popular networks, such as MobileNet-v2 and Res
   <tr>
     <td>INT8</td>
     <td align="center">10.22%</td>
-  </tr>
-</table>
-
-<br>
-
-<h4>Model Compression</h4>
-<p>AIMET can also significantly compress models. For popular models, such as Resnet-50 and Resnet-18, compression with spatial SVD plus channel pruning achieves 50% MAC (multiply-accumulate) reduction while retaining accuracy within approx. 1% of the original uncompressed model.</p>
-
-<table style="width:50%">
-  <tr>
-    <th>Models</th>
-    <th>Uncompressed model</th>
-    <th>50% Compressed model</th>
-  </tr>
-  <tr>
-    <td>ResNet18 (top1)</td>
-    <td align="center">69.76%</td>
-    <td align="center">68.56%</td>
-  </tr>
-  <tr>
-    <td>ResNet 50 (top1)</td>
-    <td align="center">76.05%</td>
-    <td align="center">75.75%</td>
   </tr>
 </table>
 

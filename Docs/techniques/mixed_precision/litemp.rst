@@ -20,7 +20,8 @@ Step 2: Precision Adjustment via Lite-MP
 
 Using the sensitivity report, AIMET Lite-MP sorts layers by their PSNR degradation. The layers with the highest sensitivity—those causing the greatest drop in PSNR—are selected and converted to higher precision to preserve model performance.
 
-.. image:: ../../images/LiteMixedPrecisionWorkflow.png
+.. raw:: html
+   :file: ../../images/guide/lite_mp_workflow.svg
 
 Lite-MP can quickly determine mixed-precision configuration, balancing the model accuracy with inference latency.
 

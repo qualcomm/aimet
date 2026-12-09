@@ -17,15 +17,25 @@ Quantize trained models. :aimet-accent:`Keep the accuracy.`
    :hidden:
    :includehidden:
    :maxdepth: 2
+   :caption: Learn
 
-   Overview <overview/index>
-   Tutorials <tutorials/index>
+   Get started <get_started/index>
+   Guide: Non-GenAI models <guide/index>
+   Guide: GenAI models <genai_guide/index>
+   Examples <examples/index>
+
+.. toctree::
+   :hidden:
+   :includehidden:
+   :maxdepth: 2
+   :caption: Reference
+
    Techniques <techniques/index>
-   PTQ Techniques <ptq_techniques/index>
-   API Reference <apiref/index>
-   Release Notes <release_notes>
-   External Resources <external/index>
+   API reference <apiref/index>
+   Specifications <specs/index>
+   Release notes <release_notes>
    Glossary <glossary>
+   External resources <external/index>
 
 .. The landing page layout (two-column hero, card grid) is styled in
    _static/aimet-lumina.css under "Landing page"; the hero animation is
@@ -47,8 +57,8 @@ Quantize trained models. :aimet-accent:`Keep the accuracy.`
 
       .. container:: aimet-ctas
 
-         :doc:`Quick start <overview/install/quick-start>`
-         :doc:`What is AIMET? <overview/index>`
+         :doc:`Quick start <get_started/quick_start>`
+         :doc:`What is AIMET? <get_started/index>`
 
       .. container:: aimet-frameworks
 
@@ -79,67 +89,77 @@ Quantize trained models. :aimet-accent:`Keep the accuracy.`
 .. grid:: 1 2 3 3
    :class-container: aimet-cards
 
-   .. grid-item-card:: Overview
-      :link: overview/index
+   .. grid-item-card:: What is AIMET?
+      :link: get_started/index
       :link-type: doc
 
       .. rst-class:: aimet-tag
 
       Start
 
-      What AIMET is and how you can use it.
+      What AIMET does, how it works, and which package to use.
 
-   .. grid-item-card:: Quick Start Guide
-      :link: overview/install/quick-start
+   .. grid-item-card:: Quick start
+      :link: get_started/quick_start
       :link-type: doc
 
       .. rst-class:: aimet-tag
 
       Start
 
-      Install AIMET and quantize your first model.
+      Install AIMET and simulate your first quantized model.
 
-   .. grid-item-card:: Tutorials
-      :link: tutorials/index
+   .. grid-item-card:: Quantization essentials
+      :link: get_started/essentials
+      :link-type: doc
+
+      .. rst-class:: aimet-tag
+
+      Start
+
+      The handful of concepts every guide assumes.
+
+   .. grid-item-card:: Guide: Non-GenAI models
+      :link: guide/index
       :link-type: doc
 
       .. rst-class:: aimet-tag
 
       Learn
 
-      Curated walkthroughs of quantization workflows and other techniques.
+      Step-by-step: quantize vision, audio, and other non-generative models.
 
-   .. grid-item-card:: Example Notebooks
-      :link: tutorials/notebooks
+   .. grid-item-card:: Guide: GenAI models
+      :link: genai_guide/index
       :link-type: doc
 
       .. rst-class:: aimet-tag
 
       Learn
 
-      End-to-end quantization and compression examples, downloadable as Jupyter notebooks.
+      Step-by-step: quantize LLMs and VLMs to INT4 weights with ``aimet-onnx``.
 
-   .. grid-item-card:: Quantization User Guide
+   .. grid-item-card:: Example notebooks
+      :link: examples/index
+      :link-type: doc
+
+      .. rst-class:: aimet-tag
+
+      Learn
+
+      End-to-end examples, downloadable as Jupyter notebooks.
+
+   .. grid-item-card:: Techniques
       :link: techniques/index
       :link-type: doc
 
       .. rst-class:: aimet-tag
 
-      Apply
+      Reference
 
-      A high-level explanation of how to use AIMET to optimize a model.
+      How each quantization technique works, when to use it, and how to configure it.
 
-   .. grid-item-card:: PTQ Techniques
-      :link: ptq_techniques/index
-      :link-type: doc
-
-      .. rst-class:: aimet-tag
-
-      Apply
-
-      How to apply each post-training quantization technique.
-
-   .. grid-item-card:: API Reference
+   .. grid-item-card:: API reference
       :link: apiref/index
       :link-type: doc
 
@@ -147,9 +167,9 @@ Quantize trained models. :aimet-accent:`Keep the accuracy.`
 
       Reference
 
-      A detailed look at the AIMET API.
+      Every public ``aimet_onnx`` and ``aimet_torch`` API.
 
-   .. grid-item-card:: Release Notes
+   .. grid-item-card:: Release notes
       :link: release_notes
       :link-type: doc
 
@@ -158,13 +178,3 @@ Quantize trained models. :aimet-accent:`Keep the accuracy.`
       Reference
 
       New features and fixes in this release.
-
-   .. grid-item-card:: Glossary
-      :link: glossary
-      :link-type: doc
-
-      .. rst-class:: aimet-tag
-
-      Reference
-
-      Terms and acronyms used on this site.
