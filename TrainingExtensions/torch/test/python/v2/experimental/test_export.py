@@ -303,6 +303,62 @@ def test_triton(tmp_path: Path):
         assert torch.equal(ep_builtin.module()(x), ep_triton.module()(x))
 
 
+@torch.no_grad()
+@pytest.mark.parallel
+def test_export_int32_bias():
+    """
+    Given: QuantizationSimModel with a weight quantizer but no bias quantizer
+    When: Export sim with aimet_torch.export.export
+    Then: An int32 bias quantizer should be created on the fly for export,
+          and the original sim model should be left with no bias quantizer
+    """
+    model = torch.nn.Linear(10, 10, bias=True)
+    x = torch.randn(1, 10)
+    sim = QuantizationSimModel(model, x, config_file="htp_v69")
+    sim.compute_encodings(lambda m: m(x))
+
+    qmodule = sim.model
+    assert qmodule.param_quantizers["bias"] is None
+
+    input_scale = qmodule.input_quantizers[0].get_scale()
+    weight_scale = qmodule.param_quantizers["weight"].get_scale()
+
+    sim_out = sim.model(x)
+    ep = export(sim.model, args=(x,))
+
+    """
+    Then: sim model's bias quantizer should remain untouched after export
+    """
+    assert qmodule.param_quantizers["bias"] is None
+
+    """
+    Then: Bias should be quantized to int32 feeding into the linear op
+    """
+    linear_node = next(
+        node for node in ep.graph.nodes if node.target == torch.ops.aten.linear.default
+    )
+    bias_dq = linear_node.args[2]
+    assert (
+        bias_dq.target.overloadpacket
+        == torch.ops.quantized_decomposed.dequantize_per_channel
+    )
+    (bias_q,) = bias_dq.all_input_nodes[:1]
+    assert bias_q.args[-1] == torch.int32
+
+    """
+    Then: Bias scale should be equal to input_scale * weight_scale
+    """
+    scale_node = bias_q.args[1]
+    scale_target = next(
+        spec.target
+        for spec in ep.graph_signature.input_specs
+        if spec.arg.name == scale_node.name
+    )
+    bias_scale = ep.state_dict[scale_target]
+    expected_bias_scale = (input_scale * weight_scale).flatten()
+    assert torch.allclose(bias_scale.flatten(), expected_bias_scale)
+
+
 @pytest.mark.parallel
 def test_fp_model():
     """
@@ -669,7 +725,7 @@ def test_compute_encodings_activation_passthrough():
 
     ep.finalize()
 
-    weight_scale = ep.state_dict["p_weight_qdq_scale"].reshape(-1, 1)
+    weight_scale = ep.state_dict["p_weight_dq_scale"].reshape(-1, 1)
     weight_qdq = quantize_dequantize(
         model.weight,
         scale=weight_scale,

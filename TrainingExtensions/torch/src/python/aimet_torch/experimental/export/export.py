@@ -4,7 +4,7 @@
 # pylint: disable=protected-access
 import itertools
 import contextlib
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Mapping, Any
 from packaging.version import parse
 import torch
 from torch.export import ExportedProgram
@@ -24,7 +24,13 @@ from ._utils import (
 __all__ = ["export"]
 
 
-def export(mod: torch.nn.Module, *args, **kwargs) -> ExportedProgram:
+def export(
+    mod: torch.nn.Module,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any] | None = None,
+    *additional_args,
+    **additional_kwargs,
+) -> ExportedProgram:
     """
     Export :class:`QuantizationSimModel` to ExportedProgram with
     quantization ops embedded in the aten graph.
@@ -56,7 +62,9 @@ def export(mod: torch.nn.Module, *args, **kwargs) -> ExportedProgram:
         for param_or_buffer in itertools.chain(mod.parameters(), mod.buffers())
     ):
         # No quantizer or quantized tensor. Export directly without extra processing
-        return torch.export.export(mod, *args, **kwargs)
+        return torch.export.export(
+            mod, args, kwargs, *additional_args, **additional_kwargs
+        )
 
     #  If no quantizers are initialized, raise error
     if not any(qtzr.is_initialized() for qtzr in quantizers):
@@ -88,10 +96,19 @@ def export(mod: torch.nn.Module, *args, **kwargs) -> ExportedProgram:
             )
         )
 
+    from aimet_torch.onnx import _concretize_int32_bias_quantizers
+
     # Pre-compute scale and offset to omit verbose
     # scale/offset derivation logic in the exported graph
-    with _duplicate_shared_weights(mod), _precompute_encodings(mod), torch.no_grad():
-        ep = torch.export.export(mod, *args, **kwargs)
+    with (
+        torch.no_grad(),
+        _duplicate_shared_weights(mod),
+        _concretize_int32_bias_quantizers(mod, args, kwargs),
+        _precompute_encodings(mod),
+    ):
+        ep = torch.export.export(
+            mod, args, kwargs, *additional_args, **additional_kwargs
+        )
 
     return _post_process(ep)
 
@@ -357,10 +374,7 @@ def _is_qdq_op(node: torch.fx.Node) -> bool:
 
 
 def _try_fold_scale_and_zp(q_dq_node: torch.fx.Node, ep: ExportedProgram):
-    if (
-        len(q_dq_node.all_input_nodes) > 1
-        and q_dq_node.all_input_nodes[1].op != "placeholder"
-    ):
+    if len(q_dq_node.all_input_nodes) > 1:
         scale: torch.Tensor = _eval_node(q_dq_node.all_input_nodes[1], ep)
         scale_placeholder: torch.fx.Node = _insert_placeholder(
             ep,
@@ -371,10 +385,7 @@ def _try_fold_scale_and_zp(q_dq_node: torch.fx.Node, ep: ExportedProgram):
         )
         q_dq_node.replace_input_with(q_dq_node.all_input_nodes[1], scale_placeholder)
 
-    if (
-        len(q_dq_node.all_input_nodes) > 2
-        and q_dq_node.all_input_nodes[2].op != "placeholder"
-    ):
+    if len(q_dq_node.all_input_nodes) > 2:
         zero_point: torch.Tensor = _eval_node(q_dq_node.all_input_nodes[2], ep)
         zero_point_placeholder: torch.fx.Node = _insert_placeholder(
             ep,
