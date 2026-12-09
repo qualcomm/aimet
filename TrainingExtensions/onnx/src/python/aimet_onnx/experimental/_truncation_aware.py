@@ -195,7 +195,7 @@ def create_truncation_aware_session(
     TopologicalSortPass()(model)
 
     session = aimet_onnx.utils.OrtInferenceSession(
-        onnx_ir.to_proto(model),
+        model,
         sim.providers,
         sim._ort_session_options,
         sim._path,

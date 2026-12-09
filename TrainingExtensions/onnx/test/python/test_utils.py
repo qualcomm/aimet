@@ -5,7 +5,6 @@
 import gc
 import os
 import tempfile
-import types
 
 import onnx
 import onnx_ir
@@ -1381,57 +1380,105 @@ class TestORTInferenceSession:
         gc.collect()
         assert not os.path.exists(model_dir)
 
-    @pytest.mark.parametrize("save_as_external_data", [True, False])
-    def test_onnx_ir_model_is_not_copied(self, monkeypatch, save_as_external_data):
-        """
-        An onnx_ir model is saved as is: its weights are not deep-copied (at LLM scale that
-        costs minutes and a second copy of the model in memory), the model is left unchanged,
-        and only initializers above 1 MiB are saved as external data
-        """
-        weight = np.random.randn(1024, 512).astype(np.float32)  # 2 MiB
-        bias = np.random.randn(512).astype(np.float32)  # 2 KiB
-        model = onnx_ir.from_proto(
-            models_for_tests.make_model(
-                helper.make_graph(
-                    [
-                        helper.make_node("MatMul", ["x", "weight"], ["xw"]),
-                        helper.make_node("Add", ["xw", "bias"], ["y"]),
-                    ],
-                    "graph",
-                    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1024])],
-                    [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 512])],
-                    initializer=[
-                        numpy_helper.from_array(weight, "weight"),
-                        numpy_helper.from_array(bias, "bias"),
-                    ],
-                )
-            )
+    @staticmethod
+    def _model_with_large_weight():
+        # The 2 MiB weight is above the 1 MiB external-data threshold, the bias below it
+        weight = (
+            np.random.default_rng(0).standard_normal((512, 1024)).astype(np.float32)
         )
-        serialized = onnx_ir.to_proto(model).SerializeToString()
+        bias = np.random.default_rng(1).standard_normal((1024,)).astype(np.float32)
+        graph = helper.make_graph(
+            [
+                helper.make_node("MatMul", ["x", "weight"], ["y"], name="matmul"),
+                helper.make_node("Add", ["y", "bias"], ["out"], name="add"),
+            ],
+            "large_weight",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 512])],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 1024])],
+            [
+                numpy_helper.from_array(weight, "weight"),
+                numpy_helper.from_array(bias, "bias"),
+            ],
+        )
+        return helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8
+        )
 
-        def no_deepcopy(*_):
-            raise AssertionError("an onnx_ir model must not be deep-copied")
+    @pytest.mark.parametrize("save_as_external_data", [True, False])
+    @pytest.mark.parametrize("user_dir", [True, False])
+    @pytest.mark.parametrize("as_ir", [True, False])
+    def test_session_from_model(self, save_as_external_data, user_dir, as_ir):
+        """
+        Given: A model with a weight above the external-data threshold, as a ModelProto or onnx_ir
+        When: A session is built from it
+        Then: The session gives the model's output, and external data is written only if requested
+        """
+        proto = self._model_with_large_weight()
+        weight, bias = (numpy_helper.to_array(t) for t in proto.graph.initializer)
+        x = np.random.default_rng(2).standard_normal((1, 512)).astype(np.float32)
 
-        monkeypatch.setattr(utils, "copy", types.SimpleNamespace(deepcopy=no_deepcopy))
         with tempfile.TemporaryDirectory() as tmp_dir:
-            session = OrtInferenceSession(
-                model,
+            session = utils.OrtInferenceSession(
+                onnx_ir.from_proto(proto) if as_ir else proto,
                 ["CPUExecutionProvider"],
-                path=tmp_dir,
+                path=tmp_dir if user_dir else None,
                 save_as_external_data=save_as_external_data,
             )
-            assert onnx_ir.to_proto(model).SerializeToString() == serialized
-
-            saved = onnx.load(
-                os.path.join(tmp_dir, "model.onnx"), load_external_data=False
+            assert (session.model_dir is None) == user_dir
+            (actual,) = session.run(None, {"x": x})
+            data_file = os.path.join(
+                tmp_dir if user_dir else session.model_dir, "model.onnx.data"
             )
-            locations = {t.name: t.data_location for t in saved.graph.initializer}
-            assert locations["bias"] == TensorProto.DEFAULT
-            assert locations["weight"] == (
-                TensorProto.EXTERNAL if save_as_external_data else TensorProto.DEFAULT
-            )
-
-            x = np.random.randn(1, 1024).astype(np.float32)
-            (y,) = session.run(None, {"x": x})
-            np.testing.assert_allclose(y, x @ weight + bias, rtol=1e-4, atol=1e-4)
+            assert os.path.exists(data_file) == save_as_external_data
             del session
+
+        np.testing.assert_allclose(actual, x @ weight + bias, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.parametrize("save_as_external_data", [True, False])
+    def test_proto_model_unchanged(self, save_as_external_data):
+        """
+        Given: A ModelProto whose weight is above the external-data threshold
+        When: A session is built from it
+        Then: The proto is unchanged and still holds its weights in memory
+        """
+        proto = self._model_with_large_weight()
+        proto_before = proto.SerializeToString()
+
+        session = utils.OrtInferenceSession(
+            proto, ["CPUExecutionProvider"], save_as_external_data=save_as_external_data
+        )
+        del session
+
+        assert proto.SerializeToString() == proto_before
+        assert not any(
+            onnx.external_data_helper.uses_external_data(t)
+            for t in proto.graph.initializer
+        )
+
+    def test_ir_model_unchanged(self):
+        """
+        Given: An onnx_ir model whose weight is above the external-data threshold
+        When: A session is built from it with external data
+        Then: The model still holds the same in-memory tensors, and the proto it views is unchanged
+        """
+        proto = self._model_with_large_weight()
+        proto_before = proto.SerializeToString()
+        model = onnx_ir.from_proto(proto)
+        tensors = {
+            name: value.const_value for name, value in model.graph.initializers.items()
+        }
+
+        session = utils.OrtInferenceSession(
+            model, ["CPUExecutionProvider"], save_as_external_data=True
+        )
+        del session
+
+        assert list(model.graph.initializers) == list(tensors)
+        for name, value in model.graph.initializers.items():
+            assert value.const_value is tensors[name]
+            assert not isinstance(value.const_value, onnx_ir.ExternalTensor)
+        np.testing.assert_array_equal(
+            model.graph.initializers["weight"].const_value.numpy(),
+            numpy_helper.to_array(proto.graph.initializer[0]),
+        )
+        assert proto.SerializeToString() == proto_before

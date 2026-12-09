@@ -1139,12 +1139,11 @@ class QuantizationSimModel:
                 and value not in graph.outputs
             )
         )
-        observed_proto = onnx_ir.to_proto(observed)
         if dummy_input is None:
             dummy_input = ir_utils.make_dummy_input(observed)
         # The sim's providers, not just CPU: ORT's CPU EP lacks many bfloat16 kernels
         sess = OrtInferenceSession(
-            observed_proto,
+            observed,
             self.providers,
             session_options=self._ort_session_options,
             path=self._path,

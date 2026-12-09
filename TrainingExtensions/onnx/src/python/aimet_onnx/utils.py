@@ -390,6 +390,15 @@ def add_hook_to_get_activation(model: ModelProto, name: str) -> ValueInfoProto:
     """
     val_info = onnx.helper.ValueInfoProto()
     val_info.name = name
+    # onnx_ir keeps a single Value per name across inputs/outputs/value_info, so if `name`
+    # already has a declared type elsewhere (e.g. it is itself a graph input), carry that type
+    # over here too. Otherwise this blank declaration would win the collapse and wipe it out.
+    for existing in itertools.chain(
+        model.graph.input, model.graph.value_info, model.graph.output
+    ):
+        if existing.name == name and existing.HasField("type"):
+            val_info.type.CopyFrom(existing.type)
+            break
     model.graph.output.append(val_info)
     return val_info
 
@@ -644,7 +653,9 @@ class OrtInferenceSession(InferenceSession):
         """
         Build and return onnxruntime inference session
 
-        :param model: onnx model, onnx_ir model or path to onnx model
+        :param model: onnx model, onnx_ir model or path to onnx model. The model is saved
+            without copying its tensors and is left unchanged. Its tensors must not already be
+            stored in ``<path>/model.onnx.data``, since that file is overwritten
         :param providers: providers to execute onnxruntime
         :param session_options: onnxruntime session options
         :param path: path where to store model external data
@@ -657,30 +668,20 @@ class OrtInferenceSession(InferenceSession):
                 self.model_dir = tempfile.mkdtemp()
                 path = self.model_dir
             model_path = os.path.join(path, "model.onnx")
-        if isinstance(model, onnx_ir.Model):
-            # onnx_ir.save leaves the model unchanged, so unlike a ModelProto it needs no copy
+            if isinstance(model, ModelProto):
+                # Zero-copy view: tensors are read from the proto one at a time while saving.
+                # Saving the proto itself would need a deepcopy (1x weights) to avoid growing it.
+                model = onnx_ir.from_proto(model)
+            # onnx_ir.save restores every initializer afterwards, so the model is left unchanged
             onnx_ir.save(
                 model,
                 model_path,
-                external_data="model.onnx.data" if save_as_external_data else None,
+                external_data=(
+                    Path(model_path).name + ".data" if save_as_external_data else None
+                ),
                 # Prevents Split's split_sizes input from being externalized
                 size_threshold_bytes=1024**2,
             )
-        elif isinstance(model, ModelProto):
-            # Use a deep copy to avoid memory accumulation in the original model.
-            # Protobuf doesn't release memory when fields are cleared - it allocates new memory on reload.
-            # This causes the ModelProto to grow by the weight size on each call. By operating on a
-            # disposable copy, we take a temporary memory hit but avoid permanent growth in the original.
-            model_copy = copy.deepcopy(model)
-            onnx.save_model(
-                model_copy,
-                model_path,
-                save_as_external_data=save_as_external_data,
-                location=Path(model_path).name + ".data",
-                # Prevents Split's split_sizes input from being externalized
-                size_threshold=1024**2,
-            )
-            del model_copy
         else:
             model_path = model
 

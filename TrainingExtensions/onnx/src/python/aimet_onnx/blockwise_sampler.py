@@ -30,7 +30,6 @@ change. It keeps the cache in memory, with no disk offload, and doesn't resume f
 checkpoint.
 """
 
-import os
 import tempfile
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
@@ -468,12 +467,6 @@ def _build_session(
     subgraph_model = onnx_ir.Model(
         graph, ir_version=model.ir_version, functions=list(model.functions.values())
     )
-    path = os.path.join(tempdir, "subgraph.onnx")
-    onnx_ir.save(
-        subgraph_model,
-        path,
-        external_data="subgraph.data",
-        # Prevents Split's split_sizes input from being externalized
-        size_threshold_bytes=1024**2,
+    return OrtInferenceSession(
+        subgraph_model, providers, path=tempdir, session_options=session_options
     )
-    return OrtInferenceSession(path, providers, session_options=session_options)
