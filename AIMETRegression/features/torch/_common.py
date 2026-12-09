@@ -42,7 +42,7 @@ import aimet_torch
 from torch.utils.data import DataLoader
 from qai_hub_models.datasets import BaseDataset
 from AIMETRegression.evaluation.calibration import instantiate_calibration_dataset
-from qai_hub_models.utils.evaluate.helpers import get_deterministic_sample
+from AIMETRegression.utils import get_deterministic_sample
 from aimet_torch.nn import QuantizationMixin
 
 __all__ = [

@@ -31,12 +31,10 @@ from tqdm import tqdm
 
 from qai_hub_models.datasets import BaseDataset, DatasetSplit, instantiate_dataset
 from qai_hub_models.utils.base_model import BaseModel
-from qai_hub_models.utils.evaluate.helpers import (
-    get_deterministic_sample,
-    DatasetFromIOTuples,
-)
+from qai_hub_models.utils.evaluate.helpers import DatasetFromIOTuples
 
 from AIMETRegression.features.torch.utils import ensure_device_patch
+from AIMETRegression.utils import get_deterministic_sample
 
 
 def load_torch_dataset(qai_hub_model: BaseModel, dataset_cls: type[BaseDataset]):

@@ -26,6 +26,8 @@ from qai_hub_models.utils.input_spec import InputSpec
 from qai_hub_models.utils.onnx.helpers import extract_io_types_from_onnx_model
 from qai_hub_models.utils.onnx.torch_wrapper import OnnxSessionTorchWrapper
 
+from AIMETRegression.utils import get_deterministic_sample
+
 __all__ = [
     "instantiate_calibration_dataset",
     "get_calibration_dataloader",
@@ -73,7 +75,7 @@ def get_calibration_dataloader(
     """Deterministic calibration DataLoader, with num_samples clamped to dataset size."""
     dataset = instantiate_calibration_dataset(model, calib_cls)
     num_samples = max(1, min(num_samples, len(dataset)))
-    return dataset.get_dataloader(num_samples, samples_per_batch)
+    return get_deterministic_sample(dataset, num_samples, samples_per_batch)
 
 
 def _per_sample_inputs(model_inputs: Any):
