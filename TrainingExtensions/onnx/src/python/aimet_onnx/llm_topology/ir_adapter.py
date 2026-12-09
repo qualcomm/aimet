@@ -197,6 +197,10 @@ class IrLlmTopology:
     :param past_key_output_names: Key-cache graph outputs in declaration order.
     :param past_value_input_names: Value-cache graph inputs in declaration order.
     :param past_value_output_names: Value-cache graph outputs in declaration order.
+    :param recurrent_state_input_names: Linear-attention state graph inputs in
+        declaration order; see :class:`~.topology_types.LlmTopology`.
+    :param recurrent_state_output_names: Linear-attention state graph outputs in
+        declaration order.
     :param active_norms: Active norms in topological order used to build the
         topology.
     :param hidden_size: Residual-stream hidden dimension (``None`` if not
@@ -214,6 +218,8 @@ class IrLlmTopology:
     past_key_output_names: List[str] = field(default_factory=list)
     past_value_input_names: List[str] = field(default_factory=list)
     past_value_output_names: List[str] = field(default_factory=list)
+    recurrent_state_input_names: List[str] = field(default_factory=list)
+    recurrent_state_output_names: List[str] = field(default_factory=list)
     active_norms: Optional[List[IrActiveNorm]] = None
     hidden_size: Optional[int] = None
     head_dim: Optional[int] = None
@@ -246,6 +252,8 @@ def resolve_topology(
         past_key_output_names=list(topology.past_key_output_names),
         past_value_input_names=list(topology.past_value_input_names),
         past_value_output_names=list(topology.past_value_output_names),
+        recurrent_state_input_names=list(topology.recurrent_state_input_names),
+        recurrent_state_output_names=list(topology.recurrent_state_output_names),
         active_norms=resolve_active_norms(topology.active_norms or [], ir_model),
         hidden_size=topology.hidden_size,
         head_dim=topology.head_dim,

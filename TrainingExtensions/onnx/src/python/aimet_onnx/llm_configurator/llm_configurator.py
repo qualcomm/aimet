@@ -251,6 +251,28 @@ def _warn_on_overridden_precision_request(
         )
 
 
+def _pair_recurrent_state_names(topology: LlmTopology) -> dict[str, str]:
+    """
+    Pairs each recurrent state input with the output that feeds it on the next call.
+
+    A state input ``<name>_in`` is fed the ``<name>_out`` output of the previous call.
+    """
+    outputs = {
+        name.removesuffix("_out"): name
+        for name in topology.recurrent_state_output_names
+    }
+    state_io = {}
+    for input_name in topology.recurrent_state_input_names:
+        output_name = outputs.get(input_name.removesuffix("_in"))
+        if output_name is None:
+            raise RuntimeError(
+                f"topology contains recurrent state input {input_name} without a "
+                "matching output."
+            )
+        state_io[input_name] = output_name
+    return state_io
+
+
 def configure_llm(
     sim: QuantizationSimModel,
     topology: LlmTopology,
@@ -260,12 +282,17 @@ def configure_llm(
     lm_head_weight_type: Optional[qtype | str | QSpec] = None,
 ):
     """
-    Configures LLM QuantSim model precisions based on transformer topology and ties kv-cache quantizers.
+    Configures LLM QuantSim model precisions based on transformer topology and ties
+    kv-cache and recurrent state quantizers.
+
+    Every kv-cache and linear-attention state input shares the quantizer of the
+    output that feeds it on the next call.
 
     Args:
         sim (QuantizationSimModel): QuantSim to configure
         topology (LlmTopology): Extracted LLM topology.
-        kv_cache_type: Quantization precision for key/value cache tensors. If None, left unchanged.
+        kv_cache_type: Quantization precision for key/value cache tensors. If None,
+            left unchanged. Recurrent states keep their activation precision.
         backbone_weight_type: Quantization precision for all weighted MatMul,
             Gemm, and Conv layers in the backbone except the LM head. If None,
             left unchanged.
@@ -280,6 +307,8 @@ def configure_llm(
         raise RuntimeError(
             "topology contains different number of value cache inputs and outputs."
         )
+
+    state_io = _pair_recurrent_state_names(topology)
 
     kv_cache_io = {
         inp: out
@@ -299,6 +328,15 @@ def configure_llm(
     if kv_cache_io:
         logger.info("Tying KV cache quantizers")
         _tie_quantizers_for_kv_cache(sim, kv_cache_io)
+
+    if state_io:
+        # A state input only ever holds what its output produced on the previous
+        # call. Calibration can run every sample from an empty state (for example
+        # when the sequence length equals the context length), which would leave
+        # an untied input quantizer with a near-zero range that clips every real
+        # state during generation.
+        logger.info("Tying recurrent state quantizers")
+        _tie_quantizers_for_kv_cache(sim, state_io)
 
     original_precisions = _enabled_precisions(sim)
 

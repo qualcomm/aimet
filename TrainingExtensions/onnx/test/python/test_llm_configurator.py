@@ -721,6 +721,17 @@ class TestConfigureLlm:
         with pytest.raises(RuntimeError, match="cache inputs and outputs"):
             configure_llm(sim, topology)
 
+    def test_raises_on_unpaired_recurrent_state_names(self, sim):
+        """A state input must be fed by the output of the same name."""
+        topology = analyze_llm_topology(sim.model.model, STRUCTURAL_MODEL_TYPE)
+        topology.recurrent_state_input_names = ["recurrent_state_0_in"]
+        topology.recurrent_state_output_names = ["conv_state_0_out"]
+
+        with pytest.raises(
+            RuntimeError, match="recurrent_state_0_in without a matching"
+        ):
+            configure_llm(sim, topology)
+
     @pytest.mark.parametrize("with_lm_head", [True, False])
     @pytest.mark.parametrize("with_embedding", [True, False])
     def test_configures_headless_and_embeddingless_models(
@@ -941,6 +952,36 @@ def _two_layer_llm(request, tmp_path_factory, add_genai_tests_path):
         )
     )
     return entry.config.model_type, model
+
+
+@pytest.mark.parametrize(
+    "_two_layer_llm",
+    [pytest.param(("qwen3_5", ["ExportableLinearAttention"]), id="qwen3.5-text")],
+    indirect=True,
+)
+def test_ties_linear_attention_state_quantizers(_two_layer_llm):
+    """Each linear-attention state input shares the quantizer of the output feeding it.
+
+    Calibrating with the sequence length equal to the context length runs every
+    sample from an empty state, so an untied state input quantizer only ever sees
+    zeros and clips every real state during generation.
+    """
+    model_type, onnx_model = _two_layer_llm
+    sim = QuantizationSimModel(copy.deepcopy(onnx_model))
+    topology = analyze_llm_topology(sim.model.model, model_type)
+    states = ["conv_state_0", "recurrent_state_0"]
+    assert topology.recurrent_state_input_names == [f"{s}_in" for s in states]
+    assert topology.recurrent_state_output_names == [f"{s}_out" for s in states]
+
+    configure_llm(sim, topology)
+
+    conv_quantizer, recurrent_quantizer = (
+        sim.qc_quantize_op_dict[f"{state}_in"] for state in states
+    )
+    assert conv_quantizer is sim._get_enabled_quantizer("conv_state_0_out")
+    assert recurrent_quantizer is sim._get_enabled_quantizer("recurrent_state_0_out")
+    # Tying pairs each input with its own output, not the states of a layer together
+    assert conv_quantizer is not recurrent_quantizer
 
 
 def _quantizer_state(quantizer):

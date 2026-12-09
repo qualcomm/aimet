@@ -92,6 +92,17 @@ _PAST_VALUE_OUTPUT_NAME_PATTERN = re.compile(
     r"^(?:past_(?:value|v)_\d+(?:_out)?|present_value_\d+|present\.\d+\.value)$"
 )
 
+# Linear-attention states are replaced on every call instead of appended to, and
+# each output is fed back as the matching input of the next call. Matches
+# ``conv_state_<layer>``, ``recurrent_state_<layer>`` and ``ple_conv_state_<layer>``
+# with an ``_in`` suffix for inputs and an ``_out`` suffix for outputs.
+_RECURRENT_STATE_INPUT_NAME_PATTERN = re.compile(
+    r"^(?:(?:ple_)?conv|recurrent)_state_\d+_in$"
+)
+_RECURRENT_STATE_OUTPUT_NAME_PATTERN = re.compile(
+    r"^(?:(?:ple_)?conv|recurrent)_state_\d+_out$"
+)
+
 #: HF ``model_type`` values that :func:`analyze_llm_topology` analyzes by active
 #: norms rather than by HuggingFace module name. A VLM is listed under its
 #: top-level ``model_type``; ``qwen3_vl_text`` is also accepted for its backbone.
@@ -331,10 +342,18 @@ def get_llm_topology(
     result.past_value_output_names = _collect_matching_names_in_order(
         ir_model.graph.outputs, _PAST_VALUE_OUTPUT_NAME_PATTERN
     )
+    result.recurrent_state_input_names = _collect_matching_names_in_order(
+        ir_model.graph.inputs, _RECURRENT_STATE_INPUT_NAME_PATTERN
+    )
+    result.recurrent_state_output_names = _collect_matching_names_in_order(
+        ir_model.graph.outputs, _RECURRENT_STATE_OUTPUT_NAME_PATTERN
+    )
     _logger.debug("past_key inputs: %s", result.past_key_input_names)
     _logger.debug("past_value inputs: %s", result.past_value_input_names)
     _logger.debug("past_key outputs: %s", result.past_key_output_names)
     _logger.debug("past_value outputs: %s", result.past_value_output_names)
+    _logger.debug("recurrent state inputs: %s", result.recurrent_state_input_names)
+    _logger.debug("recurrent state outputs: %s", result.recurrent_state_output_names)
 
     _logger.info(
         "Backbone: %d block(s), embed_tokens=%s, lm_head=%s.",
@@ -691,6 +710,12 @@ def _build_named_topology(
     )
     result.past_value_output_names = _collect_matching_names_in_order(
         ir_model.graph.outputs, _PAST_VALUE_OUTPUT_NAME_PATTERN
+    )
+    result.recurrent_state_input_names = _collect_matching_names_in_order(
+        ir_model.graph.inputs, _RECURRENT_STATE_INPUT_NAME_PATTERN
+    )
+    result.recurrent_state_output_names = _collect_matching_names_in_order(
+        ir_model.graph.outputs, _RECURRENT_STATE_OUTPUT_NAME_PATTERN
     )
     return result
 

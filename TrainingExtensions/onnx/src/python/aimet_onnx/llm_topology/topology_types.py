@@ -179,6 +179,13 @@ class LlmTopology:
     :param past_key_output_names: Key-cache graph outputs in declaration order.
     :param past_value_input_names: Value-cache graph inputs in declaration order.
     :param past_value_output_names: Value-cache graph outputs in declaration order.
+    :param recurrent_state_input_names: Linear-attention state graph inputs
+        (``conv_state_*_in``, ``recurrent_state_*_in`` and
+        ``ple_conv_state_*_in``) in declaration order. Unlike the KV cache, a
+        state is replaced rather than appended to on every call, and each
+        input is fed the output of the same name from the previous call.
+    :param recurrent_state_output_names: Linear-attention state graph outputs
+        (``*_out``) in declaration order.
     :param active_norms: Active norms in topological order used to build the
         topology.
     :param hidden_size: Residual-stream hidden dimension (``None`` if not
@@ -196,6 +203,8 @@ class LlmTopology:
     past_key_output_names: List[str] = field(default_factory=list)
     past_value_input_names: List[str] = field(default_factory=list)
     past_value_output_names: List[str] = field(default_factory=list)
+    recurrent_state_input_names: List[str] = field(default_factory=list)
+    recurrent_state_output_names: List[str] = field(default_factory=list)
     active_norms: Optional[List[ActiveNorm]] = None
     hidden_size: Optional[int] = None
     head_dim: Optional[int] = None

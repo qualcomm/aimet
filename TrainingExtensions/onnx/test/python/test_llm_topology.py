@@ -57,6 +57,8 @@ from aimet_onnx.llm_topology.topology import (
     _PAST_KEY_OUTPUT_NAME_PATTERN,
     _PAST_VALUE_INPUT_NAME_PATTERN,
     _PAST_VALUE_OUTPUT_NAME_PATTERN,
+    _RECURRENT_STATE_INPUT_NAME_PATTERN,
+    _RECURRENT_STATE_OUTPUT_NAME_PATTERN,
     _collect_matching_names_in_order,
     _infer_hidden_size,
     analyze_llm_topology_by_norm_count,
@@ -551,6 +553,43 @@ class TestDecoderRoleMap:
     def test_kv_cache_name_patterns(self, pattern, names, expected):
         """KV-cache I/O variants are classified without losing declaration order."""
 
+        values = [onnx_ir.Value(name=name) for name in names]
+
+        assert _collect_matching_names_in_order(values, pattern) == expected
+
+    @pytest.mark.parametrize(
+        "pattern,expected",
+        [
+            (
+                _RECURRENT_STATE_INPUT_NAME_PATTERN,
+                ["conv_state_0_in", "recurrent_state_0_in", "ple_conv_state_1_in"],
+            ),
+            (
+                _RECURRENT_STATE_OUTPUT_NAME_PATTERN,
+                ["conv_state_0_out", "recurrent_state_0_out", "ple_conv_state_1_out"],
+            ),
+        ],
+    )
+    def test_recurrent_state_name_patterns(self, pattern, expected):
+        """Linear-attention state I/O is classified without losing declaration order."""
+        names = [
+            "input_ids",
+            "conv_state_0_in",
+            "recurrent_state_0_in",
+            "ple_conv_state_1_in",
+            "past_key_1_in",
+            "conv_state_0_out",
+            "recurrent_state_0_out",
+            "ple_conv_state_1_out",
+            "past_key_1_out",
+            # Missing the layer index or the I/O suffix
+            "conv_state_in",
+            "recurrent_state_0",
+            # Not a linear-attention state
+            "ssm_state_0_in",
+            "recurrent_states_0_in",
+            "past_conv_state_0_in",
+        ]
         values = [onnx_ir.Value(name=name) for name in names]
 
         assert _collect_matching_names_in_order(values, pattern) == expected
