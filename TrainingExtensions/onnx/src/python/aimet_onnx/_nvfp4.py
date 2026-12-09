@@ -15,11 +15,16 @@ from __future__ import annotations
 import ml_dtypes
 import numpy as np
 
-from aimet_onnx._encoding import _NVFP4Encoding, _round_to_float8e4m3fn
+from aimet_onnx._encoding import (
+    _FLOAT8E4M3FN_MAX,
+    _NVFP4Encoding,
+    _round_to_float8e4m3fn,
+)
 from aimet_onnx._mxfp4 import (
     _E2M1_MAX,
     _blocked_axis,
     _channel_chunks,
+    _coarsest_int_grid,
     _normalize_axes,
     _quantize_dequantize_blocks,
     _scale_shape,
@@ -28,7 +33,6 @@ from aimet_onnx._mxfp4 import (
 
 NVFP4_BLOCK_SIZE = 16
 
-_FLOAT8E4M3FN_MAX = 448.0
 _FLOAT8E4M3FN_MIN_SUBNORMAL = 2.0**-9
 
 # e2m1 value of a block's largest element. It is 6 when the block's FP8 scale is normal.
@@ -94,22 +98,22 @@ def snap_to_nvfp4(
         amax = np.abs(x).max(axis=reduce_axes, keepdims=True)
 
         args = (x, amax, reduce_axes, meta_scale, tensor.dtype, rtol, atol)
-        chunk_scale, chunk_snapped, reproduced = _snap_assuming(
-            _BLOCK_MAX_VALUES[0], *args
-        )
-        for block_max_value in _BLOCK_MAX_VALUES[1:]:
+        chunk_scale = np.empty(amax.shape, dtype=np.float32)
+        chunk_snapped = np.empty(x.shape, dtype=tensor.dtype)
+        reproduced = np.zeros(amax.shape, dtype=bool)
+        for i, block_max_value in enumerate(_BLOCK_MAX_VALUES):
+            candidate_scale, candidate, close = _snap_assuming(block_max_value, *args)
+            # Each block takes the first assumption that reproduces it. Blocks that none
+            # reproduce keep the first, NVIDIA's recipe.
+            take = ~reproduced & (close | (i == 0))
+            chunk_scale = np.where(take, candidate_scale, chunk_scale)
+            chunk_snapped = np.where(take, candidate, chunk_snapped)
+            reproduced |= close
             if reproduced.all():
                 break
-            candidate_scale, candidate, close = _snap_assuming(block_max_value, *args)
-            retry = ~reproduced & close
-            chunk_scale = np.where(retry, candidate_scale, chunk_scale)
-            chunk_snapped = np.where(retry, candidate, chunk_snapped)
-            reproduced |= close
 
         scale[index] = chunk_scale.reshape(scale[index].shape)
-        snapped[index] = chunk_snapped.reshape(snapped[index].shape).astype(
-            tensor.dtype
-        )
+        snapped[index] = chunk_snapped.reshape(snapped[index].shape)
         num_changed += int(np.count_nonzero(~_is_close(chunk_snapped, x, rtol, atol)))
 
     encoding = _NVFP4Encoding(
@@ -172,7 +176,8 @@ def _snap_assuming(
     scale.
 
     Returns:
-        Tuple of (block scales, snapped blocks in float64, whether each block reproduced)
+        Tuple of (block scales, snapped blocks in ``dtype``, whether each block
+        reproduced)
     """
     block_scale = _block_scale(amax, block_max_value, meta_scale)
     blocks = _snap_blocks(x, block_scale, dtype)
@@ -198,17 +203,85 @@ def _block_scale(
 def _snap_blocks(x: np.ndarray, scale: np.ndarray, dtype: np.dtype) -> np.ndarray:
     """
     Snap float64 blocks ``x`` onto the e2m1 grid of float32 ``scale``, rounding the result
-    to float32 (as onnx::DequantizeLinear computes it) and then to ``dtype``. Returns float64.
+    to float32 (as onnx::DequantizeLinear computes it) and then to ``dtype``.
     """
     snapped = _quantize_dequantize_blocks(x, scale.astype(np.float64))
     if dtype != np.float64:
         # e2m1 values have 2 significant bits, so this float64 product is exact, and
         # rounding it to float32 is the float32 product
         snapped = snapped.astype(np.float32)
-    return snapped.astype(dtype).astype(np.float64)
+    return snapped.astype(dtype, copy=False)
 
 
 def _is_close(
     snapped: np.ndarray, x: np.ndarray, rtol: float, atol: float
 ) -> np.ndarray:
     return np.abs(snapped - x) <= rtol * np.abs(x) + atol
+
+
+def exact_int_grid_step(
+    tensor: np.ndarray, encoding: _NVFP4Encoding, qmin: int, qmax: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Per-channel step of the coarsest integer grid holding an NVFP4 tensor exactly.
+
+    float8e4m3fn values are integer multiples of 2**-9, so every NVFP4 value is an integer
+    code times ``meta_scale * 2**-10``::
+
+        value = (2 * e2m1) * (scale_q * 2**9) * (meta_scale * 2**-10)
+
+    The coarsest exact grid step is that unit times the gcd of a channel's codes, and the
+    channel fits a ``[qmin, qmax]`` grid if its extreme codes do. The tensor is only NVFP4
+    up to rounding (see :func:`snap_to_nvfp4`), so a channel also has to round onto the grid
+    as those codes.
+
+    Args:
+        tensor: Tensor already on the NVFP4 grid of ``encoding``
+        encoding: NVFP4 encoding of ``tensor``, with integer axes
+        qmin: Smallest integer of the target grid
+        qmax: Largest integer of the target grid
+
+    Returns:
+        Tuple of (grid step per channel, whether the channel fits ``[qmin, qmax]``), both of
+        shape ``(num_channels,)``. Steps of channels that don't fit are meaningless.
+    """
+    channel_axis, block_axis = _normalize_axes(
+        tensor, encoding.channel_axis, encoding.block_axis, encoding.block_size
+    )
+    num_channels = tensor.shape[channel_axis]
+    step = np.zeros(num_channels, dtype=np.float64)
+    fits = np.zeros(num_channels, dtype=bool)
+    unit = np.float64(encoding.meta_scale) * 2.0**-10
+    scale_q = encoding.scale_q
+
+    for index in _channel_chunks(tensor.shape, channel_axis):
+        chunk = tensor[index].astype(np.float64)
+        start = index[channel_axis].start
+        channels = slice(start, start + chunk.shape[channel_axis])
+
+        # Integer code of each value: doubled e2m1 value times the FP8 scale in units of 2**-9
+        x = _to_blocks(chunk, block_axis, encoding.block_size)
+        scale = _to_blocks(encoding.scale[index].astype(np.float64), block_axis, 1)
+        scale_codes = _to_blocks(np.rint(scale_q[index] * 2.0**9), block_axis, 1)
+        e2m1 = np.clip(x / scale, -_E2M1_MAX, _E2M1_MAX).astype(ml_dtypes.float4_e2m1fn)
+        codes = (2 * e2m1.astype(np.float64) * scale_codes).astype(np.int64)
+
+        rows = np.moveaxis(chunk, channel_axis, 0).reshape(
+            chunk.shape[channel_axis], -1
+        )
+        ints = np.moveaxis(codes.reshape(chunk.shape), channel_axis, 0).reshape(
+            rows.shape
+        )
+
+        gcd, chunk_fits = _coarsest_int_grid(ints, qmin, qmax)
+        chunk_step = unit * gcd
+        safe_step = np.where(chunk_fits, chunk_step, 1.0)[:, None]
+        rounds_onto_grid = np.all(
+            np.rint(rows / safe_step) == ints // np.maximum(gcd, 1)[:, None], axis=1
+        )
+        chunk_fits &= rounds_onto_grid
+
+        step[channels] = np.where(chunk_fits, chunk_step, 0.0)
+        fits[channels] = chunk_fits
+
+    return step, fits

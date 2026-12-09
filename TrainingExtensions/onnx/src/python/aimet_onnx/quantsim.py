@@ -121,8 +121,14 @@ from aimet_onnx.graph_passes.fusions import (
 from aimet_onnx.batch_norm_fold import _has_unfolded_batchnorms
 import aimet_onnx
 from aimet_onnx import ir_utils
-from ._encoding import EncodingBase, FloatEncoding, _MXFP4Encoding, _QDQ_FLOAT_TYPES
-from ._mxfp4 import exact_int_grid_step, snap_to_mxfp4
+from ._encoding import (
+    EncodingBase,
+    FloatEncoding,
+    _MXFP4Encoding,
+    _NVFP4Encoding,
+    _QDQ_FLOAT_TYPES,
+)
+from . import _mxfp4, _nvfp4
 from .defs import QSpec
 
 logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.Quant)
@@ -401,7 +407,7 @@ def compute_encodings(sim: "QuantizationSimModel"):
                     ) from e
             qc_op.op_mode = OpMode.quantizeDequantize
 
-        sim._set_exact_mxfp4_int8_scales(  # pylint: disable=protected-access
+        sim._set_exact_fp4_int8_scales(  # pylint: disable=protected-access
             name for name, q in enabled_quantizers.items() if not q.is_encoding_frozen()
         )
         sim._adjust_weight_scales_against_overflow()  # pylint: disable=protected-access
@@ -570,10 +576,11 @@ class QuantizationSimModel:
         # graph, but the quantizer objects are retained here so that their
         # encodings can still be exported.
         self._folded_param_quantizers = {}
-        # MXFP4 encodings of params set to MXFP4-INT8 by set_mxfp4_int8_for_params, by
-        # param name. They describe the param values themselves (the FP4 stage), which
-        # the param's own quantizer then quantizes to INT8.
-        self._mxfp4_param_encodings: Dict[str, _MXFP4Encoding] = {}
+        # MXFP4 or NVFP4 encodings of params set to MXFP4-INT8 or NVFP4-INT8 by
+        # set_mxfp4_int8_for_params or set_nvfp4_int8_for_params, by param name. They
+        # describe the param values themselves (the FP4 stage), which the param's own
+        # quantizer then quantizes to INT8.
+        self._fp4_param_encodings: Dict[str, Union[_MXFP4Encoding, _NVFP4Encoding]] = {}
         self.input_quantizers_name = []
         self.activation_names = []
         self.activation_dtypes = {}
@@ -1906,7 +1913,7 @@ class QuantizationSimModel:
         """
         return [
             name
-            for name in self._mxfp4_param_encodings
+            for name in self._fp4_param_encodings
             if self.qc_quantize_op_dict[name].enabled
         ]
 
@@ -2001,7 +2008,7 @@ class QuantizationSimModel:
         ]
         encodings.extend(
             {"name": name, **encoding.to_qnn_encoding_dict("2.0.0")}
-            for name, encoding in self._mxfp4_param_encodings.items()
+            for name, encoding in self._fp4_param_encodings.items()
         )
         return encodings
 
@@ -2024,6 +2031,7 @@ class QuantizationSimModel:
                 f"Encoding version {encoding_version} not in set of valid encoding "
                 f"versions {VALID_ENCODING_VERSIONS}."
             )
+        self._raise_if_nvfp4_params()
 
         encodings_dict = {
             "producer": {
@@ -2049,7 +2057,7 @@ class QuantizationSimModel:
                     for enc in encodings
                 ]
 
-            if self._mxfp4_param_encodings:
+            if self._fp4_param_encodings:
                 # Done after force_activation_as, so the INT8 weight encodings stay signed
                 ir_utils.remove_aimet_quantizers(model)
                 encodings = self._add_mxfp4_encodings(model, encodings)
@@ -2070,7 +2078,7 @@ class QuantizationSimModel:
                 }
             )
         else:
-            if self._mxfp4_param_encodings:
+            if self._fp4_param_encodings:
                 raise RuntimeError(
                     f"MXFP4 weights can't be exported to {encoding_version} encodings, which "
                     "can't represent float4e2m1; use encoding version 2.0.0 or later."
@@ -2146,46 +2154,61 @@ class QuantizationSimModel:
         ir_utils._remove_passthrough_nodes(nodes)  # pylint: disable=protected-access
         return model
 
-    def _set_exact_mxfp4_int8_scales(self, quantizer_names: Iterable[str]):
-        """
-        Give the INT8 stage of each MXFP4-INT8 param an exact grid where one exists.
+    def _raise_if_nvfp4_params(self):
+        """Exporting NVFP4-INT8 weights isn't supported yet."""
+        nvfp4_params = [
+            name
+            for name, encoding in self._fp4_param_encodings.items()
+            if isinstance(encoding, _NVFP4Encoding)
+        ]
+        if nvfp4_params:
+            raise NotImplementedError(
+                "Exporting NVFP4-INT8 weights is not supported yet; got "
+                f"{', '.join(nvfp4_params)}."
+            )
 
-        A min/max scale (``amax / 127``) is almost never a step of the MXFP4 grid, so it
-        would move most MXFP4 values. Each channel that fits an INT8 grid exactly (see
-        :func:`exact_int_grid_step`) gets that grid's step instead, so the INT8 stage is
-        lossless; other channels keep their calibrated min/max scale. aimet-torch reaches
-        the same result by trying a lossless decomposition before min/max calibration.
+    def _set_exact_fp4_int8_scales(self, quantizer_names: Iterable[str]):
+        """
+        Give the INT8 stage of each MXFP4-INT8 or NVFP4-INT8 param an exact grid where one
+        exists.
+
+        A min/max scale (``amax / 127``) is almost never a step of the FP4 grid, so it
+        would move most FP4 values. Each channel that fits an INT8 grid exactly (see
+        :func:`aimet_onnx._mxfp4.exact_int_grid_step` and
+        :func:`aimet_onnx._nvfp4.exact_int_grid_step`) gets that grid's step instead, so the
+        INT8 stage is lossless; other channels keep their calibrated min/max scale. Most
+        MXFP4 channels fit, and almost no NVFP4 channels do. aimet-torch reaches the same
+        result by trying a lossless decomposition before min/max calibration.
 
         :param quantizer_names: Quantizers whose encodings were just computed
         """
         # pylint: disable=protected-access
-        names = [
-            name for name in quantizer_names if name in self._mxfp4_param_encodings
-        ]
+        names = [name for name in quantizer_names if name in self._fp4_param_encodings]
         if not names:
             return
 
         tensors = self._find_param_tensors(names)
         for name in names:
             qtzr = self.qc_quantize_op_dict[name]
-            mxfp4_encoding = self._mxfp4_param_encodings[name]
+            fp4_encoding = self._fp4_param_encodings[name]
             encodings = qtzr.get_encodings()
             if (
                 not encodings
                 or qtzr.data_type != QuantizationDataType.int
                 or not qtzr.quant_info.usePerChannelMode
                 or qtzr.quant_info.blockSize > 0
-                or qtzr.quant_info.channelAxis != mxfp4_encoding.channel_axis
+                or qtzr.quant_info.channelAxis != fp4_encoding.channel_axis
             ):
-                # Only a per-channel INT8 stage along the MXFP4 channels is adjusted
+                # Only a per-channel INT8 stage along the FP4 channels is adjusted
                 continue
 
             # The calibrated grid's integer range, e.g. [-128, 127], or [-127, 127] if
             # strict symmetric. Exact grids keep that range and offset.
             qmin = round(encodings[0].min / encodings[0].delta)
             qmax = round(encodings[0].max / encodings[0].delta)
-            step, fits = exact_int_grid_step(
-                to_array(tensors[name]), mxfp4_encoding, qmin, qmax
+            fp4 = _nvfp4 if isinstance(fp4_encoding, _NVFP4Encoding) else _mxfp4
+            step, fits = fp4.exact_int_grid_step(
+                to_array(tensors[name]), fp4_encoding, qmin, qmax
             )
             if not fits.any():
                 continue
@@ -3512,6 +3535,7 @@ class QuantizationSimModel:
         """
         Converts ``model`` (``self.model`` as onnx_ir) to onnx QDQ in place and returns it.
         """
+        self._raise_if_nvfp4_params()
         lstm_int32_cell_states = [
             name
             for name, qtzr in self._lstm_cell_state_quantizers(model.graph)
@@ -3605,7 +3629,7 @@ class QuantizationSimModel:
                 onnx_opset_version,
             )
 
-        if onnx_opset_version < 23 and self._mxfp4_param_encodings:
+        if onnx_opset_version < 23 and self._fp4_param_encodings:
             desired_onnx_opset_version = max(desired_onnx_opset_version, 23)
             logger.info(
                 "onnx::QuantizeLinear and DequantizeLinear with FP4 are only supported "
@@ -3741,7 +3765,7 @@ class QuantizationSimModel:
         mxfp4_node_info = {field: [] for field in qdq_node_info}
         input_names = qdq_node_info["input_names"]
 
-        for name, encoding in self._mxfp4_param_encodings.items():
+        for name, encoding in self._fp4_param_encodings.items():
             if name in input_names:
                 mxfp4_output_name = f"{name}_mxfp4_dq"
                 input_names[input_names.index(name)] = mxfp4_output_name
@@ -3785,7 +3809,7 @@ class QuantizationSimModel:
                 self.qc_quantize_op_dict[name], to_array_ir(constants[name])
             )
             for name in self._foldable_param_names(graph)
-            - self._mxfp4_param_encodings.keys()
+            - self._fp4_param_encodings.keys()
         }
 
     def _foldable_param_names(self, graph: onnx_ir.Graph) -> Set[str]:
@@ -6417,8 +6441,8 @@ def _resolve_param_nodes(
     return set(nodes_to_include), True
 
 
-# Op types whose weights can be MXFP4-INT8, as in aimet-torch (Linear and Conv)
-_MXFP4_INT8_OP_TYPES = ("Gemm", "MatMul", "Conv")
+# Op types whose weights can be MXFP4-INT8 or NVFP4-INT8, as in aimet-torch (Linear and Conv)
+_FP4_INT8_OP_TYPES = ("Gemm", "MatMul", "Conv")
 
 
 @overload
@@ -6495,6 +6519,122 @@ def set_mxfp4_int8_for_params(
         >>> # or
         >>> set_mxfp4_int8_for_params(sim, block_size=32, nodes_to_include={"/lm_head/MatMul", ...})
     """
+    _set_fp4_int8_for_params(
+        sim,
+        "MXFP4",
+        _mxfp4.snap_to_mxfp4,
+        block_size,
+        op_types=op_types,
+        nodes_to_exclude=nodes_to_exclude,
+        nodes_to_include=nodes_to_include,
+        strict=strict,
+    )
+
+
+@overload
+def set_nvfp4_int8_for_params(
+    sim: QuantizationSimModel,
+    *,
+    nodes_to_include: Set[str] = None,
+): ...
+
+
+@overload
+def set_nvfp4_int8_for_params(
+    sim: QuantizationSimModel,
+    *,
+    op_types: Union[str, Set[str]] = None,
+    nodes_to_exclude: Optional[Set[str]] = None,
+    strict: bool = False,
+): ...
+
+
+def set_nvfp4_int8_for_params(
+    sim: QuantizationSimModel,
+    *,
+    op_types: Optional[Union[str, Set[str]]] = None,
+    nodes_to_exclude: Optional[Set[str]] = None,
+    nodes_to_include: Optional[Set[str]] = None,
+    strict: bool = None,
+):
+    """
+    Set weights of specified nodes to NVFP4-INT8.
+
+    The weights must already be quantize-dequantized to NVFP4: float4e2m1 values in blocks
+    of 16 input channels, each block with a float8e4m3fn scale times one float32 scale for
+    the whole weight. Their NVFP4 scales are recovered from the weight values, and each
+    weight quantizer is set to per-channel symmetric INT8, which quantizes the NVFP4 weight
+    during simulation. This is the aimet-onnx equivalent of aimet-torch's
+    ``set_weight_quantizer_to_nvfp4_int8``, which takes the scales as arguments instead.
+
+    Scale recovery follows NVIDIA's NVFP4 recipe, where the per-weight scale is
+    ``absmax / (6 * 448)``. NVFP4 values are only checked up to float rounding, since its
+    scales aren't powers of two.
+
+    Every selected weight is checked before any quantizer is changed, so if one raises,
+    the sim is left unchanged.
+
+    This function is overloaded with the following signatures:
+
+    .. function:: set_nvfp4_int8_for_params(sim, *, nodes_to_include=None)
+        :noindex:
+
+        :param QuantizationSimModel sim: Quantsim to set weight quantizers for
+        :param Set[str] nodes_to_include: Set of onnx node names whose weights to set to NVFP4-INT8
+
+    .. function:: set_nvfp4_int8_for_params(sim, *, op_types=None, nodes_to_exclude=None, strict=False)
+        :noindex:
+
+        :param QuantizationSimModel sim: Quantsim to set weight quantizers for
+        :param Union[str, Set[str]] op_types: Operator types whose weights to set to NVFP4-INT8.
+            Supported types are Gemm, MatMul, and Conv
+        :param Set[str] nodes_to_exclude: Set of onnx node names to exclude
+        :param bool strict: If False, skip nodes whose type isn't supported, whose input
+            channels aren't divisible by 16, or whose weight isn't NVFP4 (with a warning
+            listing those weights). If True, raise for them
+
+    :raises ValueError: If a weight selected with ``nodes_to_include``, or with
+        ``strict=True``, is not NVFP4
+
+    Examples:
+
+        >>> sim = QuantizationSimModel(...)
+        >>> set_nvfp4_int8_for_params(sim, op_types={"Gemm", "MatMul", "Conv"})
+        >>> # or
+        >>> set_nvfp4_int8_for_params(sim, nodes_to_include={"/lm_head/MatMul", ...})
+    """
+    _set_fp4_int8_for_params(
+        sim,
+        "NVFP4",
+        _nvfp4.snap_to_nvfp4,
+        _nvfp4.NVFP4_BLOCK_SIZE,
+        op_types=op_types,
+        nodes_to_exclude=nodes_to_exclude,
+        nodes_to_include=nodes_to_include,
+        strict=strict,
+    )
+
+
+def _set_fp4_int8_for_params(
+    sim: QuantizationSimModel,
+    fp4_format: str,
+    snap: Callable[..., Tuple[Union[_MXFP4Encoding, _NVFP4Encoding], np.ndarray, int]],
+    block_size: int,
+    *,
+    op_types: Optional[Union[str, Set[str]]],
+    nodes_to_exclude: Optional[Set[str]],
+    nodes_to_include: Optional[Set[str]],
+    strict: Optional[bool],
+):
+    """
+    Shared implementation of :func:`set_mxfp4_int8_for_params` and
+    :func:`set_nvfp4_int8_for_params`.
+
+    :param fp4_format: "MXFP4" or "NVFP4", for messages
+    :param snap: :func:`aimet_onnx._mxfp4.snap_to_mxfp4` or
+        :func:`aimet_onnx._nvfp4.snap_to_nvfp4`
+    :param block_size: Number of input channels per FP4 block
+    """
     # pylint: disable=protected-access
     nodes_to_include, strict = _resolve_param_nodes(
         sim, op_types, nodes_to_exclude, nodes_to_include, strict
@@ -6511,48 +6651,49 @@ def set_mxfp4_int8_for_params(
         weight_quantizer: Optional[QcQuantizeOp] = param_quantizers.get("weight")
         bias_quantizer: Optional[QcQuantizeOp] = param_quantizers.get("bias")
 
-        reason = _mxfp4_int8_incompatibility(op, weight, weight_quantizer, block_size)
+        reason = _fp4_int8_incompatibility(op, weight, weight_quantizer, block_size)
         if reason:
             if strict:
-                raise ValueError(f"Can't set {op.name} to MXFP4-INT8: {reason}")
+                raise ValueError(f"Can't set {op.name} to {fp4_format}-INT8: {reason}")
             continue
 
         selected[weight.name] = (weight_quantizer, bias_quantizer)
 
-    # 2. Recover the MXFP4 encoding of every weight before changing anything
+    # 2. Recover the FP4 encoding of every weight before changing anything
     tensors = sim._find_param_tensors(selected)
-    encodings: Dict[str, _MXFP4Encoding] = {}
-    not_mxfp4: Dict[str, int] = {}
+    encodings: Dict[str, Union[_MXFP4Encoding, _NVFP4Encoding]] = {}
+    not_fp4: Dict[str, int] = {}
     for name, (weight_quantizer, _) in selected.items():
         params = weight_quantizer.tensor_quantizer_params
-        encoding, _, num_changed = snap_to_mxfp4(
+        encoding, _, num_changed = snap(
             to_array(tensors[name]), params.channel_axis, params.block_axis, block_size
         )
         if num_changed:
-            not_mxfp4[name] = num_changed
+            not_fp4[name] = num_changed
         else:
             encodings[name] = encoding
 
-    if not_mxfp4:
+    if not_fp4:
         details = ", ".join(
-            f"{name} ({num_changed} elements)"
-            for name, num_changed in not_mxfp4.items()
+            f"{name} ({num_changed} elements)" for name, num_changed in not_fp4.items()
         )
         if strict:
             raise ValueError(
-                f"Weights must already be MXFP4 with block_size={block_size}, but these "
-                f"have values off the MXFP4 grid: {details}"
+                f"Weights must already be {fp4_format} with block_size={block_size}, but "
+                f"these have values off the {fp4_format} grid: {details}"
             )
-        # Selecting by op type usually covers more weights than the MXFP4 ones (e.g. only
+        # Selecting by op type usually covers more weights than the FP4 ones (e.g. only
         # the MoE experts of a model are MXFP4), so the others are left as they are
         logger.warning(
-            "Skipping weights that aren't MXFP4 with block_size=%d, which have values off "
-            "the MXFP4 grid: %s. Pass strict=True to raise instead.",
+            "Skipping weights that aren't %s with block_size=%d, which have values off "
+            "the %s grid: %s. Pass strict=True to raise instead.",
+            fp4_format,
             block_size,
+            fp4_format,
             details,
         )
 
-    # 3. Quantize the MXFP4 weights to per-channel INT8
+    # 3. Quantize the FP4 weights to per-channel INT8
     for name, (weight_quantizer, bias_quantizer) in selected.items():
         if name not in encodings:
             continue
@@ -6563,20 +6704,20 @@ def set_mxfp4_int8_for_params(
             bias_quantizer.enable_per_channel_quantization()
             bias_quantizer.use_symmetric_encodings = True
             bias_quantizer.data_type = QuantizationDataType.int
-        sim._mxfp4_param_encodings[name] = encodings[name]
+        sim._fp4_param_encodings[name] = encodings[name]
 
 
-def _mxfp4_int8_incompatibility(
+def _fp4_int8_incompatibility(
     op: Op,
     weight: Optional[Product],
     weight_quantizer: Optional[QcQuantizeOp],
     block_size: int,
 ) -> Optional[str]:
-    """Reason why ``op``'s weight can't be MXFP4-INT8, or None if it can."""
-    if op.type not in _MXFP4_INT8_OP_TYPES:
+    """Reason why ``op``'s weight can't be MXFP4-INT8 or NVFP4-INT8, or None if it can."""
+    if op.type not in _FP4_INT8_OP_TYPES:
         return (
             f"op type {op.type} is not supported; supported types are "
-            f"{', '.join(_MXFP4_INT8_OP_TYPES)}"
+            f"{', '.join(_FP4_INT8_OP_TYPES)}"
         )
     if weight is None or weight_quantizer is None:
         return "it has no weight quantizer"

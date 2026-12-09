@@ -222,20 +222,40 @@ def exact_int_grid_step(
         )
         ints = np.where(exact[:, None], np.rint(ratio), 0).astype(np.int64)
 
-        gcd = np.gcd.reduce(np.abs(ints), axis=1)
-        safe_gcd = np.maximum(gcd, 1)
-        chunk_fits = (
-            has_values
-            & exact
-            & (gcd > 0)
-            & (np.max(ints, axis=1, initial=0) // safe_gcd <= qmax)
-            & (np.min(ints, axis=1, initial=0) // safe_gcd >= qmin)
-        )
+        gcd, grid_fits = _coarsest_int_grid(ints, qmin, qmax)
+        chunk_fits = has_values & exact & grid_fits
 
-        step[channels] = np.where(chunk_fits, unit * gcd, 0.0)
+        step[channels] = np.where(
+            chunk_fits, np.where(has_values, unit, 0.0) * gcd, 0.0
+        )
         fits[channels] = chunk_fits
 
     return step, fits
+
+
+def _coarsest_int_grid(
+    ints: np.ndarray, qmin: int, qmax: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Coarsest integer grid holding each row of ``ints`` exactly.
+
+    Args:
+        ints: int64 array of shape (num_channels, n)
+        qmin: Smallest integer of the target grid
+        qmax: Largest integer of the target grid
+
+    Returns:
+        Tuple of (gcd of each row, whether the row divided by its gcd is within
+        ``[qmin, qmax]``). All-zero rows have gcd 0 and don't fit.
+    """
+    gcd = np.gcd.reduce(np.abs(ints), axis=1)
+    safe_gcd = np.maximum(gcd, 1)
+    fits = (
+        (gcd > 0)
+        & (np.max(ints, axis=1, initial=0) // safe_gcd <= qmax)
+        & (np.min(ints, axis=1, initial=0) // safe_gcd >= qmin)
+    )
+    return gcd, fits
 
 
 def _normalize_axes(

@@ -163,7 +163,7 @@ def test_set_mxfp4_int8_for_params(layout):
     )
     set_mxfp4_int8_for_params(sim, block_size=32, op_types={op_type})
 
-    assert sim._mxfp4_param_encodings == {"weight": expected_encoding}
+    assert sim._fp4_param_encodings == {"weight": expected_encoding}
 
     weight_after = numpy_helper.to_array(_initializer(sim.model.model, "weight"))
     np.testing.assert_array_equal(weight_after, weight_before)
@@ -185,7 +185,7 @@ def test_set_mxfp4_int8_for_params_nodes_to_include():
 
     set_mxfp4_int8_for_params(sim, nodes_to_include={"matmul1"})
 
-    assert sim._mxfp4_param_encodings == {"w1": expected}
+    assert sim._fp4_param_encodings == {"w1": expected}
     assert _quantizer_state(sim.qc_quantize_op_dict["w1"])[:2] == (qtype.int(8), True)
     assert _quantizer_state(sim.qc_quantize_op_dict["w2"]) == w2_state
 
@@ -205,7 +205,7 @@ def test_set_mxfp4_int8_for_params_skips_weights_not_mxfp4():
     with mock.patch.object(quantsim.logger, "warning") as warning:
         set_mxfp4_int8_for_params(sim, op_types="MatMul")
 
-    assert sim._mxfp4_param_encodings == {"w1": expected}
+    assert sim._fp4_param_encodings == {"w1": expected}
     assert _quantizer_state(sim.qc_quantize_op_dict["w1"])[:2] == (qtype.int(8), True)
     assert _quantizer_state(sim.qc_quantize_op_dict["w2"]) == w2_state
     (message, *args), _ = warning.call_args
@@ -237,7 +237,7 @@ def test_set_mxfp4_int8_for_params_raises_if_weight_not_mxfp4(kwargs):
         set_mxfp4_int8_for_params(sim, **kwargs)
 
     assert "w1" not in str(e.value)
-    assert sim._mxfp4_param_encodings == {}
+    assert sim._fp4_param_encodings == {}
     for name, state in states.items():
         assert _quantizer_state(sim.qc_quantize_op_dict[name]) == state
 
@@ -249,7 +249,7 @@ def test_set_mxfp4_int8_for_params_block_size_must_match():
     sim = QuantizationSimModel(model, providers=CPU_PROVIDERS)
 
     set_mxfp4_int8_for_params(sim, block_size=64, op_types="MatMul")
-    assert sim._mxfp4_param_encodings == {}
+    assert sim._fp4_param_encodings == {}
 
     with pytest.raises(ValueError, match="block_size=64"):
         set_mxfp4_int8_for_params(sim, block_size=64, op_types="MatMul", strict=True)
@@ -265,7 +265,7 @@ def test_set_mxfp4_int8_for_params_incompatible_shape():
     state = _quantizer_state(sim.qc_quantize_op_dict["weight"])
 
     set_mxfp4_int8_for_params(sim, block_size=32, op_types="MatMul")
-    assert sim._mxfp4_param_encodings == {}
+    assert sim._fp4_param_encodings == {}
     assert _quantizer_state(sim.qc_quantize_op_dict["weight"]) == state
 
     with pytest.raises(ValueError, match="blocks of 32"):
@@ -281,7 +281,7 @@ def test_set_mxfp4_int8_for_params_unsupported_op_type():
     sim = QuantizationSimModel(model, providers=CPU_PROVIDERS)
 
     set_mxfp4_int8_for_params(sim, op_types="ConvTranspose")
-    assert sim._mxfp4_param_encodings == {}
+    assert sim._fp4_param_encodings == {}
 
     with pytest.raises(ValueError, match="ConvTranspose is not supported"):
         set_mxfp4_int8_for_params(sim, nodes_to_include={"conv"})

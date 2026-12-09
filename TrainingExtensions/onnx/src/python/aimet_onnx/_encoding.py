@@ -2104,10 +2104,11 @@ _FLOAT8E4M3FN_MAX = 448.0
 def _round_to_float8e4m3fn(x: np.ndarray) -> np.ndarray:
     """
     Round ``x`` to the nearest float8e4m3fn value (ties to even), saturating at 448.
-    Returns float64.
+    Returns the dtype of ``x``, which represents every float8e4m3fn value exactly if it is
+    float16, bfloat16, float32, or float64.
     """
     clipped = np.clip(x, -_FLOAT8E4M3FN_MAX, _FLOAT8E4M3FN_MAX)
-    return clipped.astype(ml_dtypes.float8_e4m3fn).astype(np.float64)
+    return clipped.astype(ml_dtypes.float8_e4m3fn).astype(clipped.dtype)
 
 
 # ONNX floating point data types. These describe a format only; a scaled encoding pairs

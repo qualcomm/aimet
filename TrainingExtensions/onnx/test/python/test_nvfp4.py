@@ -7,7 +7,7 @@ import pytest
 
 from aimet_onnx import _mxfp4
 from aimet_onnx._encoding import _NVFP4Encoding
-from aimet_onnx._nvfp4 import snap_to_nvfp4
+from aimet_onnx._nvfp4 import exact_int_grid_step, snap_to_nvfp4
 
 _DTYPES = [np.float32, np.float16, ml_dtypes.bfloat16, np.float64]
 
@@ -256,3 +256,90 @@ def test_snap_to_nvfp4_invalid_arguments(
 ):
     with pytest.raises(error):
         snap_to_nvfp4(tensor, channel_axis, block_axis, block_size)
+
+
+def _assert_exact_grid(w, step, fits, channel_axis=0, qmin=-128, qmax=127):
+    """Channels that fit are reproduced by the integer grid of their step."""
+    rows = np.moveaxis(w.astype(np.float64), channel_axis, 0).reshape(
+        w.shape[channel_axis], -1
+    )
+    ints = np.rint(rows[fits] / step[fits, None])
+    assert np.all((qmin <= ints) & (ints <= qmax))
+    np.testing.assert_allclose(ints * step[fits, None], rows[fits], rtol=1e-6)
+
+
+def test_exact_int_grid_step_single_block_channels_fit():
+    """A one-block channel's codes share its FP8 scale, so they fit in [-12, 12] * gcd."""
+    w, _, _ = _nvfp4_reference(_random_weight((24, 16)), 0, 1)
+    encoding, _, _ = snap_to_nvfp4(w, 0, 1)
+
+    step, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    assert fits.all()
+    unit = np.float64(encoding.meta_scale) * 2.0**-10
+    np.testing.assert_array_equal(step / unit, np.rint(step / unit))
+    _assert_exact_grid(w, step, fits)
+
+
+def test_exact_int_grid_step_shared_block_scales_fit():
+    """Blocks with the same FP8 scale in a channel fit, whatever the channel width."""
+    rng = np.random.default_rng(0)
+    e2m1 = rng.choice([-6, -3, -1, 0, 0.5, 1.5, 2, 4], size=(8, 256))
+    scale_q = rng.choice([1.0, 1.125, 448.0, 2.0**-9], size=(8, 1))
+    scale_q[0] = 448.0  # NVIDIA's recipe gives the tensor's largest block scale_q = 448
+    w = (e2m1 * scale_q * np.float32(0.01)).astype(np.float32)
+    w[:, 0] = 6 * scale_q[:, 0] * np.float32(0.01)  # every block max at the same value
+    encoding, _, num_changed = snap_to_nvfp4(w, 0, 1)
+    assert num_changed == 0
+
+    step, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    assert fits.all()
+    _assert_exact_grid(w, step, fits)
+
+
+def test_exact_int_grid_step_wide_gaussian_channels_dont_fit():
+    w, _, _ = _nvfp4_reference(_random_weight((16, 4096), decades=0), 0, 1)
+    encoding, _, _ = snap_to_nvfp4(w, 0, 1)
+
+    _, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    assert not fits.any()
+
+
+def test_exact_int_grid_step_requires_rounding_onto_grid():
+    """
+    A value moved by 5% keeps its e2m1 code but no longer rounds onto the grid of its
+    channel, so that channel doesn't fit.
+    """
+    w, _, _ = _nvfp4_reference(_random_weight((4, 16)), 0, 1)
+    encoding, _, _ = snap_to_nvfp4(w, 0, 1)
+    w[1, np.argmax(np.abs(w[1]))] *= 1.05
+
+    step, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    np.testing.assert_array_equal(fits, [True, False, True, True])
+
+
+def test_exact_int_grid_step_zero_channel_doesnt_fit():
+    w, _, _ = _nvfp4_reference(_random_weight((3, 16)), 0, 1)
+    w[2] = 0
+    encoding, _, _ = snap_to_nvfp4(w, 0, 1)
+
+    _, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    np.testing.assert_array_equal(fits, [True, True, False])
+
+
+def test_exact_int_grid_step_matmul_layout_and_chunking(monkeypatch):
+    w, _, _ = _nvfp4_reference(_random_weight((16, 24)), 1, 0)
+    encoding, _, _ = snap_to_nvfp4(w, 1, 0)
+    expected = exact_int_grid_step(w, encoding, -128, 127)
+    assert expected[1].all()
+
+    monkeypatch.setattr(_mxfp4, "_CHUNK_NUMEL", 5 * 16)
+    step, fits = exact_int_grid_step(w, encoding, -128, 127)
+
+    np.testing.assert_array_equal(step, expected[0])
+    np.testing.assert_array_equal(fits, expected[1])
+    _assert_exact_grid(w, step, fits, channel_axis=1)
