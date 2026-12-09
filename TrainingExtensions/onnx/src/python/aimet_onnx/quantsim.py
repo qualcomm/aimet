@@ -5692,6 +5692,9 @@ def load_encodings_to_sim(
     Loads the saved encodings to quant sim model. The encoding filename to load should end in .encodings,
     generated as part of quantsim export.
 
+    MXFP4 and NVFP4 (float4e2m1) encodings, such as those exported for MXFP4-INT8 and
+    NVFP4-INT8 weights, can't be loaded and raise ``NotImplementedError``.
+
     :param quant_sim_model: Quantized model to load encodings for. Note: The model configuration should be the same as
         when encodings were exported.
     :param onnx_encoding_path: Path of the encodings file to load.
@@ -5734,6 +5737,7 @@ def load_encodings_to_sim(
         all_encodings = param_encodings | activation_encodings
     else:
         all_encodings = {e["name"]: e for e in encodings["encodings"]}
+        _raise_on_fp4_encodings(all_encodings)
 
     if encoding_version in ("0.6.1", "1.0.0"):
         all_quantizers = quant_sim_model.qc_quantize_op_dict.copy()
@@ -6068,6 +6072,25 @@ _FLOAT_QDQ_DTYPES = {
     )
     if hasattr(onnx.TensorProto, name)
 }
+
+
+def _raise_on_fp4_encodings(encodings: Dict[str, Dict]):
+    """
+    Raise ``NotImplementedError`` if any of the 2.x ``encodings`` is MXFP4 or NVFP4.
+
+    Loading them isn't supported. Without this check, they would fail later with confusing
+    quantizer mismatch errors.
+    """
+    fp4_names = sorted(
+        name
+        for name, encoding in encodings.items()
+        if encoding.get("output_dtype") == "float4e2m1"
+    )
+    if fp4_names:
+        raise NotImplementedError(
+            "Loading MXFP4 or NVFP4 (float4e2m1) encodings is not supported. Found them for: "
+            f"{fp4_names}"
+        )
 
 
 def _float_qdq_nodes(model: ModelProto) -> List[str]:

@@ -16,6 +16,7 @@ from aimet_onnx._nvfp4 import snap_to_nvfp4
 from aimet_onnx.quantsim import (
     QuantizationSimModel,
     encodings_to_onnx_qdq,
+    load_encodings_to_sim,
     set_lpbq_for_params,
     set_mxfp4_int8_for_params,
     set_nvfp4_int8_for_params,
@@ -539,3 +540,31 @@ def test_encodings_to_onnx_qdq_fp4_int8(tmp_path, fp4_format, prequantize_consta
     int8_q = _consumer(model, identity.output[0])
     assert int8_q.op_type == "QuantizeLinear"
     assert _initializer(model, int8_q.input[2]).data_type == onnx.TensorProto.INT8
+
+
+@pytest.mark.parametrize(
+    "fp4_format, encoding_version",
+    [("mxfp4", "2.0.0"), ("mxfp4", "2.1.0"), ("nvfp4", "2.1.0")],
+)
+@pytest.mark.parametrize("load", ["strict", "non_strict", "set_and_freeze"])
+def test_load_fp4_encodings_raises(tmp_path, fp4_format, encoding_version, load):
+    """
+    Given: the encodings exported for an MXFP4-INT8 or NVFP4-INT8 sim
+    When: they are loaded into a sim
+    Then: loading fails up front with a clear error naming the FP4 tensors
+    """
+    if fp4_format == "mxfp4":
+        sim, _, _ = _mxfp4_int8_sim("gemm_transB")
+    else:
+        sim, _, _ = _nvfp4_int8_sim("gemm_transB")
+    sim.export(str(tmp_path), "model", encoding_version=encoding_version)
+    encodings_path = str(tmp_path / "model.encodings")
+    target = QuantizationSimModel(
+        onnx.load(tmp_path / "model.onnx"), providers=CPU_PROVIDERS
+    )
+
+    with pytest.raises(NotImplementedError, match=r"MXFP4 or NVFP4.*\['weight'\]"):
+        if load == "set_and_freeze":
+            target.set_and_freeze_param_encodings(encodings_path)
+        else:
+            load_encodings_to_sim(target, encodings_path, strict=load == "strict")
