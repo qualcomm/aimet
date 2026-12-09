@@ -191,6 +191,11 @@ rounding `fp4x2 * r_b` changes most weights.
   the shared `_add_onnx_qdq_nodes_ir` already builds for double-quantized encodings. The rest is
   the MXFP4 chain: the FP4 Q/DQs are inserted first, and the INT8 Q/DQ takes the FP4 DQ output,
   `<weight>_nvfp4_dq`. The opset is raised to at least 23.
+- **`encodings_to_onnx_qdq` (PR 5).** Converting an exported FP4-INT8 model and its encodings
+  needs the same handling, for MXFP4 too. It now raises the opset to 23 for FP4, and inserts
+  the FP4 Q/DQs before the others. Otherwise, with `prequantize_constants`, the INT8 stage on
+  the `Identity` alias counts as a constant and is folded straight from the weight, which
+  drops the FP4 stage.
 
 ### Import
 

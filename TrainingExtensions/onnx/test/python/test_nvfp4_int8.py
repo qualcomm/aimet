@@ -1,17 +1,21 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import json
 from unittest import mock
 
 import numpy as np
+import onnx
 import pytest
 from onnx import numpy_helper
+from packaging import version
 
 from aimet_onnx import qtype, quantsim
 from aimet_onnx._encoding import _MXFP4Encoding, _NVFP4Encoding
 from aimet_onnx._nvfp4 import snap_to_nvfp4
 from aimet_onnx.quantsim import (
     QuantizationSimModel,
+    encodings_to_onnx_qdq,
     set_lpbq_for_params,
     set_mxfp4_int8_for_params,
     set_nvfp4_int8_for_params,
@@ -22,9 +26,12 @@ from .models import models_for_tests
 from .test_mxfp4_int8 import (
     CPU_PROVIDERS,
     _LAYOUTS,
+    _constant,
+    _consumer,
     _gemm_with_bias_model,
     _initializer,
     _make_mxfp4,
+    _mxfp4_int8_sim,
     _quantizer_state,
     _sim_with_int4_params,
     _two_matmul_model,
@@ -274,14 +281,261 @@ def test_int8_stage_is_min_max_on_wide_channels():
     assert deltas == min_max_deltas
 
 
-def test_export_nvfp4_int8_not_supported_yet(tmp_path):
-    model = models_for_tests.weight_matmul_model(64, 24)
-    _make_nvfp4(model, "weight", 1, 0)
+def _nvfp4_int8_sim(layout):
+    build, op_type, channel_axis, block_axis = _LAYOUTS[layout]
+    model = build()
+    encoding = _make_nvfp4(model, "weight", channel_axis, block_axis)
+    weight = numpy_helper.to_array(_initializer(model, "weight")).copy()
     sim = QuantizationSimModel(model, providers=CPU_PROVIDERS)
-    set_nvfp4_int8_for_params(sim, op_types="MatMul")
-    sim.compute_encodings([make_dummy_input(model)])
+    set_nvfp4_int8_for_params(sim, op_types=op_type)
+    sim.compute_encodings([make_dummy_input(sim.model.model)])
+    return sim, encoding, weight
 
-    with pytest.raises(NotImplementedError, match="NVFP4"):
-        sim.to_onnx_qdq()
-    with pytest.raises(NotImplementedError, match="NVFP4"):
-        sim.export(str(tmp_path), "model", encoding_version="2.0.0")
+
+def _attrs(node: onnx.NodeProto) -> dict:
+    return {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+
+
+def _producer(model: onnx.ModelProto, tensor_name: str) -> onnx.NodeProto:
+    (node,) = [node for node in model.graph.node if tensor_name in node.output]
+    return node
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_to_onnx_qdq_nvfp4_int8(layout):
+    """
+    When: an NVFP4-INT8 sim is exported to ONNX QDQ
+    Then: the weight stays on the NVFP4 grid and feeds an FP4 Q/DQ whose block scale is a
+          DequantizeLinear of the float8e4m3fn block scales by the float32 meta scale,
+          followed by the per-channel INT8 Q/DQ
+    """
+    sim, nvfp4_encoding, weight = _nvfp4_int8_sim(layout)
+    qtzr = sim.qc_quantize_op_dict["weight"]
+
+    model = sim.to_onnx_qdq()
+    onnx.checker.check_model(model)
+
+    assert next(o.version for o in model.opset_import if o.domain == "") >= 23
+    assert not any(node.op_type == "Identity" for node in model.graph.node)
+    np.testing.assert_array_equal(_constant(model, "weight"), weight)
+
+    fp4_q = _consumer(model, "weight")
+    fp4_dq = _consumer(model, fp4_q.output[0])
+    assert fp4_dq.output[0] == "weight_nvfp4_dq"
+    int8_q = _consumer(model, fp4_dq.output[0])
+    int8_dq = _consumer(model, int8_q.output[0])
+    assert [n.op_type for n in (fp4_q, fp4_dq, int8_q, int8_dq)] == [
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "QuantizeLinear",
+        "DequantizeLinear",
+    ]
+    assert _attrs(fp4_q) == {"axis": nvfp4_encoding.block_axis, "block_size": 16}
+    assert _initializer(model, fp4_q.input[2]).data_type == onnx.TensorProto.FLOAT4E2M1
+
+    # Block scale = DequantizeLinear(float8e4m3fn scale_q, float32 meta_scale)
+    scale_dq = _producer(model, fp4_q.input[1])
+    assert scale_dq.op_type == "DequantizeLinear"
+    assert fp4_dq.input[1] == fp4_q.input[1]
+    scale_q = _initializer(model, scale_dq.input[0])
+    assert scale_q.data_type == onnx.TensorProto.FLOAT8E4M3FN
+    np.testing.assert_array_equal(
+        numpy_helper.to_array(scale_q).astype(np.float32), nvfp4_encoding.scale_q
+    )
+    meta_scale = _constant(model, scale_dq.input[1])
+    assert meta_scale == nvfp4_encoding.meta_scale
+    np.testing.assert_array_equal(
+        numpy_helper.to_array(scale_q).astype(np.float32) * meta_scale,
+        nvfp4_encoding.scale,
+    )
+
+    assert _attrs(int8_q) == {"axis": nvfp4_encoding.channel_axis}
+    assert _initializer(model, int8_q.input[2]).data_type == onnx.TensorProto.INT8
+    np.testing.assert_allclose(
+        _constant(model, int8_q.input[1]),
+        [e.delta for e in qtzr.get_encodings()],
+        rtol=1e-6,
+    )
+
+
+@pytest.mark.skipif(
+    version.parse(onnx.__version__) < version.parse("1.19.0"),
+    reason="Storing FP4 constants requires onnx >= 1.19",
+)
+def test_to_onnx_qdq_nvfp4_int8_prequantized():
+    """
+    When: exported with prequantize_constants
+    Then: the weight is stored as FP4 and dequantized by the FP8 block scales, and the INT8
+          QDQ stays a runtime QuantizeLinear on that
+    """
+    sim, nvfp4_encoding, weight = _nvfp4_int8_sim("gemm_transB")
+
+    model = sim.to_onnx_qdq(prequantize_constants=True)
+    onnx.checker.check_model(model)
+
+    weight_q = _initializer(model, "weight_q")
+    assert weight_q.data_type == onnx.TensorProto.FLOAT4E2M1
+    fp4_dq = _consumer(model, "weight_q")
+    assert _producer(model, fp4_dq.input[1]).op_type == "DequantizeLinear"
+    int8_q = _consumer(model, fp4_dq.output[0])
+    assert int8_q.op_type == "QuantizeLinear"
+
+    # The stored FP4 values dequantize back to the NVFP4 weight
+    codes = numpy_helper.to_array(weight_q).astype(np.float32)
+    scale = np.repeat(nvfp4_encoding.scale, 16, axis=1)
+    np.testing.assert_allclose(codes * scale, weight, rtol=1e-6)
+
+
+@pytest.mark.parametrize("encoding_version", ["2.1.0"])
+def test_export_nvfp4_int8_encodings(tmp_path, encoding_version):
+    """
+    When: an NVFP4-INT8 sim is exported
+    Then: as for MXFP4, the model routes the weight through an Identity alias. The weight
+          carries its NVFP4 encoding, with nested float8e4m3fn block scales, and the alias
+          its signed INT8 encoding.
+    """
+    sim, nvfp4_encoding, weight = _nvfp4_int8_sim("gemm_transB")
+    qtzr = sim.qc_quantize_op_dict["weight"]
+
+    sim.export(str(tmp_path), "model", encoding_version=encoding_version)
+
+    model = onnx.load(tmp_path / "model.onnx")
+    onnx.checker.check_model(model)
+    identity = _consumer(model, "weight")
+    assert identity.op_type == "Identity"
+    assert identity.output[0] == "weight_nvfp4"
+    assert _consumer(model, "weight_nvfp4").op_type == "Gemm"
+    np.testing.assert_array_equal(_constant(model, "weight"), weight)
+
+    with open(tmp_path / "model.encodings") as f:
+        encodings = {e["name"]: e for e in json.load(f)["encodings"]}
+
+    assert encodings["weight"] == {
+        "name": "weight",
+        **nvfp4_encoding.to_qnn_encoding_dict("2.1.0"),
+    }
+    assert encodings["weight"]["y_scale"]["input_dtype"] == "float8e4m3fn"
+    int8 = encodings["weight_nvfp4"]
+    assert int8["output_dtype"] == "int8"
+    assert int8["axis"] == 0
+    np.testing.assert_allclose(
+        int8["y_scale"], [e.delta for e in qtzr.get_encodings()], rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize("encoding_version", ["0.6.1", "1.0.0", "2.0.0"])
+def test_export_nvfp4_int8_requires_2_1_0(tmp_path, encoding_version):
+    sim, _, _ = _nvfp4_int8_sim("matmul")
+    with pytest.raises(RuntimeError, match="2.1.0"):
+        sim.export(str(tmp_path), "model", encoding_version=encoding_version)
+    assert not (tmp_path / "model.encodings").exists()
+
+
+def test_export_mxfp4_and_nvfp4_int8(tmp_path):
+    """MXFP4-INT8 and NVFP4-INT8 weights in one sim each export with their own FP4 stage."""
+    model = _two_matmul_model()
+    mxfp4_encoding = _make_mxfp4(model, "w1", 1, 0)
+    nvfp4_encoding = _make_nvfp4(model, "w2", 1, 0)
+    sim = QuantizationSimModel(model, providers=CPU_PROVIDERS)
+    set_mxfp4_int8_for_params(sim, nodes_to_include={"matmul1"})
+    set_nvfp4_int8_for_params(sim, nodes_to_include={"matmul2"})
+    sim.compute_encodings([make_dummy_input(sim.model.model)])
+
+    sim.export(str(tmp_path), "model", encoding_version="2.1.0")
+    with open(tmp_path / "model.encodings") as f:
+        encodings = {e["name"]: e for e in json.load(f)["encodings"]}
+    assert encodings["w1"] == {
+        "name": "w1",
+        **mxfp4_encoding.to_qnn_encoding_dict("2.1.0"),
+    }
+    assert encodings["w2"] == {
+        "name": "w2",
+        **nvfp4_encoding.to_qnn_encoding_dict("2.1.0"),
+    }
+    assert encodings["w1_mxfp4"]["output_dtype"] == "int8"
+    assert encodings["w2_nvfp4"]["output_dtype"] == "int8"
+
+    qdq = sim.to_onnx_qdq()
+    onnx.checker.check_model(qdq)
+    assert _consumer(qdq, "w1_mxfp4_dq").op_type == "QuantizeLinear"
+    assert _consumer(qdq, "w2_nvfp4_dq").op_type == "QuantizeLinear"
+    assert _initializer(qdq, _consumer(qdq, "w1").input[1]).data_type == (
+        onnx.TensorProto.FLOAT
+    )
+    assert _producer(qdq, _consumer(qdq, "w2").input[1]).op_type == "DequantizeLinear"
+
+
+@pytest.mark.parametrize(
+    "prequantize_constants",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                version.parse(onnx.__version__) < version.parse("1.19.0"),
+                reason="Storing FP4 constants requires onnx >= 1.19",
+            ),
+        ),
+    ],
+)
+def test_from_onnx_qdq_rejects_nvfp4(prequantize_constants):
+    """Importing floating-point QDQ isn't supported, including NVFP4's FP8 block scales."""
+    sim, _, _ = _nvfp4_int8_sim("gemm_transB")
+    model = sim.to_onnx_qdq(prequantize_constants=prequantize_constants)
+
+    with pytest.raises(NotImplementedError, match="floating-point") as e:
+        QuantizationSimModel.from_onnx_qdq(model, providers=CPU_PROVIDERS)
+    assert "weight_nvfp4_dq" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "prequantize_constants",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                version.parse(onnx.__version__) < version.parse("1.19.0"),
+                reason="Storing FP4 constants requires onnx >= 1.19",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("fp4_format", ["mxfp4", "nvfp4"])
+def test_encodings_to_onnx_qdq_fp4_int8(tmp_path, fp4_format, prequantize_constants):
+    """
+    Given: an exported MXFP4-INT8 or NVFP4-INT8 model and its 2.1.0 encodings
+    When: converted to QDQ with encodings_to_onnx_qdq
+    Then: the weight goes through the FP4 Q/DQ (stored as FP4 if prequantized), and then
+          the INT8 Q/DQ on its alias, which stays a runtime QuantizeLinear
+    """
+    if fp4_format == "mxfp4":
+        sim, _, _ = _mxfp4_int8_sim("gemm_transB")
+    else:
+        sim, _, _ = _nvfp4_int8_sim("gemm_transB")
+    sim.export(str(tmp_path), "model", encoding_version="2.1.0")
+    exported = onnx.load(tmp_path / "model.onnx")
+    with open(tmp_path / "model.encodings") as f:
+        encodings = json.load(f)
+
+    model = encodings_to_onnx_qdq(
+        exported, encodings, prequantize_constants=prequantize_constants
+    )
+    onnx.checker.check_model(model)
+    assert next(o.version for o in model.opset_import if o.domain == "") >= 23
+
+    if prequantize_constants:
+        assert _initializer(model, "weight_q").data_type == onnx.TensorProto.FLOAT4E2M1
+        fp4_dq = _consumer(model, "weight_q")
+    else:
+        fp4_q = _consumer(model, "weight")
+        assert _initializer(model, fp4_q.input[2]).data_type == (
+            onnx.TensorProto.FLOAT4E2M1
+        )
+        fp4_dq = _consumer(model, fp4_q.output[0])
+    identity = _consumer(model, fp4_dq.output[0])
+    assert identity.op_type == "Identity"
+    assert identity.output[0] == f"weight_{fp4_format}"
+    int8_q = _consumer(model, identity.output[0])
+    assert int8_q.op_type == "QuantizeLinear"
+    assert _initializer(model, int8_q.input[2]).data_type == onnx.TensorProto.INT8

@@ -731,8 +731,8 @@ class QuantizationSimModel:
 
         .. note::
             Only integer QuantizeLinear/DequantizeLinear nodes can be imported.
-            Floating-point ones, such as FP8 or FP4 (including MXFP4 and MXFP4-INT8 weights),
-            raise ``NotImplementedError``.
+            Floating-point ones, such as FP8 or FP4 (including MXFP4-INT8 and NVFP4-INT8
+            weights), raise ``NotImplementedError``.
 
         Args:
             model: ONNX model that contains QuantizeLinear/DequantizeLinear
@@ -799,7 +799,7 @@ class QuantizationSimModel:
         if float_qdq_nodes:
             raise NotImplementedError(
                 "Importing floating-point QuantizeLinear/DequantizeLinear nodes (e.g. FP8, "
-                "FP4/MXFP4) is not supported; only integer QDQ can be imported. Found: "
+                "FP4/MXFP4/NVFP4) is not supported; only integer QDQ can be imported. Found: "
                 f"{float_qdq_nodes}"
             )
 
@@ -1906,10 +1906,10 @@ class QuantizationSimModel:
             encoding["name"] = name
         return list(encoding_dict.values())
 
-    def _mxfp4_int8_param_names(self) -> List[str]:
+    def _fp4_int8_param_names(self) -> List[str]:
         """
-        Params exported as MXFP4-INT8: those with an MXFP4 encoding whose INT8 quantizer is
-        enabled. An MXFP4 param with a disabled quantizer is exported as MXFP4 only.
+        Params exported as MXFP4-INT8 or NVFP4-INT8: those with an FP4 encoding whose INT8
+        quantizer is enabled. An FP4 param with a disabled quantizer is exported as FP4 only.
         """
         return [
             name
@@ -1917,14 +1917,38 @@ class QuantizationSimModel:
             if self.qc_quantize_op_dict[name].enabled
         ]
 
-    @staticmethod
-    def _insert_mxfp4_aliases(
-        model: onnx_ir.Model, param_names: Iterable[str]
+    def _fp4_format(self, param_name: str) -> str:
+        """``"mxfp4"`` or ``"nvfp4"``, used to name the tensors of a param's FP4 stage."""
+        encoding = self._fp4_param_encodings[param_name]
+        return "nvfp4" if isinstance(encoding, _NVFP4Encoding) else "mxfp4"
+
+    def _check_fp4_encoding_version(self, encoding_version: str):
+        """
+        MXFP4 needs a 2.x encoding version, which can describe float4e2m1. NVFP4 needs 2.1.0,
+        which can also nest its float8e4m3fn block scales.
+        """
+        formats = {self._fp4_format(name) for name in self._fp4_param_encodings}
+        if "nvfp4" in formats and version.parse(encoding_version) < version.parse(
+            "2.1.0"
+        ):
+            raise RuntimeError(
+                f"NVFP4 weights can't be exported to {encoding_version} encodings, which "
+                "can't represent float8e4m3fn block scales; use encoding version 2.1.0."
+            )
+        if formats and version.parse(encoding_version) < version.parse("2.0.0"):
+            raise RuntimeError(
+                f"MXFP4 weights can't be exported to {encoding_version} encodings, which "
+                "can't represent float4e2m1; use encoding version 2.0.0 or later."
+            )
+
+    def _insert_fp4_aliases(
+        self, model: onnx_ir.Model, param_names: Iterable[str]
     ) -> Dict[str, onnx_ir.Node]:
         """
-        Insert ``param -> Identity -> <param>_mxfp4 -> (consumers)`` for each param, so
-        that the INT8 stage of MXFP4-INT8 has a tensor of its own to carry its encoding.
-        The param itself carries the MXFP4 encoding. aimet-torch exports the same layout.
+        Insert ``param -> Identity -> <param>_mxfp4 -> (consumers)`` for each param (or
+        ``<param>_nvfp4`` for NVFP4), so that the INT8 stage of MXFP4-INT8 or NVFP4-INT8 has
+        a tensor of its own to carry its encoding. The param itself carries the FP4
+        encoding. aimet-torch exports the same layout.
 
         :param model: Model without AIMET quantizers
         :param param_names: Params to insert an alias for
@@ -1953,7 +1977,7 @@ class QuantizationSimModel:
             param = values[name]
             uses = list(param.uses())
 
-            alias_name = f"{name}_mxfp4"
+            alias_name = f"{name}_{self._fp4_format(name)}"
             while alias_name in taken_names:
                 alias_name += "_"
             taken_names.add(alias_name)
@@ -1980,23 +2004,25 @@ class QuantizationSimModel:
 
         return identities
 
-    def _add_mxfp4_encodings(
+    def _add_fp4_encodings(
         self, model: onnx_ir.Model, encodings: List[dict], encoding_version: str
     ) -> List[dict]:
         """
-        Add the MXFP4 stage of MXFP4-INT8 params to 2.x ``encodings`` and ``model``.
+        Add the FP4 stage of MXFP4-INT8 and NVFP4-INT8 params to 2.x ``encodings`` and
+        ``model``.
 
-        Each MXFP4-INT8 param gets an alias (see :meth:`_insert_mxfp4_aliases`). The param
-        carries its MXFP4 encoding and the alias carries its INT8 encoding::
+        Each FP4-INT8 param gets an alias (see :meth:`_insert_fp4_aliases`). The param
+        carries its FP4 encoding and the alias carries its INT8 encoding::
 
             param [float4e2m1] -> Identity -> <param>_mxfp4 [int8] -> (consumers)
 
         :param model: Model without AIMET quantizers. Aliases are inserted in place
         :param encodings: 2.x encodings, with each param's INT8 encoding under its name
-        :param encoding_version: Version of ``encodings``, 2.0.0 or later
-        :return: Encodings with the MXFP4 stage added
+        :param encoding_version: Version of ``encodings``, 2.0.0 or later, and 2.1.0 or
+            later for NVFP4
+        :return: Encodings with the FP4 stage added
         """
-        identities = self._insert_mxfp4_aliases(model, self._mxfp4_int8_param_names())
+        identities = self._insert_fp4_aliases(model, self._fp4_int8_param_names())
         alias_names = {
             name: identity.outputs[0].name for name, identity in identities.items()
         }
@@ -2032,7 +2058,7 @@ class QuantizationSimModel:
                 f"Encoding version {encoding_version} not in set of valid encoding "
                 f"versions {VALID_ENCODING_VERSIONS}."
             )
-        self._raise_if_nvfp4_params()
+        self._check_fp4_encoding_version(encoding_version)
 
         encodings_dict = {
             "producer": {
@@ -2061,9 +2087,7 @@ class QuantizationSimModel:
             if self._fp4_param_encodings:
                 # Done after force_activation_as, so the INT8 weight encodings stay signed
                 ir_utils.remove_aimet_quantizers(model)
-                encodings = self._add_mxfp4_encodings(
-                    model, encodings, encoding_version
-                )
+                encodings = self._add_fp4_encodings(model, encodings, encoding_version)
 
             if self._export_data_movement_op_output_quantizers:
                 ir_utils.remove_aimet_quantizers(model)
@@ -2081,11 +2105,6 @@ class QuantizationSimModel:
                 }
             )
         else:
-            if self._fp4_param_encodings:
-                raise RuntimeError(
-                    f"MXFP4 weights can't be exported to {encoding_version} encodings, which "
-                    "can't represent float4e2m1; use encoding version 2.0.0 or later."
-                )
             param_encodings = self._get_encodings(self.param_names, encoding_version)
             activation_encodings = self._get_encodings(
                 self.activation_names, encoding_version
@@ -2156,19 +2175,6 @@ class QuantizationSimModel:
 
         ir_utils._remove_passthrough_nodes(nodes)  # pylint: disable=protected-access
         return model
-
-    def _raise_if_nvfp4_params(self):
-        """Exporting NVFP4-INT8 weights isn't supported yet."""
-        nvfp4_params = [
-            name
-            for name, encoding in self._fp4_param_encodings.items()
-            if isinstance(encoding, _NVFP4Encoding)
-        ]
-        if nvfp4_params:
-            raise NotImplementedError(
-                "Exporting NVFP4-INT8 weights is not supported yet; got "
-                f"{', '.join(nvfp4_params)}."
-            )
 
     def _set_exact_fp4_int8_scales(self, quantizer_names: Iterable[str]):
         """
@@ -3538,7 +3544,6 @@ class QuantizationSimModel:
         """
         Converts ``model`` (``self.model`` as onnx_ir) to onnx QDQ in place and returns it.
         """
-        self._raise_if_nvfp4_params()
         lstm_int32_cell_states = [
             name
             for name, qtzr in self._lstm_cell_state_quantizers(model.graph)
@@ -3729,11 +3734,11 @@ class QuantizationSimModel:
         if onnx_opset_version < desired_onnx_opset_version:
             _convert_version_ir(model, desired_onnx_opset_version)
 
-        # MXFP4 QDQs go in first, so the INT8 QDQs of MXFP4-INT8 params can take their
-        # output, an existing tensor, as input
-        mxfp4_node_info = self._split_mxfp4_qdq_node_info(qdq_node_info)
-        for node_info in (mxfp4_node_info, qdq_node_info):
-            if node_info is mxfp4_node_info and not node_info["input_names"]:
+        # FP4 QDQs go in first, so the INT8 QDQs of FP4-INT8 params can take their output,
+        # an existing tensor, as input
+        fp4_node_info = self._split_fp4_qdq_node_info(qdq_node_info)
+        for node_info in (fp4_node_info, qdq_node_info):
+            if node_info is fp4_node_info and not node_info["input_names"]:
                 continue
             model = _add_onnx_qdq_nodes_ir(
                 model,
@@ -3747,43 +3752,50 @@ class QuantizationSimModel:
 
         return model
 
-    def _split_mxfp4_qdq_node_info(
+    def _split_fp4_qdq_node_info(
         self, qdq_node_info: Dict[str, list]
     ) -> Dict[str, list]:
         """
-        Split the MXFP4 stage of MXFP4 params out of ``qdq_node_info`` of
+        Split the FP4 stage of MXFP4 and NVFP4 params out of ``qdq_node_info`` of
         :meth:`_to_onnx_qdq`, to be added to the model first::
 
             param -> Q/DQ(float4e2m1) -> <param>_mxfp4_dq -> Q/DQ(int8) -> <param>_qdq
 
-        The INT8 QDQ of each MXFP4-INT8 param in ``qdq_node_info`` is moved onto the output
-        of its MXFP4 QDQ. That output isn't a constant, so the INT8 QDQ stays a runtime
-        QuantizeLinear even with ``prequantize_constants``, and only the MXFP4 weight is
-        stored quantized. An MXFP4 param with a disabled INT8 quantizer only gets the
-        MXFP4 QDQ.
+        NVFP4 params get ``<param>_nvfp4_dq``, and their block scale is a DequantizeLinear of
+        the float8e4m3fn block scales.
+
+        The INT8 QDQ of each FP4-INT8 param in ``qdq_node_info`` is moved onto the output of
+        its FP4 QDQ. That output isn't a constant, so the INT8 QDQ stays a runtime
+        QuantizeLinear even with ``prequantize_constants``, and only the FP4 weight is stored
+        quantized. An FP4 param with a disabled INT8 quantizer only gets the FP4 QDQ.
 
         :param qdq_node_info: QDQ nodes to add, by field. Updated in place
-        :return: MXFP4 QDQ nodes to add, by field
+        :return: FP4 QDQ nodes to add, by field
         """
-        mxfp4_node_info = {field: [] for field in qdq_node_info}
+        fp4_node_info = {field: [] for field in qdq_node_info}
         input_names = qdq_node_info["input_names"]
 
         for name, encoding in self._fp4_param_encodings.items():
+            fp4_format = self._fp4_format(name)
             if name in input_names:
-                mxfp4_output_name = f"{name}_mxfp4_dq"
-                input_names[input_names.index(name)] = mxfp4_output_name
+                fp4_output_name = f"{name}_{fp4_format}_dq"
+                input_names[input_names.index(name)] = fp4_output_name
             else:
-                mxfp4_output_name = f"{name}_qdq"
+                fp4_output_name = f"{name}_qdq"
 
-            mxfp4_node_info["input_names"].append(name)
-            mxfp4_node_info["output_names"].append(mxfp4_output_name)
-            mxfp4_node_info["node_name_prefixes"].append(f"{name}_mxfp4")
-            mxfp4_node_info["encodings"].append(encoding.to_qnn_encoding_dict("2.0.0"))
-            mxfp4_node_info["float_types"].append(
+            # Only 2.1.0 can describe NVFP4's quantized block scales
+            encoding_version = "2.1.0" if fp4_format == "nvfp4" else "2.0.0"
+            fp4_node_info["input_names"].append(name)
+            fp4_node_info["output_names"].append(fp4_output_name)
+            fp4_node_info["node_name_prefixes"].append(f"{name}_{fp4_format}")
+            fp4_node_info["encodings"].append(
+                encoding.to_qnn_encoding_dict(encoding_version)
+            )
+            fp4_node_info["float_types"].append(
                 self.activation_dtypes.get(name, np.float32)
             )
 
-        return mxfp4_node_info
+        return fp4_node_info
 
     def _get_qdq_parameters(self, graph: onnx_ir.Graph) -> Dict[str, np.ndarray]:
         """
@@ -5375,7 +5387,7 @@ def _channel_axes_from_connected_graph(model: onnx_ir.Model) -> Dict[str, int]:
 
 
 def _required_opset(encodings: List[dict], current_opset: int) -> int:
-    """Minimum ONNX opset able to represent these 2.0.0 encodings."""
+    """Minimum ONNX opset able to represent these 2.x encodings."""
     desired = max(current_opset, 10)
 
     for encoding in encodings:
@@ -5385,7 +5397,9 @@ def _required_opset(encodings: List[dict], current_opset: int) -> int:
             desired = max(desired, 21)
 
         output_dtype = encoding.get("output_dtype", "")
-        if output_dtype.startswith("float8"):
+        if output_dtype.startswith("float4"):
+            desired = max(desired, 23)
+        elif output_dtype.startswith("float8"):
             desired = max(desired, 19)
         elif output_dtype.startswith(("int", "uint")) and output_dtype not in (
             "int8",
@@ -5542,7 +5556,10 @@ def _encodings_to_onnx_qdq(
             encoding, input_shape=dims, default_channel_axis=channel_axes.get(name)
         )
 
-        qdq_encoding = parsed.to_qnn_encoding_dict("2.0.0")
+        # Only 2.1.0 can describe NVFP4's quantized block scales
+        qdq_encoding = parsed.to_qnn_encoding_dict(
+            "2.1.0" if isinstance(parsed, _NVFP4Encoding) else "2.0.0"
+        )
 
         if not qdq_encoding:
             # Plain-cast float formats (float16, bfloat16) carry no scale and so have no
@@ -5622,12 +5639,27 @@ def _encodings_to_onnx_qdq(
         for name in qdq_node_info["input_names"]
     ]
 
-    model = _add_onnx_qdq_nodes_ir(
-        model,
-        **qdq_node_info,
-        onnx_opset=model_opset,
-        prequantize_constants=prequantize_constants,
-    )
+    # FP4 Q/DQs go in first. The INT8 encoding of an FP4-INT8 weight is on an Identity of
+    # the weight, which counts as a constant until the FP4 DQ feeds it. Inserted together,
+    # prequantize_constants would fold the INT8 stage straight from the weight and drop
+    # the FP4 stage.
+    is_fp4 = [
+        encoding.get("output_dtype") == "float4e2m1"
+        for encoding in qdq_node_info["encodings"]
+    ]
+    for fp4_pass in (True, False):
+        node_info = {
+            field: [value for value, fp4 in zip(values, is_fp4) if fp4 == fp4_pass]
+            for field, values in qdq_node_info.items()
+        }
+        if not node_info["input_names"]:
+            continue
+        model = _add_onnx_qdq_nodes_ir(
+            model,
+            **node_info,
+            onnx_opset=model_opset,
+            prequantize_constants=prequantize_constants,
+        )
 
     if plain_cast_floats:
         warnings.warn(
