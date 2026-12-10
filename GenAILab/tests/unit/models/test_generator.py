@@ -4,11 +4,13 @@
 """Tests for Generator class — static shapes, KV cache, slicing, forward."""
 
 import contextlib
+import dataclasses
 from dataclasses import dataclass
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import GenerationConfig, PretrainedConfig
 from transformers.cache_utils import DynamicCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -536,6 +538,64 @@ class TestPrepareInputsForGeneration:
             past_key_values=cache,
         )
         assert result["input_ids"].shape[1] == 2  # 5 - 3
+
+    def test_reads_the_cache_keyword_generate_passes(self, gen, cfg):
+        """transformers 5.27 renamed ``past_key_values`` to ``cache`` in generate()."""
+        input_ids = torch.tensor([[1, 2, 3, 4, 5]])
+        cache = DynamicCache()
+        for i in range(cfg.num_hidden_layers):
+            cache.update(
+                torch.randn(1, cfg.num_key_value_heads, 3, cfg.head_dim),
+                torch.randn(1, cfg.num_key_value_heads, 3, cfg.head_dim),
+                layer_idx=i,
+            )
+        result = gen.prepare_inputs_for_generation(input_ids=input_ids, cache=cache)
+        assert result["input_ids"].shape[1] == 2
+        assert result["past_key_values"] is cache
+
+    def test_no_cache_strips_nothing(self, gen):
+        result = gen.prepare_inputs_for_generation(input_ids=torch.tensor([[1, 2, 3]]))
+        assert result["input_ids"].shape[1] == 3
+        assert result["past_key_values"] is None
+
+    def test_both_cache_keywords_raise(self, gen):
+        with pytest.raises(ValueError, match="not both"):
+            gen.prepare_inputs_for_generation(
+                input_ids=torch.tensor([[1, 2, 3]]),
+                cache=DynamicCache(),
+                past_key_values=DynamicCache(),
+            )
+
+
+class TestGenerate:
+    def test_hf_generate_decodes_through_the_generator(self, tokenizer):
+        """End to end through transformers' generate(), whose cache handling the
+        Generator has to follow across releases."""
+        # generate() reads PretrainedConfig attributes (e.g. is_encoder_decoder)
+        gen = Generator(
+            model=_DummyModel(PretrainedConfig(**dataclasses.asdict(_Cfg()))),
+            tokenizer=tokenizer,
+            sequence_length=8,
+            context_length=32,
+        )
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        # As the generation metrics (e.g. Grace) do: the Generator has no
+        # generation_config of its own, so the caller sets one.
+        config = GenerationConfig(
+            max_new_tokens=3,
+            min_new_tokens=3,
+            do_sample=False,
+            eos_token_id=0,
+            pad_token_id=0,
+        )
+        gen.generation_config = config
+        output = gen.generate(
+            inputs=input_ids,
+            attention_mask=torch.ones_like(input_ids),
+            generation_config=config,
+        )
+        assert output.shape == (1, 4 + 3)
+        assert torch.equal(output[:, :4], input_ids)
 
 
 # ---------------------------------------------------------------------------

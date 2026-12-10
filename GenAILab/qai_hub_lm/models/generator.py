@@ -357,12 +357,24 @@ class Generator(GenerationMixin, torch.nn.Module):
         past_key_values: DynamicCache | None = None,
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
+        cache: DynamicCache | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor | DynamicCache | None]:
         """
         Overridden prepare_inputs_for_generation function to enable Huggingface generate() on models with static
         graph constraints
+
+        :param cache: The cache as ``generate()`` passes it from transformers 5.27, which renamed
+            ``past_key_values`` to ``cache``. ``past_key_values`` is still accepted for direct callers. The
+            model's forward takes it as ``past_key_values`` either way.
+        :raises ValueError: If both ``cache`` and ``past_key_values`` are given.
         """
+        if cache is not None:
+            if past_key_values is not None:
+                raise ValueError(
+                    "Pass the cache as either `cache` or `past_key_values`, not both."
+                )
+            past_key_values = cache
 
         # We need a way to ensure that all the previous tokens that have already been consumed are stripped out of the
         # input ids
@@ -380,11 +392,12 @@ class Generator(GenerationMixin, torch.nn.Module):
                 "You must specify exactly one of input_ids or inputs_embeds"
             )
 
-        num_processed_tokens = (
-            past_key_values.get_seq_length()
-            if not isinstance(past_key_values, tuple)
-            else past_key_values[0][1].shape[-2]
-        )
+        if past_key_values is None:
+            num_processed_tokens = 0
+        elif isinstance(past_key_values, tuple):
+            num_processed_tokens = past_key_values[0][1].shape[-2]
+        else:
+            num_processed_tokens = past_key_values.get_seq_length()
 
         inputs = (
             {"input_ids": input_ids[:, num_processed_tokens:]}
