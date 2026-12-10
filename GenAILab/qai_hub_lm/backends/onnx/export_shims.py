@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """Temporary runtime fixes for torch / onnxscript costs that make dynamo export of
-programs with many ``torch.cond`` calls (predicated MoE) superlinear.
+programs with many ``torch.cond`` calls (predicated MoE) superlinear, or that keep the
+exported model alive after the export (``release_matcher_state``).
 
 Each shim works around one upstream issue and is removed when the fix ships in the
 torch / onnxscript versions GenAI Lab supports. Every shim is output-preserving: the
@@ -348,6 +349,35 @@ def _without_slices_split_rule() -> Iterator[None]:
         rewriter._DEFAULT_REWRITE_RULES = original
 
 
+@contextlib.contextmanager
+def _release_matcher_state() -> Iterator[None]:
+    """Clear the graph onnxscript's module-level rewrite rules keep after matching.
+
+    ``SimplePatternMatcher.match`` stores the graph on the matcher and never clears
+    it, so after an export each rule keeps the exported model and its weights alive.
+    """
+    from onnxscript.rewriter import _basics, _matcher
+
+    cls = _matcher.SimplePatternMatcher
+    original = cls.match
+    used: dict[int, _matcher.SimplePatternMatcher] = {}
+
+    def match(self, *args, **kwargs):
+        used[id(self)] = self
+        return original(self, *args, **kwargs)
+
+    cls.match = match
+    try:
+        yield
+    finally:
+        cls.match = original
+        for matcher in used.values():
+            matcher._current_node = None
+            matcher._graph = None
+            matcher._tracer = None
+            matcher._match = _basics.MatchResult()
+
+
 #: In application order. min_version is the oldest release the shim was verified on.
 _SHIMS = (
     _Shim("evict_hop_compile_cache", "torch", "2.14", None, _evict_hop_compile_cache),
@@ -375,6 +405,13 @@ _SHIMS = (
         "0.7",
         None,
         _without_slices_split_rule,
+    ),
+    _Shim(
+        "release_matcher_state",
+        "onnxscript",
+        "0.7",
+        None,
+        _release_matcher_state,
     ),
 )
 

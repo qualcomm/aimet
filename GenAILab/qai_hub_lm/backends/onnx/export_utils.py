@@ -350,21 +350,26 @@ def _dynamo_export(
     """
     matched_shapes = _match_dynamic_shapes_to_signature(model, dynamic_shapes)
     sample_input = _materialize_view_inputs(sample_input)
-    with export_shims():
-        program = torch.export.export(
-            model, sample_input, dynamic_shapes=matched_shapes, strict=STRICT_EXPORT
-        )
+    try:
+        with export_shims():
+            program = torch.export.export(
+                model, sample_input, dynamic_shapes=matched_shapes, strict=STRICT_EXPORT
+            )
 
-    with export_shims(), _unique_initializer_names():
-        torch.onnx.export(
-            program,
-            (),  # args ignored for ExportedProgram
-            path,
-            input_names=input_names,
-            output_names=output_names,
-            opset_version=opset_version,
-            dynamo=True,
-        )
+        with export_shims(), _unique_initializer_names():
+            torch.onnx.export(
+                program,
+                (),  # args ignored for ExportedProgram
+                path,
+                input_names=input_names,
+                output_names=output_names,
+                opset_version=opset_version,
+                dynamo=True,
+            )
+    finally:
+        # Dynamo caches the backend that compiled torch.cond branches, and it holds
+        # the export tracer and so the whole model.
+        torch.compiler.reset()
 
 
 def consolidate_external_data(path: str) -> onnx.ModelProto:
