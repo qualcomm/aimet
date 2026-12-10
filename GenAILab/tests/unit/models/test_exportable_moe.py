@@ -603,6 +603,24 @@ class TestOnnxForceAllPatching:
             set_onnx_force_all(path, True)
 
 
+def test_is_onnx_sim_does_not_build_the_session():
+    """aimet-onnx sims build their ORT session lazily in the ``session`` property;
+    recognising a sim must not run it."""
+    from GenAILab.qai_hub_lm.transforms.exportable_moe import _is_onnx_sim
+
+    class LazySim:
+        model = type("ONNXModel", (), {"model": object()})()
+
+        def _rebuild_session(self):
+            pass
+
+        @property
+        def session(self):
+            raise AssertionError("the type check built the ORT session")
+
+    assert _is_onnx_sim(LazySim())
+
+
 class TestForcedOnnxSim:
     """forced_expert_activation on an aimet-onnx sim: patches its in-memory graph."""
 

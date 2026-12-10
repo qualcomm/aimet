@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import inspect
 import warnings
 from typing import Iterator
 
@@ -439,10 +440,14 @@ def forced_expert_activation(
 
 
 def _is_onnx_sim(obj) -> bool:
-    """True for an aimet-onnx ``QuantizationSimModel`` (duck-typed, no import)."""
+    """True for an aimet-onnx ``QuantizationSimModel`` (duck-typed, no import).
+
+    ``session`` is looked up statically: the sim builds its ORT session lazily in
+    that property, so ``hasattr`` would build a whole session just to check a type.
+    """
     return (
         hasattr(obj, "_rebuild_session")
-        and hasattr(obj, "session")
+        and inspect.getattr_static(obj, "session", None) is not None
         and hasattr(getattr(obj, "model", None), "model")
     )
 
