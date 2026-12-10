@@ -693,6 +693,295 @@ def assert_experts_quantized(quantsim) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Evaluation: expert predicates on the CPU
+# ---------------------------------------------------------------------------
+
+#: What ORT's layer assignment matches: node metadata ``layer_ann = <tag>``,
+#: assigned by the session config entry ``session.layer_assignment_settings``.
+_LAYER_ANNOTATION = "layer_ann"
+_LAYER_ASSIGNMENT = "session.layer_assignment_settings"
+_PREDICATE_TAG = "genailab_moe_predicate"
+
+#: Op types in the chain that computes an expert's ``If`` condition from the
+#: routing weights (:meth:`PredicatedExperts._input_mask` and ``_is_active``), as
+#: exported and as an aimet-onnx sim quantizes it.
+_PREDICATE_OPS = frozenset(
+    {"Slice", "Cast", "Abs", "Sign", "Max", "Reshape", "ReduceMax", "QcQuantizeOp"}
+)
+
+#: Of those, the ones ORT's CPU EP has no bfloat16 kernel for (ORT 1.32). A bf16
+#: export already computes Abs and ReduceMax in float32; ``Max(mask, force_all)``
+#: is the one left in bf16.
+_NO_CPU_BF16_KERNEL = frozenset({"Abs", "Max", "ReduceMax"})
+
+
+@contextlib.contextmanager
+def expert_predicates_on_cpu(sim) -> Iterator[list[str]]:
+    """Run each predicated expert's ``If`` condition on ORT's CPU EP for the duration.
+
+    Each expert's condition is computed by a chain of about eleven tiny ops from
+    the layer's routing weights. ORT places them on the CUDA EP, where every one
+    is a kernel launch and every condition a GPU-to-CPU copy followed by a sync,
+    about 80 us of host time per expert per layer, whatever the token count. On
+    the CPU EP the chain costs a few us and the ``If`` reads its condition where
+    it already is.
+
+    Placement: the chain's nodes get the metadata entry ``layer_ann`` and the
+    sim's session options assign that annotation to the CPU (ORT 1.32).
+    Quantizers and encodings are unchanged; aimet registers CPU kernels for
+    ``QcQuantizeOp`` alongside the CUDA ones, so the chain's quantizers run on the
+    CPU as they are. In a float32 graph nodes, edges and attributes are unchanged
+    too. In a bfloat16 graph, a chain node the CPU EP has no bf16 kernel for
+    (:data:`_NO_CPU_BF16_KERNEL`; in practice the ``Max`` on ``force_all``) is
+    computed in float32 between two Casts, as ORT itself does for float16 on the
+    CPU EP. That is exact: a bf16 value is exact in float32, and ``Max`` returns
+    one of its inputs. The graph is restored on exit.
+
+    Which nodes: everything feeding a top-level ``If``'s condition through
+    :data:`_PREDICATE_OPS`, stopping at a tensor more than one top-level node
+    reads (a ``Slice``, which only copies the expert's column, excepted). That
+    keeps the routing tensor every expert slices, and its quantizer, on the GPU:
+    it also feeds the experts' math, where aimet's CUDA quantize-dequantize
+    (built with fast math) can differ from the CPU one by a step on rare values.
+    A chain is only tagged when it reads ``force_all``, i.e. only for
+    :class:`PredicatedExperts`.
+
+    What leaves the chain for the taken branch is the expert's routing weight (a
+    ``Slice``, exact anywhere) and its 0/1 input mask. The chain's own quantizers
+    (on ``Abs``, ``Sign`` and ``Max``) only produce that mask. CPU and CUDA agree
+    on 0 and 1 for all three, and on every probed value for ``Sign`` and ``Max``;
+    an fp32 ``Abs`` quantizer can differ by a step on rare values, which can
+    only change the mask for a routing weight within an ulp of half that
+    quantizer's step. Bit-identical outputs were measured end to end, not
+    guaranteed by construction.
+
+    If ORT cannot build the session with the assignment (a chain node with no
+    CPU kernel for its type, say), the graph is restored, the session rebuilt,
+    and a warning issued; evaluation then runs as without this context.
+
+    ORT cannot remove a session config entry, so the assignment stays in the
+    sim's session options on exit; with no node carrying the tag it matches
+    nothing. An existing assignment is extended, not replaced.
+
+    A no-op for torch modules, non-MoE sims and graphs without predicated
+    experts, so callers can bracket evaluation unconditionally.
+
+    :yield: names of the graph's nodes moved to the CPU, the float32 Casts not
+        included (empty when nothing changed).
+    """
+    if not _is_onnx_sim(sim):
+        yield []
+        return
+    graph = sim.model.model.graph
+    tagged = _tag_expert_predicates(graph)
+    if not tagged:
+        yield []
+        return
+    try:
+        _compute_in_float_where_cpu_lacks_bf16(graph, set(tagged))
+        _assign_tag_to_cpu(sim._ort_session_options)
+        sim._rebuild_session()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        # Only a speedup: evaluate as before rather than fail the run
+        _restore_expert_predicates(graph)
+        sim._rebuild_session()
+        warnings.warn(
+            f"Could not build the ORT session with the MoE expert conditions on "
+            f"the CPU execution provider ({type(error).__name__}: {error}). "
+            f"Evaluating with ORT's own placement instead: same results, slower."
+        )
+        yield []
+        return
+    try:
+        yield tagged
+    finally:
+        _restore_expert_predicates(graph)
+        # Rebuilt on its next use, if any
+        sim._invalidate_session()
+
+
+def _tag_expert_predicates(graph) -> list[str]:
+    """Annotate the predicate chain of every predicated expert's ``If`` in ``graph``.
+
+    Top level only: the experts' ``If`` nodes are, and a node inside a branch
+    runs wherever the branch does. A node already carrying a ``layer_ann`` is left
+    as it is (and so is what feeds it).
+
+    :return: names of the annotated nodes.
+    """
+    import collections
+
+    producer = {name: i for i, node in enumerate(graph.node) for name in node.output}
+    readers = collections.Counter(name for node in graph.node for name in node.input)
+    # force_all, looking through what passes it on unchanged: aimet quantizes it
+    # like any activation (disabled, see _disable_force_all_quantizers)
+    force_all = {init.name for init in graph.initializer if "force_all" in init.name}
+    pass_through = [n for n in graph.node if n.op_type in ("QcQuantizeOp", "Cast")]
+    while True:
+        found = {n.output[0] for n in pass_through if n.input[0] in force_all}
+        if found <= force_all:
+            break
+        force_all |= found
+
+    chosen: set[int] = set()
+    for node in graph.node:
+        if node.op_type != "If":
+            continue
+        chain, pending = set(), [node.input[0]]
+        while pending:
+            i = producer.get(pending.pop())
+            if i is None or i in chain or i in chosen:
+                continue
+            candidate = graph.node[i]
+            if candidate.op_type not in _PREDICATE_OPS:
+                continue
+            if readers[candidate.output[0]] > 1 and candidate.op_type != "Slice":
+                continue
+            if any(m.key == _LAYER_ANNOTATION for m in candidate.metadata_props):
+                continue
+            chain.add(i)
+            pending.extend(name for name in candidate.input if name)
+        # Only a PredicatedExperts condition: its mask is max(|sign(w)|, force_all)
+        if any(
+            graph.node[i].op_type == "Max"
+            and any(name in force_all for name in graph.node[i].input)
+            for i in chain
+        ):
+            chosen |= chain
+
+    for i in sorted(chosen):
+        entry = graph.node[i].metadata_props.add()
+        entry.key, entry.value = _LAYER_ANNOTATION, _PREDICATE_TAG
+    return [graph.node[i].name for i in sorted(chosen)]
+
+
+def _elem_types(graph) -> dict[str, int]:
+    """Element type of every tensor in ``graph`` that its value infos, Casts and
+    aimet quantizers (which keep their input's type) determine."""
+    types = {
+        info.name: info.type.tensor_type.elem_type
+        for info in (*graph.input, *graph.output, *graph.value_info)
+    }
+    types.update((init.name, init.data_type) for init in graph.initializer)
+    for node in graph.node:  # topologically sorted
+        if node.op_type == "Cast":
+            to = next(a.i for a in node.attribute if a.name == "to")
+            types[node.output[0]] = to
+        elif node.op_type == "QcQuantizeOp" and node.input[0] in types:
+            types.setdefault(node.output[0], types[node.input[0]])
+    return types
+
+
+def _compute_in_float_where_cpu_lacks_bf16(graph, tagged: set[str]) -> None:
+    """Wrap each tagged bf16 node the CPU EP cannot run in Casts to and from float32.
+
+    The Casts are tagged too, and named under :data:`_PREDICATE_TAG` so that
+    :func:`_restore_expert_predicates` can find and remove them. The graph's own
+    nodes stay the same objects (the sim caches references to them): the Casts
+    are appended, then sorted into place, as the sim sorts its quantizers.
+    """
+    import onnx
+    from onnx import helper
+
+    bf16, fp32 = onnx.TensorProto.BFLOAT16, onnx.TensorProto.FLOAT
+    types = _elem_types(graph)
+    order = []  # (node, Casts before it, Casts after it)
+    for node in graph.node:
+        if (
+            node.name not in tagged
+            or node.op_type not in _NO_CPU_BF16_KERNEL
+            or not any(types.get(name) == bf16 for name in node.input)
+        ):
+            order.append((node, [], []))
+            continue
+        prefix = f"{_PREDICATE_TAG}/{node.name}"
+        before = []
+        for i, name in enumerate(node.input):
+            if types.get(name) == bf16:
+                before.append(
+                    helper.make_node(
+                        "Cast", [name], [f"{prefix}/in{i}"], f"{prefix}/in{i}", to=fp32
+                    )
+                )
+                node.input[i] = f"{prefix}/in{i}"
+        after = helper.make_node(
+            "Cast", [f"{prefix}/out"], [node.output[0]], f"{prefix}/out", to=bf16
+        )
+        node.output[0] = f"{prefix}/out"
+        order.append((node, before, [after]))
+
+    added = [cast for _, before, after in order for cast in (*before, *after)]
+    if not added:
+        return
+    for cast in added:
+        entry = cast.metadata_props.add()
+        entry.key, entry.value = _LAYER_ANNOTATION, _PREDICATE_TAG
+    graph.node.extend(added)
+    # The graph holds copies of the appended Casts. Keyed by identity, as the
+    # sim's own sort is.
+    copy_of = {id(cast): copy_ for cast, copy_ in zip(added, graph.node[-len(added) :])}
+    position = {}
+    for node, before, after in order:
+        for item in (*before, node, *after):
+            position[id(copy_of.get(id(item), item))] = len(position)
+    graph.node.sort(key=lambda node: position[id(node)])
+
+
+def _restore_expert_predicates(graph) -> None:
+    """Undo :func:`_tag_expert_predicates` and the float32 Casts, wherever the
+    nodes are now.
+
+    By name and value rather than by position: a session rebuild re-sorts the
+    sim's nodes in place.
+    """
+    prefix = f"{_PREDICATE_TAG}/"
+    added = [n for n in graph.node if n.name.startswith(prefix)]
+    if added:
+        # An input Cast's output: read what it read. The output Cast's input:
+        # write what it wrote.
+        reads = {n.output[0]: n.input[0] for n in added if not n.name.endswith("/out")}
+        writes = {n.input[0]: n.output[0] for n in added if n.name.endswith("/out")}
+        for node in graph.node:
+            for i, name in enumerate(node.input):
+                node.input[i] = reads.get(name, name)
+            for i, name in enumerate(node.output):
+                node.output[i] = writes.get(name, name)
+        # The Casts to the end, everything else in its order; then drop them
+        nodes = list(graph.node)
+        position = {id(node): i for i, node in enumerate(nodes)}
+        graph.node.sort(
+            key=lambda node: (node.name.startswith(prefix), position[id(node)])
+        )
+        del graph.node[len(graph.node) - len(added) :]
+    for node in graph.node:
+        kept = [
+            (m.key, m.value)
+            for m in node.metadata_props
+            if (m.key, m.value) != (_LAYER_ANNOTATION, _PREDICATE_TAG)
+        ]
+        if len(kept) == len(node.metadata_props):
+            continue
+        del node.metadata_props[:]
+        for key, value in kept:
+            entry = node.metadata_props.add()
+            entry.key, entry.value = key, value
+
+
+def _assign_tag_to_cpu(session_options) -> None:
+    """Assign nodes annotated with :data:`_PREDICATE_TAG` to the CPU EP."""
+    rule = f"CPU(={_PREDICATE_TAG})"
+    try:
+        current = session_options.get_session_config_entry(_LAYER_ASSIGNMENT)
+    except RuntimeError:  # not set
+        current = ""
+    if rule in current:
+        return
+    session_options.add_session_config_entry(
+        _LAYER_ASSIGNMENT, f"{current}; {rule}" if current else rule
+    )
+
+
+# ---------------------------------------------------------------------------
 # Adaptation registration
 # ---------------------------------------------------------------------------
 

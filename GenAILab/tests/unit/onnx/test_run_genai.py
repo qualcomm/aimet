@@ -1,7 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for the param quantizer folding done before ONNX evaluation."""
+"""Tests for what run_genai does to the sims before ONNX evaluation."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -13,6 +13,7 @@ from GenAILab.bench.metrics import MMLU, PPL, MMLUKLDivergence, Prompts
 from GenAILab.bench.onnx.run_genai import (
     _can_fold_param_quantizers,
     _fold_param_quantizers,
+    _moe_eval_placement,
 )
 from GenAILab.bench.yaml_config_parser import ResolvedMetric
 from GenAILab.tests.unit.onnx.test_generator_utils import _tiny_sim
@@ -84,3 +85,56 @@ class TestFoldParamQuantizers:
         sim.fold_param_quantizers.side_effect = RuntimeError("boom")
         with pytest.raises(RuntimeError, match="boom"):
             _fold_param_quantizers({"backbone": sim})
+
+
+class TestMoEEvalPlacement:
+    """Evaluation runs with the MoE expert conditions on the CPU EP."""
+
+    def test_moved_inside_and_restored_after(self, tmp_path):
+        pytest.importorskip("transformers.models.qwen3_moe.modeling_qwen3_moe")
+        from GenAILab.tests.unit.onnx.test_expert_predicates_on_cpu import (
+            _calibrated_sim,
+            _tagged,
+        )
+
+        sim = _calibrated_sim(tmp_path)
+        x = {"x": np.random.default_rng(0).standard_normal((7, 32)).astype(np.float32)}
+        expected = sim.session.run(None, x)[0]
+        with _moe_eval_placement(sim):
+            assert _tagged(sim)
+            np.testing.assert_array_equal(sim.session.run(None, x)[0], expected)
+        assert not _tagged(sim)
+
+    def test_no_op_without_moe(self):
+        sim = _tiny_sim()
+        session = sim.session
+        with _moe_eval_placement(sim):
+            assert sim.session is session
+        assert sim.session is session
+
+    def test_wraps_run_metrics(self):
+        """run_metrics runs inside the placement; the analysis passes do not."""
+        import ast
+        import inspect
+
+        from GenAILab.bench.onnx import run_genai
+
+        tree = ast.parse(inspect.getsource(run_genai.run_experiment))
+        wrapped = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.With)
+            and any(
+                isinstance(item.context_expr, ast.Call)
+                and getattr(item.context_expr.func, "id", None) == "_moe_eval_placement"
+                for item in node.items
+            )
+        ]
+        assert len(wrapped) == 1
+        calls = {
+            node.func.id
+            for node in ast.walk(wrapped[0])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        assert "run_metrics" in calls
+        assert "run_analysis" not in calls

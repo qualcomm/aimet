@@ -18,6 +18,7 @@ from GenAILab.qai_hub_lm.transforms.fast_exportable import (
 from GenAILab.qai_hub_lm.transforms.exportable_moe import (
     ExportableMoEAdaptation,
     PredicatedExperts,
+    expert_predicates_on_cpu,
     forced_expert_activation,
     set_onnx_force_all,
 )

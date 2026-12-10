@@ -41,6 +41,7 @@ from GenAILab.bench.onnx import quant_recipes  # noqa: F401 — triggers registr
 from GenAILab.bench.onnx import analysis_passes  # noqa: F401 — triggers registration
 from GenAILab.qai_hub_lm.backends.onnx.generator_utils import generator_factory
 from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import quantize_embedding_weights
+from GenAILab.qai_hub_lm.transforms.exportable_moe import expert_predicates_on_cpu
 
 # Build every sim's ORT sessions to hold less GPU memory: LLM weights and activations
 # are large, and ORT's default arena and memory-pattern settings over-allocate them.
@@ -142,6 +143,24 @@ def _fold_param_quantizers(sims: dict):
             f"Folded param quantizers into the weights of {', '.join(folded)} for "
             "faster evaluation (no distance metrics or analysis passes configured)."
         )
+
+
+@contextlib.contextmanager
+def _moe_eval_placement(backbone):
+    """Evaluate with the backbone's MoE expert conditions on the CPU EP.
+
+    Placement (see :func:`expert_predicates_on_cpu`): the same quantizer objects
+    and encodings, computing the same values, so fp_mode() and anything else
+    that toggles quantizers inside behave as without it, and it needs no gate. A
+    no-op for models without predicated experts.
+    """
+    with expert_predicates_on_cpu(backbone) as moved:
+        if moved:
+            print(
+                f"Running {len(moved)} MoE expert-condition nodes on the CPU "
+                "execution provider for faster evaluation."
+            )
+        yield
 
 
 def run_experiment(
@@ -448,17 +467,18 @@ def run_experiment(
     results_folder.mkdir(parents=True, exist_ok=True)
     precision_dict = precision.to_dict()
 
-    evaluation_results = run_metrics(
-        config.metrics,
-        generator,
-        tokenizer,
-        context_length,
-        eval_ctx,
-        image_size=image_size,
-        audio_frames=audio_frames,
-        gpu_meter_kwargs=config.profiler.gpu_meter_kwargs,
-        capture_intermediate_data=config.profiler.capture_intermediate_data,
-    )
+    with _moe_eval_placement(sim_collection.backbone):
+        evaluation_results = run_metrics(
+            config.metrics,
+            generator,
+            tokenizer,
+            context_length,
+            eval_ctx,
+            image_size=image_size,
+            audio_frames=audio_frames,
+            gpu_meter_kwargs=config.profiler.gpu_meter_kwargs,
+            capture_intermediate_data=config.profiler.capture_intermediate_data,
+        )
 
     # Runs after the metrics above: they are the baseline, and they warm the FP
     # cache that the pass may only read.
