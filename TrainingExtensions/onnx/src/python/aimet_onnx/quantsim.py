@@ -91,10 +91,6 @@ from aimet_onnx.common.connected_graph.product import Product
 from aimet_onnx.common.onnx._utils import _convert_version_ir
 from aimet_onnx import utils
 from aimet_onnx.meta.operations import Op, find_parameters
-from aimet_onnx.meta.utils import (
-    get_op_given_param_name,
-    get_param_shape_using_connected_graph,
-)
 from aimet_onnx.meta.connectedgraph import (
     ConnectedGraph,
     WEIGHT_INDEX,
@@ -1178,7 +1174,6 @@ class QuantizationSimModel:
         """
         tensors = self._get_tensors_to_quantize(model)
         graphs = self._graphs_to_rewire_ir(model)
-        param_ops = self._get_param_ops()
         branch_of = self._get_sole_consumer_branches(model)
         for names, is_param in (
             (self.param_names, True),
@@ -1189,7 +1184,6 @@ class QuantizationSimModel:
                     tensors[name],
                     is_param,
                     graphs,
-                    param_ops,
                     graph=branch_of.get(name) if is_param else None,
                 )
 
@@ -1228,7 +1222,6 @@ class QuantizationSimModel:
         value: onnx_ir.Value,
         is_param: bool,
         graphs: Set[onnx_ir.Graph],
-        param_ops: Dict[str, Tuple[Op, Optional[List[int]]]],
         graph: Optional[onnx_ir.Graph] = None,
     ):
         """
@@ -1238,7 +1231,6 @@ class QuantizationSimModel:
         :param value: Tensor to quantize
         :param is_param: True if the tensor is a parameter, False if it is an activation
         :param graphs: Graphs whose consumers of ``value`` read the quantizer output
-        :param param_ops: Op and shape of each parameter by name
         :param graph: Graph to insert the quantizer in, by default the graph which defines
             ``value``
         """
@@ -1249,7 +1241,7 @@ class QuantizationSimModel:
             raise RuntimeError(f"Quantizer already exists for tensor {input_name}")
 
         output_name, quant_info, qc_quantize_op = self._create_quantizer(
-            input_name, is_param, param_ops
+            input_name, is_param
         )
         new_value = onnx_ir.Value(name=output_name)
         # Rewire before the quantizer consumes ``value``, so that it is not rewired itself
@@ -1288,12 +1280,9 @@ class QuantizationSimModel:
         self,
         input_name: str,
         is_param: bool,
-        param_ops: Optional[Dict[str, Tuple[Op, Optional[List[int]]]]] = None,
     ) -> Tuple[str, libquant_info.QcQuantizeInfo, QcQuantizeOp]:
         """
         Creates the quantizer of tensor ``input_name``
-
-        :param param_ops: Op and shape of each parameter by name. Searched for if not given.
 
         :return: (Name of the quantizer output, quant info, quantizer)
         """
@@ -1301,9 +1290,7 @@ class QuantizationSimModel:
             output_name = input_name + "_qdq"
             op_mode = OpMode.oneShotQuantizeDequantize
             precision = self._param_type
-            tensor_quantizer_params = self._create_tensor_quantizer_params(
-                input_name, param_ops
-            )
+            tensor_quantizer_params = self._create_tensor_quantizer_params(input_name)
         else:
             output_name = input_name + "_updated"
             op_mode = OpMode.updateStats
@@ -1376,42 +1363,26 @@ class QuantizationSimModel:
                 sole_consumer_branches[value.name] = consumers.pop()
         return sole_consumer_branches
 
-    def _get_param_ops(self) -> Dict[str, Tuple[Op, Optional[List[int]]]]:
-        """
-        Map each parameter name to the first connected graph op holding it and its shape, so
-        quantizers can be created without scanning all ops per parameter.
-        """
-        param_ops = {}
-        for op in self.connected_graph.get_all_ops().values():
-            for param, _ in op.parameters.values():
-                param_ops.setdefault(param.name, (op, param.shape))
-        return param_ops
-
-    def _create_tensor_quantizer_params(
-        self,
-        param_name: str,
-        param_ops: Optional[Dict[str, Tuple[Op, Optional[List[int]]]]] = None,
-    ):
+    def _create_tensor_quantizer_params(self, param_name: str):
         """
         Creates TensorQuantizerParams object for QcQuantizeOp and QDQ node
 
         :param param_name: Name of the parameter for which the quant info object will be created
-        :param param_ops: Op and shape of each parameter by name. Searched for if not given.
         :return: TensorQuantizerParams object
         """
-        if param_ops is None:
-            op = get_op_given_param_name(self.connected_graph, param_name)
-            param_shape = get_param_shape_using_connected_graph(
-                self.connected_graph, param_name
-            )
-        else:
-            op, param_shape = param_ops.get(param_name, (None, None))
-        if not op:
+        param, consumers = self.connected_graph.get_parameter(param_name)
+
+        if not param or not consumers:
             return None
 
-        tensor_quantizer_params = TensorQuantizerParams(param_shape)
+        # Treat the first consumer as the only consumer of this parameter.
+        # This is to keep the backwards compatibility,
+        # but technically this is an unjustified assumption.
+        # TODO: Handle multiple consumers (raise error or support them)
+        op, *_ = consumers
+        tensor_quantizer_params = TensorQuantizerParams(param.shape)
         channel_axis, block_axis = self._get_param_quantization_axes(
-            op, param_name, param_shape
+            op, param_name, param.shape
         )
         tensor_quantizer_params.channel_axis = channel_axis
         tensor_quantizer_params.block_axis = block_axis
@@ -1467,7 +1438,6 @@ class QuantizationSimModel:
         is_param: bool,
         graph: Optional[onnx.GraphProto] = None,
         nodes: Optional[Dict[str, onnx.NodeProto]] = None,
-        param_ops: Optional[Dict[str, Tuple[Op, Optional[List[int]]]]] = None,
     ):
         """
         Inserts a quantizer for tensor `input_name` in the graph and adds it to `self.qc_quantize_op_dict`
@@ -1478,7 +1448,6 @@ class QuantizationSimModel:
         :param is_param: True if the tensor is a parameter, False if it is an activation
         :param graph: Graph which defines `input_name`. Searched for if not given.
         :param nodes: Nodes of the model by name. Searched for if not given.
-        :param param_ops: Op and shape of each parameter by name. Searched for if not given.
         """
         # TODO: Convert to onnx_ir (insert through _insert_quantizer_ir) once the sim no longer
         #  holds a ModelProto reference. Until then, a from_proto/to_proto round trip per call
@@ -1489,7 +1458,7 @@ class QuantizationSimModel:
         # TODO: Revisit all tensor/node naming
         node_name = "QcQuantizeOp_" + input_name
         output_name, quant_info, qc_quantize_op = self._create_quantizer(
-            input_name, is_param, param_ops
+            input_name, is_param
         )
         self._replace_input_of_all_nodes(input_name, output_name, nodes)
         custom_node = helper.make_node(

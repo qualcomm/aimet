@@ -102,6 +102,12 @@ class ConnectedGraph(AimetCommonConnectedGraph):
         self._assert_no_conflicting_shared_parameters()
         self._warn_on_conflicting_shared_bias_initializers()
 
+        # Build parameter -> ops mapping enable O(1) parameter-consumer search
+        self._param_consumers: dict[Product, list[Op]] = {}
+        for op in self.get_all_ops().values():
+            for param, _ in op.parameters.values():
+                self._param_consumers.setdefault(param, []).append(op)
+
     def _reset_model(self, model: onnx_ir.Model):
         """
         Point the static tensors of the connected graph's model at the same-named tensors of
@@ -356,6 +362,30 @@ class ConnectedGraph(AimetCommonConnectedGraph):
 
         emit(self._ordered_top_level_ops())
         return ordered
+
+    def get_parameter(
+        self, param_name: str
+    ) -> tuple[Product, list[Op]] | tuple[None, None]:
+        """
+        Args:
+            param_name: Name of the parameter to get
+
+        Returns:
+            Tuple of (param, ops) for the given parameter name.
+            ops is the list of ops that consume the parameter.
+            If param_name is not found or isn't a parameter, returns (None, None).
+        """
+        product = self.get_product(param_name)
+
+        if not product:
+            return None, None
+
+        consumers = self._param_consumers.get(product, None)
+
+        if consumers is None:
+            return None, None
+
+        return product, consumers
 
 
 def _get_matmul_add_bias_idx(cg_op: Op) -> Optional[int]:
