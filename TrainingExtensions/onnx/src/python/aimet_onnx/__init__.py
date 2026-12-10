@@ -4,17 +4,6 @@
 
 # pylint: disable=missing-module-docstring
 
-try:
-    import onnxruntime as _onnxruntime
-except ModuleNotFoundError as e:
-    if e.name != "onnxruntime":
-        raise
-    raise ModuleNotFoundError(
-        "aimet-onnx requires ONNX Runtime, which is not installed. Install it with "
-        "`pip install 'aimet-onnx[gpu]'` (NVIDIA GPU) or `pip install 'aimet-onnx[cpu]'`."
-    ) from e
-del _onnxruntime
-
 from aimet_onnx.common.defs import (
     qtype,
     int2,

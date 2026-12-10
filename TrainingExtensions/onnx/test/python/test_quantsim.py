@@ -4080,23 +4080,28 @@ class TestQuantSim:
         sim = QuantizationSimModel(single_residual_model(), providers=CPU_PROVIDERS)
         assert sim.session.get_providers() == CPU_PROVIDERS
 
-        sim = QuantizationSimModel(
-            single_residual_model(), providers=CUDA_PROVIDERS
-        )
-        assert sim.session.get_providers() == CUDA_PROVIDERS
+        available_providers = ort.get_available_providers()
 
-        providers = [
-            ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "DEFAULT"}),
-            "CPUExecutionProvider",
-        ]
-        sim = QuantizationSimModel(single_residual_model(), providers=providers)
-        assert sim.session.get_providers() == CUDA_PROVIDERS
-        assert (
-            sim.session.get_provider_options()["CUDAExecutionProvider"][
-                "cudnn_conv_algo_search"
+        # Remove this check once onnxruntime-gpu becomes valid dependency for PyPI wheel.
+        # This test will only fail in pypi-release pipeline (aimet-onnx-gpu whl has onnxruntime dependency)
+        if "CUDAExecutionProvider" in available_providers:
+            sim = QuantizationSimModel(
+                single_residual_model(), providers=CUDA_PROVIDERS
+            )
+            assert sim.session.get_providers() == CUDA_PROVIDERS
+
+            providers = [
+                ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "DEFAULT"}),
+                "CPUExecutionProvider",
             ]
-            == "DEFAULT"
-        )
+            sim = QuantizationSimModel(single_residual_model(), providers=providers)
+            assert sim.session.get_providers() == CUDA_PROVIDERS
+            assert (
+                sim.session.get_provider_options()["CUDAExecutionProvider"][
+                    "cudnn_conv_algo_search"
+                ]
+                == "DEFAULT"
+            )
 
         dummy_input = make_dummy_input(single_residual_model().model)
         with pytest.warns(DeprecationWarning):
@@ -4112,9 +4117,12 @@ class TestQuantSim:
                 single_residual_model(), default_param_bw=8, default_activation_bw=16
             )
 
-        with pytest.warns(DeprecationWarning):
-            sim = QuantizationSimModel(single_residual_model(), use_cuda=True)
-            assert "CUDAExecutionProvider" in sim.session.get_providers()
+        # Remove this check once onnxruntime-gpu becomes valid dependency for PyPI wheel.
+        # This test will only fail in pypi-release pipeline (aimet-onnx-gpu whl has onnxruntime dependency)
+        if "CUDAExecutionProvider" in available_providers:
+            with pytest.warns(DeprecationWarning):
+                sim = QuantizationSimModel(single_residual_model(), use_cuda=True)
+                assert "CUDAExecutionProvider" in sim.session.get_providers()
 
         with pytest.warns(DeprecationWarning):
             QuantizationSimModel(

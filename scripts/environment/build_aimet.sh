@@ -172,7 +172,7 @@ if [ "$ENABLE_ONNX" = "ON" ]; then
   # left unbounded, the CUDA EP fails to load and onnxruntime silently
   # falls back to CPUExecutionProvider (a stderr warning, not an error),
   # Remove this cap once the pod driver is upgraded to r580+.
-  # The torch reqs files above pull in the CPU `onnxruntime` package, which shares
+  # The reqs files above pull in the CPU `onnxruntime` package, which shares
   # the `onnxruntime` import dir with onnxruntime-gpu. Uninstall it *before*
   # reinstalling onnxruntime-gpu, since uninstalling after would delete files
   # onnxruntime-gpu just wrote.
