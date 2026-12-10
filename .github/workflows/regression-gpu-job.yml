@@ -237,19 +237,27 @@ jobs:
           # Pin qai-hub-models to the latest PyPI release (the AIHM source above is cloned from main).
           # Left unpinned, uv's backtracking can silently settle on a much older release (e.g. 0.52.0
           # instead of 0.68.0) when another package is locked first; an exact pin fails loudly instead.
-          QAIHM_VERSION="$(curl -fsSL --retry 3 https://pypi.org/pypi/qai-hub-models/json \
-            | python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')"
+          QAIHM_VERSION="$(python -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("https://pypi.org/pypi/qai-hub-models/json", timeout=60))["info"]["version"])')"
           echo "Using qai-hub-models==${QAIHM_VERSION}"
 
-          # Pin torch before qai-hub-models; otherwise qai-hub-models pulls a torch version incompatible with the pod's CUDA driver.
-          # --extra-index-url is required on every subsequent install so uv cannot re-resolve torch onto a CUDA-13 wheel from plain PyPI.
-          # --index-strategy unsafe-best-match lets uv pick the newest compatible version across both indexes (so packaging isn't capped at the cu126-index version).
+          # Install torch/torchvision first, from the PyTorch CUDA index only; otherwise qai-hub-models pulls a torch build incompatible with the pod's CUDA driver.
+          # Every later install resolves from PyPI alone (one index per install, so no dependency-confusion exposure), with the exact
+          # +cuXXX builds pinned through UV_CONSTRAINT/PIP_CONSTRAINT. PyPI has no +cuXXX versions, so the installed builds are the
+          # only candidates: nothing (including qai-hub-models' own per-model pip calls) can swap torch onto a CUDA-13 wheel.
+          uv pip install \
+            --index-url https://download.pytorch.org/whl/${{ env.VER_CUDA_SHORT }} \
+            torch==${{ env.VER_TORCH }} \
+            torchvision
+          TORCH_CONSTRAINTS="${RUNNER_TEMP}/torch-constraints.txt"
+          python -c 'from importlib.metadata import version; print("\n".join(f"{p}=={version(p)}" for p in ("torch", "torchvision")))' > "$TORCH_CONSTRAINTS"
+          cat "$TORCH_CONSTRAINTS"
+          export UV_CONSTRAINT="$TORCH_CONSTRAINTS"
+          export PIP_CONSTRAINT="$TORCH_CONSTRAINTS"
+
           # Numpy version is capped to <2 to avoid ml_dtypes segfault with numpy 2.x
           # qai-hub (used directly for on-device QNN jobs) is intentionally not listed: qai-hub-models pulls it in transitively and caps its version. Listing it would let uv lock a newer qai-hub first and downgrade qai-hub-models.
           # huggingface-hub is capped <1.0 (top-level, before qai-hub-models resolves): per-model extras later pull transformers==4.56.2, which requires hf-hub<1.0 but calls .head(allow_redirects=...) — a requests-only kwarg that raises TypeError under hf-hub 1.x's httpx session. uv won't downgrade an already-installed 1.x when the extra is added incrementally, so it must be capped here.
           uv pip install \
-            --extra-index-url https://download.pytorch.org/whl/${{ env.VER_CUDA_SHORT }} \
-            --index-strategy unsafe-best-match \
             downloads/*.whl \
             "huggingface-hub<1.0" \
             "numpy<2" \
@@ -258,7 +266,7 @@ jobs:
             pytest \
             "qai-hub-models==${QAIHM_VERSION}" \
             requests \
-            torch==${{ env.VER_TORCH }} \
+            torch \
             torchvision
 
           if [ "${INPUT_FRAMEWORK}" = "onnx" ]; then
@@ -267,15 +275,11 @@ jobs:
             uv pip install --reinstall --no-deps "onnxruntime-gpu<=1.26.0"
           fi
 
-          uv pip install mmpose --no-deps --extra-index-url https://download.pytorch.org/whl/${{ env.VER_CUDA_SHORT }} --index-strategy unsafe-best-match  # Required by hrnet_pose (not in qai-hub-models extras)
+          uv pip install mmpose --no-deps  # Required by hrnet_pose (not in qai-hub-models extras)
 
           # Pre-install each regression model's per-model extras so the suite run
           # doesn't pay the install cost (or fail on a network blip) mid-test.
-          # Keep the pinned indexes exported so qai-hub-models' own pip calls
-          # cannot re-resolve torch onto an incompatible CUDA wheel.
-          export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/${{ env.VER_CUDA_SHORT }}"
-          export UV_EXTRA_INDEX_URL="$PIP_EXTRA_INDEX_URL"
-          export UV_INDEX_STRATEGY="unsafe-best-match"
+          # The exported torch constraints above keep these installs off torch.
 
           install_failures=""
           for config in AIMETRegression/configs/models/*.yaml; do
