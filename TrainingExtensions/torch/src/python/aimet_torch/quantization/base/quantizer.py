@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 
+# pylint: disable=redefined-builtin
 """Quantizer base class"""
 
 import abc
@@ -9,7 +10,7 @@ import copy
 from collections import OrderedDict
 import contextlib
 import weakref
-from typing import Optional, List, Dict, TYPE_CHECKING, overload
+from typing import Optional, List, Dict, TYPE_CHECKING, overload, Type, TypeVar
 
 import torch
 from torch import nn
@@ -304,3 +305,41 @@ class QuantizerBase(abc.ABC, torch.nn.Module):
     @contextlib.contextmanager
     def _precompute_encodings(self, dtype: torch.dtype | None = None):  # pylint: disable=unused-argument
         yield
+
+
+T = TypeVar("T", bound=QuantizerBase)
+
+
+class QuantizerPlaceholderBase[T](torch.nn.Module):
+    """
+    No-op placeholder for QuantizeDequantize module.
+
+    This class will be used to retain quantization metadata
+    of dtypes that AIMET doesn't simulate quantization for,
+    such as int32 biases or float inputs in mixed precision models.
+
+    Compared to leaving inputs unquantized (a), putting a placeholder (b)
+    helps clarify the intended data type of the input.
+
+      a. bias -> conv2d
+         : Requires contextual information to tell whether
+           bias was intended to be int32, float, etc
+
+      b. bias -> int32 QDQ placeholder -> conv2d
+         : Clearly indicates that bias is intended to be int32
+
+    Currently only for internal use in ATen graph quantization
+    """
+
+    cls: Type[T]
+    args: tuple
+    kwargs: dict
+
+    def instantiate(self) -> T:
+        """
+        Instantiate the quantizer object from the placeholder.
+        """
+        return self.cls(*self.args, **self.kwargs)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return input

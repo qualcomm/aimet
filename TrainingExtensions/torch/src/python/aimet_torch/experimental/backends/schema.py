@@ -31,7 +31,10 @@ from aimet_torch.experimental.export.passes import (
     cleanup_duplicate_aimet_qdq_nodes,
     resolve_aimet_qdq_constraints,
 )
-from aimet_torch.quantization.affine import QuantizeDequantize
+from aimet_torch.quantization.affine.quantizer import (
+    QuantizeDequantize,
+    QuantizeDequantizePlaceholder,
+)
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,17 @@ class OpSignature(_OpSignature):
         return {"w4a16", "w8a8", "w8a16", "w16a16", "a8", "a16", "a8xa8", "a16xa8"}
 
 
+_affine_operators = {
+    torch.ops.aten.conv1d.default,
+    torch.ops.aten.conv2d.default,
+    torch.ops.aten.conv3d.default,
+    torch.ops.aten.conv_transpose1d.default,
+    torch.ops.aten.conv_transpose2d.input,
+    torch.ops.aten.conv_transpose3d.input,
+    torch.ops.aten.linear.default,
+}
+
+
 @dataclass(frozen=True)
 class OpSchema(_OpSchema):
     # Overwrite parent type hint
@@ -190,7 +204,8 @@ class OpSchema(_OpSchema):
             qdq_node (torch.fx.Node): The newly created quantize-dequantize nodes,
                 each of which is associated with one QuantizeDequantize module.
                 Corresponds to the QDQ nodes in the example above.
-            qdq_module (QuantizeDequantize): The QuantizeDequantize module associated with the qdq_node.
+            qdq_module (QuantizeDequantize | QuantizeDequantizePlaceholder):
+                The QuantizeDequantize module associated with the qdq_node.
         """
 
         def replace(args, old: torch.fx.Node, new: torch.fx.Node):
@@ -264,6 +279,18 @@ class OpSchema(_OpSchema):
                 qdq_module = arg_spec.qtype.instantiate_quantize_dequantize(
                     fake_input.shape
                 )
+
+                if (
+                    node.target in _affine_operators
+                    and arg_spec.role == "bias"
+                    and qdq_module.bitwidth == 32
+                ):
+                    # Replace int32 bias quantizers with placeholder.
+                    # Int32 bias qdq placeholders will not be simulated, but
+                    # they will be exported as int32 encoding with scale derived
+                    # from input and weight scale in export time.
+                    qdq_module = QuantizeDequantizePlaceholder(qdq_module)
+
                 qdq_module.to(fake_input.device)
                 graph_module.add_module(f"{target_node.name}_qdq", qdq_module)
 

@@ -7,13 +7,17 @@ Collection of quantization-related graph passes
 from dataclasses import dataclass
 from operator import getitem
 import torch
-from aimet_torch.quantization.affine import QuantizeDequantize
+from aimet_torch.quantization.affine.quantizer import (
+    QuantizeDequantize,
+    QuantizeDequantizePlaceholder,
+)
 from .._utils import _get_aimet_qdq_module
 
 
 __all__ = [
     "cleanup_duplicate_aimet_qdq_nodes",
     "resolve_aimet_qdq_constraints",
+    "concretize_int32_bias_encodings",
 ]
 
 
@@ -555,3 +559,68 @@ class EncodingDomain:
             output_nodes=frozenset(domain_output_nodes),
             all_qdq_nodes=frozenset(qdq_nodes),
         )
+
+
+def concretize_int32_bias_encodings(gm: torch.fx.GraphModule):
+    """
+    Concretize int32 bias qdq placeholders into actual QuantizeDequantize nodes.
+    The scale will be derived as bias_scale = input_scale * weight_scale.
+
+    Invariant:
+      Only affine operators (conv/linear) have int32 bias qdq placeholders.
+    """
+    for node in gm.graph.nodes:
+        if node.op != "call_module" or not isinstance(node.target, str):
+            continue
+
+        placeholder = gm.get_submodule(node.target)
+
+        if not isinstance(placeholder, QuantizeDequantizePlaceholder):
+            continue
+
+        consumers = list(node.users)
+
+        if len(consumers) != 1:
+            raise RuntimeError(
+                f"Expected int32 bias qdq placeholder node {node.name} to have exactly "
+                f"one user, but got {len(consumers)}"
+            )
+
+        (consumer,) = consumers
+        bias_idx = consumer.args.index(node)
+
+        if bias_idx < 2:
+            raise RuntimeError(
+                f"Expected {consumer.name} to take bias argument {node.name} "
+                "after input and weight arguments, but it is positioned at "
+                f"index {bias_idx}"
+            )
+
+        input_node, weight_node, *_ = consumer.all_input_nodes
+        input_qdq = _get_aimet_qdq_module(input_node)
+        weight_qdq = _get_aimet_qdq_module(weight_node)
+
+        if input_qdq is None or weight_qdq is None:
+            raise RuntimeError(
+                f"Failed to derive int32 bias encoding for {node.name}: "
+                "input and weight of the corresponding operation must be "
+                "quantized with concrete QuantizeDequantize modules."
+            )
+
+        input_scale = input_qdq.get_scale()
+        weight_scale = weight_qdq.get_scale()
+
+        if input_scale is None or weight_scale is None:
+            raise RuntimeError(
+                f"Failed to derive int32 bias encoding for {node.name}: "
+                "input and weight quantizers must be calibrated before "
+                "concretizing int32 bias encodings."
+            )
+
+        bias_qdq = placeholder.instantiate()
+        bias_scale = (input_scale * weight_scale).reshape(bias_qdq.shape)
+        bias_qdq.to(device=bias_scale.device)
+        bias_qdq.set_range(bias_scale * bias_qdq.qmin, bias_scale * bias_qdq.qmax)
+
+        # Replace the placeholder with the actual QuantizeDequantize module
+        gm.set_submodule(node.target, bias_qdq)

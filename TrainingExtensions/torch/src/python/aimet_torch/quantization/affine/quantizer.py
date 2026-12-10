@@ -15,6 +15,7 @@ from typing import (
     Protocol,
     runtime_checkable,
     Tuple,
+    Type,
 )
 from contextlib import contextmanager, nullcontext
 import functools
@@ -41,7 +42,10 @@ from aimet_torch.quantization.tensor import (
     QuantizedTensor,
     DequantizedTensor,
 )
-from aimet_torch.quantization.base import QuantizerBase
+from aimet_torch.quantization.base.quantizer import (
+    QuantizerBase,
+    QuantizerPlaceholderBase,
+)
 from aimet_torch.quantization.affine.backends import (
     quantize,
     quantize_dequantize,
@@ -1438,3 +1442,27 @@ class GroupedBlockQuantizeDequantize(QuantizeDequantize):  # pylint: disable=too
         qtzr.set_range(encodings.min, encodings.max)
 
         return qtzr
+
+
+class QuantizeDequantizePlaceholder(QuantizerPlaceholderBase):
+    """Placeholder for QuantizeDequantize"""
+
+    cls: Type[QuantizeDequantize]
+
+    def __init__(self, qtzr: QuantizeDequantize):
+        super().__init__()
+
+        if not isinstance(qtzr, QuantizeDequantize):
+            raise TypeError(f"Expected {QuantizeDequantize}; got {type(qtzr)}")
+
+        self.cls = type(qtzr)
+        self.args = ()
+        self.kwargs = {
+            "shape": qtzr.shape,
+            "qmin": qtzr.qmin,
+            "qmax": qtzr.qmax,
+            "symmetric": qtzr.symmetric,
+            "encoding_analyzer": qtzr.encoding_analyzer,
+            "block_size": qtzr.block_size,
+            "zero_point_shift": qtzr.zero_point_shift,
+        }

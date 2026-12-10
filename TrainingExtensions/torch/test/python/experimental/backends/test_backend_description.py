@@ -16,6 +16,7 @@ from aimet_torch.experimental.export._utils import (
     _is_torch_ao_q_node,
     _is_torch_ao_dq_node,
     _is_torch_ao_qdq_node,
+    _eval_node,
 )
 import aimet_torch.quantization as Q
 from aimet_torch.experimental.export.exported_program import AIMETExportedProgram
@@ -288,6 +289,44 @@ def test_fully_quantized(tmp_path, module, example_inputs, w8a16_op_schemas):
     torch.export.save(ep, tmp_path / "ep.pt2")
     ep = torch.export.load(tmp_path / "ep.pt2")
     _assert_graph_fully_quantized(ep, w8a16_op_schemas)
+
+    if isinstance(
+        module,
+        (
+            torch.nn.Conv1d,
+            torch.nn.Conv2d,
+            torch.nn.Conv3d,
+            torch.nn.ConvTranspose1d,
+            torch.nn.ConvTranspose2d,
+            torch.nn.ConvTranspose3d,
+            torch.nn.Linear,
+        ),
+    ):
+        """
+        Int32 bias encoding of affine operators (conv/linear) should be
+        analytically derived as bias_scale = input_scale * weight_scale,
+        instead of being statistically calibrated from the bias values.
+        """
+        affine_ops = (
+            torch.ops.aten.conv1d.default,
+            torch.ops.aten.conv2d.default,
+            torch.ops.aten.conv3d.default,
+            torch.ops.aten.conv_transpose1d.default,
+            torch.ops.aten.conv_transpose2d.input,
+            torch.ops.aten.conv_transpose3d.input,
+            torch.ops.aten.linear.default,
+        )
+        (affine_node,) = [n for n in ep.graph.nodes if n.target in affine_ops]
+        input_dq, weight_dq, bias_dq = affine_node.args
+        assert _is_torch_ao_dq_node(input_dq)
+        assert _is_torch_ao_dq_node(weight_dq)
+        assert _is_torch_ao_dq_node(bias_dq)
+
+        input_scale = _eval_node(input_dq.args[1], ep)
+        weight_scale = _eval_node(weight_dq.args[1], ep)
+        bias_scale = _eval_node(bias_dq.args[1], ep)
+
+        assert torch.allclose(bias_scale, input_scale * weight_scale)
 
     if isinstance(module, (torch.nn.Softmax, torch.nn.Sigmoid)):
         """

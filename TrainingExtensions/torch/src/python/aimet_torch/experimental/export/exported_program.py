@@ -22,6 +22,7 @@ from aimet_torch.experimental.export._utils import (
 )
 from aimet_torch.experimental.export.qnn import _qnn_decompositions
 from aimet_torch.experimental.backends import BackendDescription
+from .passes.quantization import concretize_int32_bias_encodings
 
 
 logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.Quant)
@@ -224,6 +225,9 @@ class AIMETExportedProgram(ExportedProgram):
         Finalize AIMETExportedProgram for export, inlining QuantizeDequantize.
         This method modifies the graph in-place.
         """
+        # Concretize int32 bias encodings for quantized linear and conv ops
+        concretize_int32_bias_encodings(self.graph_module)
+
         # Inline QuantizeDequantize modules into torch.ao Q/DQ operators
         # (torch.ops.quantized_decomposed.(de)quantize_per_*)
         self._inline_qdq()
