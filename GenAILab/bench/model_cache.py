@@ -25,6 +25,7 @@ from GenAILab.bench.utils.cache_utils import (
     staged_entry,
     sweep_stale_staging,
 )
+from GenAILab.bench.utils.timing_utils import format_duration
 from GenAILab.qai_hub_lm.schema.components import (
     MODALITY_COMPONENTS,
     require_component,
@@ -404,16 +405,10 @@ def _log_model_cache_miss(key: str, metadata: dict | None):
     print(f"  [cache] Model cache miss{detail} — exporting from scratch")
 
 
-def _format_duration(seconds: float) -> str:
-    minutes, secs = divmod(round(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}h{minutes:02d}m{secs:02d}s" if hours else f"{minutes}m{secs:02d}s"
-
-
 def _log_model_export_time(metadata: dict | None, export_s: float, save_s: float):
     label = _model_label(metadata)
     detail = f" for {label}" if label else ""
     print(
-        f"  [cache] Exported{detail} in {_format_duration(export_s)} wall clock "
-        f"(+ {_format_duration(save_s)} writing to the model cache)"
+        f"  [cache] Exported{detail} in {format_duration(export_s)} wall clock "
+        f"(+ {format_duration(save_s)} writing to the model cache)"
     )

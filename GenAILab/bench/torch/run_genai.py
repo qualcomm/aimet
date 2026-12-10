@@ -31,6 +31,7 @@ from GenAILab.bench.recipe_chain import (
     apply_pre_quantization_chain,
     apply_quantization_chain,
 )
+from GenAILab.bench.utils.timing_utils import log_wall_clock
 from GenAILab.bench import datasets, metrics  # noqa: F401 — triggers registration
 from GenAILab.qai_hub_lm.backends import torch as models  # noqa: F401 — triggers registration
 from GenAILab.bench.torch import quant_recipes  # noqa: F401 — triggers registration
@@ -101,16 +102,17 @@ def run_experiment(
 
     # Pass model_id so a QAT-aware instantiate_quantsim (e.g. Gemma4_Torch) can
     # locate the packed checkpoint's scales. Other backends absorb it via **kwargs.
-    sim_collection = model_cls.instantiate_quantsim(
-        model,
-        context_length,
-        sequence_length,
-        precision=precision,
-        image_size=image_size,
-        audio_frames=audio_frames,
-        model_id=model_id,
-        **model_kwargs,
-    )
+    with log_wall_clock("Created quantsim", model_id):
+        sim_collection = model_cls.instantiate_quantsim(
+            model,
+            context_length,
+            sequence_length,
+            precision=precision,
+            image_size=image_size,
+            audio_frames=audio_frames,
+            model_id=model_id,
+            **model_kwargs,
+        )
     tokenizer = model_cls.instantiate_tokenizer(model_id)
     generator = generator_factory(
         sim_collection,

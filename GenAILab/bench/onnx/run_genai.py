@@ -34,6 +34,7 @@ from GenAILab.bench.recipe_chain import (
     apply_quantization_chain,
 )
 from GenAILab.bench.precision import float16, float32
+from GenAILab.bench.utils.timing_utils import log_wall_clock
 from GenAILab.qai_hub_lm.models.base import LLM, VLM
 from GenAILab.bench import datasets, metrics  # noqa: F401 — triggers registration
 from GenAILab.qai_hub_lm.backends import onnx as models  # noqa: F401 — triggers registration
@@ -256,9 +257,10 @@ def run_experiment(
     # analyze_llm_topology takes a VLM's top-level model_type when it analyzes
     # it by active norms, else the text config's (its name tables are keyed on
     # that), so a composite model like Qwen3-ASR resolves to its decoder.
-    topology = analyze_llm_topology(
-        entry.backbone, resolve_model_type(entry.config, ACTIVE_NORM_MODEL_TYPES)
-    )
+    with log_wall_clock("Detected LLM topology", model_id):
+        topology = analyze_llm_topology(
+            entry.backbone, resolve_model_type(entry.config, ACTIVE_NORM_MODEL_TYPES)
+        )
 
     # Apply the pre-sim chain generically (name -> registered
     # PreQuantizationTechnique -> apply(float_model, **flags)); the onnx float
@@ -273,14 +275,17 @@ def run_experiment(
         topology=topology,
     )
 
-    sim_collection = model_cls.instantiate_quantsim(
-        entry,
-        topology=topology,
-        precision=precision,
-        image_size=image_size,
-        audio_frames=audio_frames,
-        **model_kwargs,
-    )
+    # Includes configure_llm. A sim builds its ORT session on first use, so the session
+    # build is counted here only if creating the sims uses it.
+    with log_wall_clock("Created quantsim", model_id):
+        sim_collection = model_cls.instantiate_quantsim(
+            entry,
+            topology=topology,
+            precision=precision,
+            image_size=image_size,
+            audio_frames=audio_frames,
+            **model_kwargs,
+        )
     tokenizer = model_cls.instantiate_tokenizer(model_id)
     generator = generator_factory(
         sim_collection,
