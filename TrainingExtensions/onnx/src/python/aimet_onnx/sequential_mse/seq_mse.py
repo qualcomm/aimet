@@ -7,7 +7,7 @@
 
 # pylint: disable=no-name-in-module, ungrouped-imports, too-many-lines
 
-from typing import List, Dict, Collection, Iterable, Union, Tuple, Optional
+from typing import Callable, List, Dict, Collection, Iterable, Union, Tuple, Optional
 from collections import defaultdict
 from dataclasses import dataclass
 from contextlib import contextmanager
@@ -37,10 +37,12 @@ from aimet_onnx.utils import (
     get_torch_device,
     map_np_dtype_to_torch,
     _BFLOAT16,
+    _numpy_to_torch,
     _onnx_element_type,
     _run_session_to_numpy,
 )
 from aimet_onnx.blockwise_sampler import BlockwiseSampler, SamplingPlan
+from aimet_onnx.ir_utils import get_weight_value, static_tensor
 from aimet_onnx.sequential_mse.frontier import (
     FrontierPlan,
     SeqMseLayer,
@@ -49,6 +51,13 @@ from aimet_onnx.sequential_mse.frontier import (
     is_supported_op,
     plan_frontier,
     resolve_nodes_to_exclude,
+)
+from aimet_onnx.sequential_mse.hessian import (
+    accumulate_hessian,
+    hessian_loss,
+    input_as_rows,
+    weight_as_matrix,
+    zeros_hessian,
 )
 from aimet_onnx.sequential_mse.progress import (
     SeqMseProgress,
@@ -95,7 +104,12 @@ class SeqMseParams:
     :param num_batches: Number of batches.
     :param num_candidates: Number of candidates to perform grid search. Default 20.
     :param inp_symmetry: Input symmetry. Available options are 'asym', 'symfp' and 'symqt'. Default 'symqt'.
-    :param loss_fn: Loss function. Available options are 'mse', 'l1' and 'sqnr'. Default 'mse'.
+    :param loss_fn: Loss function. Available options are 'mse', 'l1', 'sqnr' and 'mse-hessian'.
+        'mse-hessian' gives the same loss as 'mse', computed from the weights and the Hessian
+        of the layer inputs instead of running the layers for every candidate. Ops it does not
+        support (e.g. Conv with a kernel larger than 1x1) are scored with 'mse'. It computes
+        in torch, so with TF32 matmuls enabled (torch.backends.cuda.matmul.allow_tf32) its
+        loss is less precise and may pick other candidates than 'mse'. Default 'mse'.
     """
 
     num_batches: int
@@ -127,6 +141,9 @@ class SequentialMse:
         :param data_loader: The set of input samples to use during optimization
         nodes_to_exclude: List of supported node name(s) to exclude from sequential MSE optimization
         """
+        if params.loss_fn not in (*self._OUTPUT_LOSSES, "mse-hessian"):
+            raise ValueError(f"Invalid loss function: {params.loss_fn}")
+
         self.sim = sim
         self.params = params
 
@@ -375,6 +392,26 @@ class SequentialMse:
         quantizer.compute_encodings()
         quantizer.op_mode = TensorQuantizerOpMode.quantizeDequantize
 
+    def _set_candidates(
+        self,
+        layers: List[SeqMseLayer],
+        initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
+        candidate_index: int,
+    ):
+        """
+        Set the encodings of the candidate at an index for the layers of a level.
+
+        :param layers: Layers of the level.
+        :param initial_min_max: Initial (min, max) per layer name.
+        :param candidate_index: Index of candidate
+        """
+        for layer in layers:
+            init_min_val, init_max_val = initial_min_max[layer.node.name]
+            cand_min, cand_max = self._get_candidate(
+                candidate_index, init_min_val, init_max_val
+            )
+            self._compute_encoding_from_candidate(layer, cand_min, cand_max)
+
     def _freeze_encodings(self, layer: SeqMseLayer):
         """
         Freezes the encoding after the node is optimized
@@ -403,11 +440,19 @@ class SequentialMse:
         sqnr_db = 10 * torch.log10(sqnr)
         return -sqnr_db
 
+    # Losses measured on the layer outputs
+    _OUTPUT_LOSSES = {
+        "mse": torch.nn.functional.mse_loss,
+        "l1": torch.nn.functional.l1_loss,
+        "sqnr": neg_sqnr,
+    }
+
     def _compute_recon_loss(
         self,
         fp_outputs: torch.Tensor,
         sim_outputs: torch.Tensor,
         layer: SeqMseLayer,
+        loss_fn: Callable,
     ) -> torch.Tensor:
         """
         Compute reconstruction loss and return the sum by reducing over all the dimensions except last channel dimension.
@@ -415,20 +460,11 @@ class SequentialMse:
         :param fp_outputs: fp_outputs (X^W)
         :param sim_outputs: sim_outputs (X^W^)
         :param layer: Layer the outputs are of
+        :param loss_fn: Elementwise loss function
         :return: loss
         """
         xqwq = sim_outputs
         xqw = fp_outputs
-
-        loss_fn_map = {
-            "mse": torch.nn.functional.mse_loss,
-            "l1": torch.nn.functional.l1_loss,
-            "sqnr": SequentialMse.neg_sqnr,
-        }
-        if self.params.loss_fn not in loss_fn_map:
-            raise ValueError(f"Invalid loss function: {self.params.loss_fn}")
-
-        loss_fn = loss_fn_map[self.params.loss_fn]
 
         weight_name = get_weight_name(layer.node)
         quantizer = self.sim.qc_quantize_op_dict[weight_name]
@@ -486,20 +522,237 @@ class SequentialMse:
         :param sim_inputs: Input name -> its array per calibration sample, for every input of
             the nodes.
         """
+        progress.start_phase("build")
 
-        def _set_candidates(candidate_index: int):
-            """
-            Helper function to set candidate based on index for ops at same level.
-            Internally computes the encoding using candidate min and candidate max
+        # Cache the initial min and max values
+        initial_min_max = {}
+        for layer in layers:
+            init_min_val, init_max_val = self._get_min_and_max_for_candidate_selection(
+                layer
+            )
+            initial_min_max[layer.node.name] = (init_min_val, init_max_val)
+        # For now, we only expose "symqt" input symmetry.
+        assert self.params.inp_symmetry == "symqt", (
+            "Only symmetric quantsim inputs ('symqt') are supported."
+        )
+        total_loss = self._candidate_losses(
+            layers, initial_min_max, sim_inputs, progress
+        )
+        self._select_and_freeze(layers, total_loss, initial_min_max, progress)
 
-            :param candidate_index: Index of candidate
-            """
-            for layer in layers:
-                init_min_val, init_max_val = initial_min_max[layer.node.name]
-                cand_min, cand_max = self._get_candidate(
-                    candidate_index, init_min_val, init_max_val
+    def _candidate_losses(
+        self,
+        layers: List[SeqMseLayer],
+        initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
+        sim_inputs: Dict[str, List[np.ndarray]],
+        progress: SeqMseProgress,
+    ) -> Dict[str, List[torch.Tensor]]:
+        """
+        Compute the loss of every candidate with the method params.loss_fn selects.
+
+        :param layers: Layers of the level.
+        :param initial_min_max: Initial (min, max) per layer name.
+        :param sim_inputs: Input name -> its array per calibration sample, for every input of
+            the nodes.
+        :param progress: Progress report of the run this group belongs to.
+        :return: Loss of each candidate, in candidate order, per layer name.
+        """
+        if self.params.loss_fn in self._OUTPUT_LOSSES:
+            return self._candidate_losses_by_inference(
+                layers,
+                initial_min_max,
+                sim_inputs,
+                progress,
+                self._OUTPUT_LOSSES[self.params.loss_fn],
+            )
+
+        hessian_layers, fallback_layers = [], []
+        for layer in layers:
+            reason = self._hessian_unsupported_reason(layer)
+            if reason is None:
+                hessian_layers.append(layer)
+                continue
+            fallback_layers.append(layer)
+            progress.notice_once(
+                f"hessian fallback: {reason}",
+                "SeqMSE: ops with %s are scored with the mse loss on their outputs instead of "
+                "the hessian loss (first one: %s)",
+                reason,
+                display_name(layer.node),
+            )
+        total_loss = {}
+        if fallback_layers:
+            # Every input given is bound to the subgraph, which reads only these layers' inputs
+            fallback_inputs = {
+                layer.op_input_names[0]: sim_inputs[layer.op_input_names[0]]
+                for layer in fallback_layers
+            }
+            total_loss.update(
+                self._candidate_losses_by_inference(
+                    fallback_layers,
+                    initial_min_max,
+                    fallback_inputs,
+                    progress,
+                    torch.nn.functional.mse_loss,
                 )
-                self._compute_encoding_from_candidate(layer, cand_min, cand_max)
+            )
+        if hessian_layers:
+            total_loss.update(
+                self._candidate_losses_by_hessian(
+                    hessian_layers, initial_min_max, sim_inputs, progress
+                )
+            )
+        return total_loss
+
+    def _hessian_unsupported_reason(self, layer: SeqMseLayer) -> Optional[str]:
+        """
+        Why the hessian loss cannot be computed for a layer.
+
+        The hessian loss requires the layer output to be its cached input multiplied by its
+        weight, with one input vector per output pixel or token.
+
+        :param layer: Layer to check
+        :return: Description of the unsupported property, or None if the layer is supported
+        """
+        node = layer.node
+        weight, _ = get_weight_value(node)
+        quantizer = self.sim.qc_quantize_op_dict[weight.name]
+
+        # A disabled quantizer leaves the weight of the sim unquantized, which quantizing the
+        # weight directly would not reflect.
+        if not quantizer.enabled:
+            return "a disabled weight quantizer"
+
+        # The Hessian is built from the first cached input, which must be the one multiplied
+        # with the weight. It is not for e.g. a Gemm with a constant A and a dynamic bias.
+        if node.inputs[0].name != layer.op_input_names[0]:
+            return "an input that is not cached as is"
+
+        weight_shape = quantizer.tensor_quantizer_params.tensor_shape
+        if node.op_type == "Conv":
+            if any(dim != 1 for dim in weight_shape[2:]):
+                return "a kernel larger than 1x1"
+            if node.attributes.get_int("group", 1) != 1:
+                return "groups"
+            if node.attributes.get_string("auto_pad", "NOTSET") not in (
+                "NOTSET",
+                "VALID",
+            ):
+                return "auto_pad"
+        else:
+            if len(weight_shape) != 2:
+                return "a weight that is not a matrix"
+            if node.op_type == "Gemm" and node.attributes.get_int("transA", 0) != 0:
+                return "transA"
+            if weight is not node.inputs[1]:
+                transpose = node.inputs[1].producer()
+                if list(transpose.attributes.get_ints("perm", [1, 0])) != [1, 0]:
+                    return "a weight transposed with a perm other than [1, 0]"
+
+        # The Hessian of a block covers the input channels of the block
+        block_size = quantizer.quant_info.blockSize
+        block_axis = quantizer.quant_info.blockAxis % len(weight_shape)
+        if block_size > 0 and block_axis != _input_channel_axis(node):
+            return "blocks that are not along the input channels"
+        return None
+
+    def _candidate_losses_by_hessian(
+        self,
+        layers: List[SeqMseLayer],
+        initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
+        sim_inputs: Dict[str, List[np.ndarray]],
+        progress: SeqMseProgress,
+    ) -> Dict[str, List[torch.Tensor]]:
+        """
+        Compute the loss of every candidate as dW H dW^T, where dW is the error of the
+        candidate-quantized weight and H is the Hessian of the layer input, built once from the
+        cached inputs. This equals the mse loss on the layer outputs (up to Gemm's alpha^2, the
+        same for every candidate), without running the layers.
+
+        :param layers: Layers of the level that the hessian loss supports.
+        :param initial_min_max: Initial (min, max) per layer name.
+        :param sim_inputs: Input name -> its array per calibration sample, for every input of
+            the nodes.
+        :param progress: Progress report of the run this group belongs to.
+        :return: Loss of each candidate, in candidate order, per layer name. The loss has the
+            same layout as the one computed on the layer outputs.
+        """
+        progress.start_phase("build")
+        # The sim's own quantizers of the weights, run in a session of their own, give exactly
+        # the weights the sim computes with, on the device it runs on.
+        quantized_names = [
+            _weight_quantizer_output(self._ir_model.graph, get_weight_name(layer.node))
+            for layer in layers
+        ]
+        subgraph_path = self._split_onnx_graph([], quantized_names)
+        total_loss = defaultdict(list)
+        with self._create_session(subgraph_path) as session:
+            device = get_torch_device(session)
+            binding = session.io_binding()
+            hessian_layers, hessians = [], {}
+            for layer, name in zip(layers, quantized_names):
+                quantizer = self.sim.qc_quantize_op_dict[get_weight_name(layer.node)]
+                hessian_layer = _HessianLayer(layer, quantizer, device)
+                hessian_layers.append(hessian_layer)
+                binding.bind_output(
+                    name=name,
+                    device_type=device.type,
+                    device_id=device.index or 0,
+                    element_type=_onnx_element_type(hessian_layer.weight_dtype),
+                    shape=hessian_layer.quantized.shape,
+                    buffer_ptr=hessian_layer.quantized.data_ptr(),
+                )
+
+                # Layers reading the same input in the same way (e.g. q/k/v) share one Hessian
+                key = hessian_layer.hessian_key
+                if key not in hessians:
+                    input_name, strides, pads, block_size = key
+                    c_in = hessian_layer.weight_matrix.shape[1]
+                    hessians[key] = zeros_hessian(c_in, block_size, device)
+                    # Each sample is moved in its own dtype and converted on the device
+                    for sample in sim_inputs[input_name]:
+                        inp = _numpy_to_torch(sample).to(device)
+                        accumulate_hessian(
+                            hessians[key], input_as_rows(inp, strides, pads)
+                        )
+                hessian_layer.hessian = hessians[key]
+            progress.start_phase("search")
+            for candidate_index in range(self.params.num_candidates):
+                self._set_candidates(layers, initial_min_max, candidate_index)
+                session.run_with_iobinding(binding)
+
+                for layer, hessian_layer in zip(layers, hessian_layers):
+                    loss = hessian_layer.loss()
+                    total_loss[layer.node.name].append(loss)
+
+                # The losses run on the torch stream and the quantizers on the ORT one, so
+                # the losses must finish before the next run overwrites the weights they read
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                _logger.debug("Finished candidate %d", candidate_index)
+
+        return total_loss
+
+    def _candidate_losses_by_inference(
+        self,
+        layers: List[SeqMseLayer],
+        initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
+        sim_inputs: Dict[str, List[np.ndarray]],
+        progress: SeqMseProgress,
+        loss_fn: Callable,
+    ) -> Dict[str, List[torch.Tensor]]:
+        """
+        Compute the reconstruction loss of every candidate by running the subgraph of the
+        layers with full-precision and with candidate-quantized weights.
+
+        :param layers: Layers of the level.
+        :param initial_min_max: Initial (min, max) per layer name.
+        :param sim_inputs: Input name -> its array per calibration sample, for every input of
+            the nodes.
+        :param progress: Progress report of the run this group belongs to.
+        :param loss_fn: Elementwise loss function applied to the fp and sim outputs.
+        :return: Loss of each candidate, in candidate order, per layer name.
+        """
 
         def _compute_loss(
             all_fp_outputs: List[torch.Tensor], all_sim_outputs: List[torch.Tensor]
@@ -514,7 +767,7 @@ class SequentialMse:
 
             for i, layer in enumerate(layers):
                 loss = self._compute_recon_loss(
-                    all_fp_outputs[i], all_sim_outputs[i], layer
+                    all_fp_outputs[i], all_sim_outputs[i], layer, loss_fn
                 )
                 candidate_loss[layer.node.name] = loss
 
@@ -536,22 +789,7 @@ class SequentialMse:
             subgraph_inputs = list(set(subgraph_inputs))
             return subgraph_inputs, subgraph_outputs
 
-        progress.start_phase("build")
-
-        # Cache the initial min and max values
-        initial_min_max = {}
-        for layer in layers:
-            init_min_val, init_max_val = self._get_min_and_max_for_candidate_selection(
-                layer
-            )
-            initial_min_max[layer.node.name] = (init_min_val, init_max_val)
-
         subgraph_inp_names, subgraph_outs_names = _get_layer_io_names(layers)
-
-        # For now, we only expose "symqt" input symmetry.
-        assert self.params.inp_symmetry == "symqt", (
-            "Only symmetric quantsim inputs ('symqt') are supported."
-        )
         subgraph_path = self._split_onnx_graph(subgraph_inp_names, subgraph_outs_names)
         subgraph_model = onnx.load_model(subgraph_path, load_external_data=False)
 
@@ -608,7 +846,7 @@ class SequentialMse:
 
             progress.start_phase("search")
             for candidate_index in range(self.params.num_candidates):
-                _set_candidates(candidate_index)
+                self._set_candidates(layers, initial_min_max, candidate_index)
 
                 # Initialize per layer loss accumulator
                 accumulated_loss = defaultdict(lambda: 0)
@@ -677,6 +915,24 @@ class SequentialMse:
 
         del sim_inputs
 
+        return total_loss
+
+    def _select_and_freeze(
+        self,
+        layers: List[SeqMseLayer],
+        total_loss: Dict[str, List[torch.Tensor]],
+        initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
+        progress: SeqMseProgress,
+    ):
+        """
+        Pick the candidate with the lowest loss for each channel/block, then compute and freeze
+        the corresponding parameter encodings.
+
+        :param layers: Layers of the level.
+        :param total_loss: Loss of each candidate, in candidate order, per layer name.
+        :param initial_min_max: Initial (min, max) per layer name.
+        :param progress: Progress report of the run this group belongs to.
+        """
         progress.start_phase("finalize")
         results = []
         # Postprocessing (not vectorized)
@@ -992,6 +1248,98 @@ class SequentialMse:
             return model, sim_inputs, num_blocks
         else:
             raise RuntimeError(f"Subgraph contains no conv or linear ops.")
+
+
+class _HessianLayer:
+    """What the hessian loss needs about a layer it supports."""
+
+    def __init__(
+        self, layer: SeqMseLayer, quantizer: QcQuantizeOp, device: torch.device
+    ):
+        """
+        :param layer: Layer supported by the hessian loss
+        :param quantizer: Quantizer of the weight of the layer
+        :param device: Device to compute the loss on
+        """
+        node = layer.node
+        weight_value, _ = get_weight_value(node)
+        # The sim's graph shares its tensors with the sim's model, which the quantizer quantizes
+        weight = static_tensor(weight_value).numpy()
+        block_size = quantizer.quant_info.blockSize
+
+        self.weight_dtype = weight.dtype
+        # Every run of the quantizer writes the quantized weight into this tensor
+        self.quantized = torch.empty(
+            weight.shape, dtype=map_np_dtype_to_torch(weight.dtype), device=device
+        )
+        self.channel_axis = 1 - _input_channel_axis(node)
+        # (C_out, C_in) in float32
+        self.weight_matrix = weight_as_matrix(
+            torch.from_numpy(weight.astype(np.float32)).to(device), self.channel_axis
+        )
+        # The loss on the outputs follows the layout of the weight encodings
+        self.transpose_loss = (
+            block_size > 0
+            and quantizer.quant_info.blockAxis % weight.ndim < self.channel_axis
+        )
+        strides = pads = None
+        if node.op_type == "Conv":
+            num_spatial = weight.ndim - 2
+            strides = tuple(node.attributes.get_ints("strides", [1] * num_spatial))
+            pads = tuple(node.attributes.get_ints("pads", [0] * 2 * num_spatial))
+        # Identifies the Hessian of the layer input
+        self.hessian_key = (layer.op_input_names[0], strides, pads, block_size)
+        # Hessian of the layer input, set once it is built
+        self.hessian: Optional[torch.Tensor] = None
+
+    def loss(self) -> torch.Tensor:
+        """
+        Loss of the candidate weight that the last run of the quantizer wrote into
+        self.quantized.
+
+        :return: Loss per output channel (C_out,), or per block (C_out, num_blocks), transposed
+            if the weight encodings are laid out (num_blocks, C_out)
+        """
+        weight_error = (
+            weight_as_matrix(self.quantized.float(), self.channel_axis)
+            - self.weight_matrix
+        )
+        # Gemm scales the output error by alpha. That scales the loss of every candidate the
+        # same, so it does not change which one is chosen and is left out.
+        loss = hessian_loss(weight_error, self.hessian)
+        return loss.T if self.transpose_loss else loss
+
+
+def _weight_quantizer_output(graph: onnx_ir.Graph, weight_name: str) -> str:
+    """
+    Name of the output of the quantizer of a weight in a graph with quantizers. The output is
+    given the dtype of the weight if it has none, which a graph output needs.
+
+    :param graph: Graph with quantizers, e.g. the sim's model
+    :param weight_name: Name of the weight
+    :return: Name of the quantized weight
+    """
+    weight = graph.initializers[weight_name]
+    for consumer in weight.consumers():
+        if consumer.op_type == "QcQuantizeOp":
+            output = consumer.outputs[0]
+            if output.dtype is None:
+                output.dtype = weight.dtype
+            return output.name
+    raise RuntimeError(f"No quantizer found for weight {weight_name}")
+
+
+def _input_channel_axis(node: onnx_ir.Node) -> int:
+    """
+    Axis of the input channels in the stored weight layout of a MatMul, Gemm or Conv.
+
+    :param node: Node with a weight
+    :return: 1 for a Conv weight and a weight stored as (C_out, C_in), else 0
+    """
+    if node.op_type == "Conv":
+        return 1
+    _, is_transposed = get_weight_value(node)
+    return 1 if is_transposed else 0
 
 
 def _sim_nodes(sim: QuantizationSimModel) -> List[onnx_ir.Node]:

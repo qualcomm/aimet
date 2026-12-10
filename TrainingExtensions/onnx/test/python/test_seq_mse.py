@@ -716,7 +716,7 @@ def test_names_to_optimize_skips_control_flow_body_layers():
 
 
 @pytest.mark.parametrize("param_bw", [2, 31])
-@pytest.mark.parametrize("loss_fn", ["mse", "l1", "sqnr"])
+@pytest.mark.parametrize("loss_fn", ["mse", "l1", "sqnr", "mse-hessian"])
 @pytest.mark.parametrize("enable_pcq", [True, False])
 def test_apply_seq_mse_for_residual_model(param_bw, loss_fn, enable_pcq, tmp_dir):
     model = single_residual_model()
@@ -1172,10 +1172,12 @@ def test_plan_frontier_outer_scope_consumer_before_producer():
 @pytest.mark.cuda
 @pytest.mark.parametrize("io_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("block_size", [None, 8])
-def test_seq_mse_with_bfloat16_model(io_dtype, block_size):
+@pytest.mark.parametrize("loss_fn", ["mse", "mse-hessian"])
+def test_seq_mse_with_bfloat16_model(io_dtype, block_size, loss_fn):
     """
     Given: Model computing in bfloat16, with float32 or bfloat16 graph inputs/outputs
-    When: Apply sequential MSE with per-channel or LPBQ weight quantizers
+    When: Apply sequential MSE with per-channel or LPBQ weight quantizers, with the mse or the
+          hessian loss
     Then: Every weight encoding is optimized and frozen, and stays close to that of the
           equivalent float32 model
     """
@@ -1204,7 +1206,8 @@ def test_seq_mse_with_bfloat16_model(io_dtype, block_size):
                 block_size=block_size,
                 strict=True,
             )
-        apply_seq_mse(sim, inputs, num_candidates=8)
+        params = SeqMseParams(num_batches=None, num_candidates=8, loss_fn=loss_fn)
+        SequentialMse(None, sim, params, inputs).apply_seq_mse_algo()
         return sim
 
     bf16_inputs = (
@@ -1316,14 +1319,14 @@ def test_compute_reconstruction_loss(
     # Mock seq_mse object w/o calling the __init__
     seq_mse = object.__new__(SequentialMse)
     seq_mse.sim = mock_sim
-    seq_mse.params = MagicMock()
-    seq_mse.params.loss_fn = loss_fn
 
     # Random outputs
     sim_output = torch.from_numpy(np.random.randn(*output_shape).astype(np.float32))
     float_output = torch.from_numpy(np.random.randn(*output_shape).astype(np.float32))
 
-    loss = seq_mse._compute_recon_loss(sim_output, float_output, mock_layer)
+    loss = seq_mse._compute_recon_loss(
+        sim_output, float_output, mock_layer, SequentialMse._OUTPUT_LOSSES[loss_fn]
+    )
     print(f"actual loss: {loss.shape}")
 
     # block-wise quantization
