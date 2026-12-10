@@ -113,7 +113,7 @@ AIMET ships as two Python packages. Each one takes a model in its own framework'
      - Lite mixed precision, ONNX QDQ conversion of existing encodings
      - QAT, OmniQuant, batch norm re-estimation
    * - Install
-     - ``pip install aimet-onnx``
+     - ``pip install "aimet-onnx[cpu]"`` (or ``[gpu]``)
      - ``pip install aimet-torch``
 
 .. tip::

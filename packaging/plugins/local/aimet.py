@@ -6,7 +6,6 @@ from __future__ import annotations
 import itertools
 import os
 import pathlib
-import re
 import shlex
 import subprocess
 import sys
@@ -158,17 +157,6 @@ def get_aimet_dependencies() -> list[str]:
 
     deps = list(sorted(deps))
 
-    # aimet-onnx released Github depends on onnxruntime-gpu,
-    # while the same package on PyPI temporarily depends on onnxruntime (cpu).
-    # This conditional logic will be removed once onnxruntime-gpu
-    # becomes a valid dependency for the aimet-onnx PyPI distribution.
-    if aimet_variant == "onnx-gpu" and not is_pip_index_pypi():
-        # Replace onnxruntime with onnxruntime-gpu
-        deps = [
-            re.sub(r"(onnxruntime)([<>=].+)?", r"onnxruntime-gpu\2", pkg)
-            for pkg in deps
-        ]
-
     return deps
 
 
@@ -264,6 +252,13 @@ def optional_dependencies() -> dict[str, list[str]]:
     }
 
     aimet_variant = get_aimet_variant()
+
+    if aimet_variant in ("onnx-cpu", "onnx-gpu"):
+        # onnxruntime and onnxruntime-gpu both install the `onnxruntime` module, so
+        # aimet-onnx leaves the choice to the user: depending on either one would
+        # install both into the same directory wherever the other is pinned.
+        optional_deps["cpu"] = ["onnxruntime>=1.19.2"]
+        optional_deps["gpu"] = ["onnxruntime-gpu>=1.19.2"]
 
     if aimet_variant in ("onnx-qnn",):
         optional_deps["test"].extend(
