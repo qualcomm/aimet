@@ -3,6 +3,7 @@
 
 """ONNX-ir related utility functions"""
 
+import itertools
 from typing import Collection, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -13,6 +14,31 @@ from aimet_onnx.common.onnx._utils import _iterate_graphs_recursive_ir
 #: ONNX QDQ node types. Unlike ``QcQuantizeOp`` these come in pairs, so removing
 #: them takes a use-redirect per node rather than a single output->input map.
 _ONNX_QDQ_TYPES = frozenset(("QuantizeLinear", "DequantizeLinear"))
+
+
+def has_declared_types(model: onnx_ir.Model, *, shapes: bool) -> bool:
+    """
+    Whether every tensor of ``model``, in its graph and every subgraph, declares a dtype and,
+    if ``shapes`` is set, a shape, as a dynamo export of an LLM does.
+
+    Callers skip shape inference on such a model and use the declared types as they are.
+    Inference would be slow: ONNX infers each If branch with a copy of its whole outer scope,
+    so it costs (number of Ifs) x (graph size), minutes for an MoE with one If per expert.
+
+    :param model: Model to check
+    :param shapes: Whether every tensor must also declare a shape
+    """
+    for graph in model.graphs():
+        values = itertools.chain(
+            graph.inputs,
+            graph.initializers.values(),
+            (value for node in graph for value in node.outputs),
+        )
+        for value in values:
+            # An omitted optional output has no name and no type
+            if value.name and (value.dtype is None or (shapes and value.shape is None)):
+                return False
+    return True
 
 
 def static_tensor(value: Optional[onnx_ir.Value]) -> Optional[onnx_ir.TensorProtocol]:

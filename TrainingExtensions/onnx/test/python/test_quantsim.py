@@ -55,6 +55,7 @@ from aimet_onnx.common.quantsim_config.utils import (
     get_path_for_per_channel_config,
     get_path_for_per_tensor_config,
 )
+from aimet_onnx import ir_utils
 from aimet_onnx.meta.connectedgraph import ConnectedGraph
 from aimet_onnx.meta.operations import Op
 from aimet_onnx.quantsim import (
@@ -3058,6 +3059,53 @@ class TestQuantSim:
             )
         assert providers == ["CPUExecutionProvider"]
         assert "lacks bfloat16 kernels" in caplog.text
+
+    def test_sim_of_model_with_declared_shapes_skips_shape_inference(self):
+        """
+        Given: A model which declares the dtype and shape of every tensor, as a dynamo export
+               does (ONNX shape inference of an MoE with one If per expert takes minutes)
+        When: A sim is created from it
+        Then: 1) ONNX shape inference does not run, but it does for the model without them
+              2) The sim is the sim of the model without declared shapes: same activations,
+                 params, activation dtypes and quantizer settings, and the same outputs
+        """
+        model = models_for_tests.single_residual_model().model
+        declared = onnx.shape_inference.infer_shapes(model)
+        assert ir_utils.has_declared_types(onnx_ir.from_proto(declared), shapes=True)
+
+        # A spy, not a mock that raises: ShapeInferencePass swallows errors of inference
+        def build_sim(model):
+            with patch.object(
+                onnx.shape_inference,
+                "infer_shapes",
+                wraps=onnx.shape_inference.infer_shapes,
+            ) as infer_shapes:
+                return QuantizationSimModel(model), infer_shapes.called
+
+        reference, inferred = build_sim(copy.deepcopy(model))
+        assert inferred
+        sim, inferred = build_sim(declared)
+        assert not inferred
+
+        assert sim.activation_names == reference.activation_names
+        assert sim.param_names == reference.param_names
+        assert sim.input_quantizers_name == reference.input_quantizers_name
+        assert sim.activation_dtypes == reference.activation_dtypes
+        assert {
+            name: (q.enabled, q.bitwidth, q.use_symmetric_encodings)
+            for name, q in sim.qc_quantize_op_dict.items()
+        } == {
+            name: (q.enabled, q.bitwidth, q.use_symmetric_encodings)
+            for name, q in reference.qc_quantize_op_dict.items()
+        }
+
+        dummy_input = make_dummy_input(model)
+        for each in (sim, reference):
+            each.compute_encodings([dummy_input])
+        for out, ref in zip(
+            sim.session.run(None, dummy_input), reference.session.run(None, dummy_input)
+        ):
+            np.testing.assert_array_equal(out, ref)
 
     @pytest.mark.cuda
     def test_observe_bfloat16_activation_dtypes(self):

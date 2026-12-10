@@ -212,3 +212,28 @@ def test_make_dummy_input_matches_declared_inputs():
     # A dimension with neither a size nor a symbol gets size 0
     assert dummy["unnamed_dim"].shape == (0, 2)
     assert dummy["no_shape"].shape == ()
+
+
+def test_has_declared_types():
+    """
+    Given: weighted_if_model (an If whose branches compute and read their own tensors),
+           with every shape inferred
+    When: has_declared_types is called, before and after a tensor in a branch loses its
+          shape, then its dtype
+    Then: 1) True while every tensor declares both
+          2) Without the shape: False if shapes are required, else True
+          3) Without the dtype: False
+    """
+    model = onnx_ir.from_proto(
+        onnx.shape_inference.infer_shapes(models_for_tests.weighted_if_model())
+    )
+    assert ir_utils.has_declared_types(model, shapes=True)
+
+    _, branch, *_ = model.graphs()
+    value = next(value for node in branch for value in node.outputs)
+    value.shape = None
+    assert not ir_utils.has_declared_types(model, shapes=True)
+    assert ir_utils.has_declared_types(model, shapes=False)
+
+    value.dtype = None
+    assert not ir_utils.has_declared_types(model, shapes=False)

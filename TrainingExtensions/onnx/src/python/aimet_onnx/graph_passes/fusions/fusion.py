@@ -43,8 +43,10 @@ def fuse_supergroups(
         return model
 
     # Patterns check tensor shapes, e.g. the shape of the RMSNorm scale, so infer them
-    # before matching. Tensors whose shapes cannot be inferred are left without a shape.
-    ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
+    # before matching, unless the model declares them all. Tensors whose shapes cannot be
+    # inferred are left without a shape.
+    if not ir_utils.has_declared_types(model, shapes=True):
+        ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
 
     # Create rewrite rule set to match specified patterns into onnx functions
     fusion_rules = [

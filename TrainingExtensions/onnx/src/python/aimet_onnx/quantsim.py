@@ -418,12 +418,13 @@ def compute_encodings(sim: "QuantizationSimModel"):
 def _add_inferred_value_info(model: onnx_ir.Model):
     """
     Add the inferred shapes of the intermediate tensors of the main graph and its If/Scan
-    bodies to their values, in place. Tensors whose shapes cannot be inferred are left
-    without a shape.
+    bodies to their values, in place, unless the model declares them all. Tensors whose
+    shapes cannot be inferred are left without a shape.
 
     :param model: ONNX model
     """
-    ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
+    if not ir_utils.has_declared_types(model, shapes=True):
+        ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
 
 
 def _fill_missing_node_names(model: onnx_ir.Model):
@@ -1108,12 +1109,17 @@ class QuantizationSimModel:
 
     def _infer_activation_dtypes(self, model: onnx_ir.Model):
         """
-        Get the data type for each activation through shape inference
+        Get the data type for each activation through shape inference, or as declared if the
+        model declares them all
 
         :param model: Model to quantize. Inferred on a copy, so ``model`` is left unchanged
         """
-        inferred = model.clone()
-        ShapeInferencePass(strict_mode=True, data_prop=False).call(inferred)
+        if ir_utils.has_declared_types(model, shapes=False):
+            # Nothing to infer: read the declared dtypes, without copying the model
+            inferred = model
+        else:
+            inferred = model.clone()
+            ShapeInferencePass(strict_mode=True, data_prop=False).call(inferred)
         value_map = onnx_ir.convenience.create_value_mapping(inferred.graph)
 
         # ShapeInferencePass catches InferenceError internally, re-raise if failed
