@@ -235,6 +235,8 @@ void TfEnhancedEncodingAnalyzer<DTYPE>::_pickTestCandidatesSymmetric(
 template <typename DTYPE>
 std::tuple<DTYPE, DTYPE> TfEnhancedEncodingAnalyzer<DTYPE>::_findRangeOfAggregateStats() const
 {
+    // xLeft is empty (callers return early on size() == 0) or resized to PDF_SIZE.
+    // nosemgrep: array-access-before-allow-bounds-check, array-access-before-reject-bounds-check
     DTYPE minVal = _stats.xLeft[0];
     DTYPE maxVal =
         _stats.xLeft[PDF_SIZE - 1];   // First we need to find which range we want to cover with our TF encoding.

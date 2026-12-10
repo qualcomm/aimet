@@ -302,7 +302,9 @@ def load_model(model, model_path, location=None):
     :param location:
     :return: loaded model
     """
-    state_dict = torch.load(model_path, map_location=location)
+    # weights_only=True: only tensors/primitive containers are unpickled.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
+    state_dict = torch.load(model_path, map_location=location, weights_only=True)
 
     # Error check one, if state_dict is a key
     if "state_dict" in state_dict.keys():

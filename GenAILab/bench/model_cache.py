@@ -161,6 +161,8 @@ class DiskBackedModelCache:
 
         embedding_path = entry_dir / "embedding.pth"
         if embedding_path.exists():
+            # weights_only=True: only tensors/primitive containers are unpickled.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             weights = torch.load(
                 str(embedding_path), map_location="cpu", weights_only=True
             )
@@ -183,6 +185,8 @@ class DiskBackedModelCache:
         if extras_dir.exists():
             device = "cuda" if torch.cuda.is_available() else "cpu"
             for pth_file in sorted(extras_dir.glob("*.pth")):
+                # weights_only=True: only tensors/primitive containers are unpickled.
+                # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
                 tensor = torch.load(
                     str(pth_file), map_location="cpu", weights_only=True
                 )
@@ -248,6 +252,8 @@ class DiskBackedModelCache:
         # Save embedding if present
         if entry.embedding is not None:
             embedding_path = entry_dir / "embedding.pth"
+            # Only writes a file; nothing is unpickled here.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             torch.save(entry.embedding.state_dict()["weight"], str(embedding_path))
 
         # Save extras (model-specific auxiliary modules)
@@ -256,6 +262,8 @@ class DiskBackedModelCache:
             extras_dir.mkdir(parents=True, exist_ok=True)
             for name, module in entry.extras.items():
                 if module is not None:
+                    # Only writes a file; nothing is unpickled here.
+                    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
                     torch.save(
                         module.state_dict()["weight"],
                         str(extras_dir / f"{name}.pth"),

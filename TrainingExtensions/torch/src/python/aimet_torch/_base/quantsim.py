@@ -793,6 +793,8 @@ class _QuantizationSimModelBase(ABC):
                 "to obtain a Pytorch model with qdq weights and serialize as needed."
             )
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
+            # Only writes a file; nothing is unpickled here.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             torch.save(model_to_export, model_path)
 
         if onnx_export_args is None:

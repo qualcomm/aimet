@@ -106,6 +106,8 @@ class ImageNetDataPipeline:
             use_cuda=self._config.use_cuda,
         )
 
+        # Only writes a file; nothing is unpickled here.
+        # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
         torch.save(model, os.path.join(self._config.logdir, "finetuned_model.pth"))
 
 
@@ -235,6 +237,8 @@ def quantize_and_finetune(config: argparse.Namespace):
     logger.info("Model Finetuning Complete")
 
     # Save the quantized model
+    # Only writes a file; nothing is unpickled here.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
     torch.save(model, os.path.join(config.logdir, "quantized_model.pth"))
 
 

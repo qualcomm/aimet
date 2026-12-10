@@ -258,6 +258,8 @@ if __name__ == "__main__":
         os.path.join(args.export_path, f"model_cls{CONTEXT_LENGTH}.pt"),
     )
     # Save only quantizer states
+    # Only writes a file; nothing is unpickled here.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
     torch.save(
         quantsim.quantizer_state_dict(),
         os.path.join(args.export_path, f"model_cls{CONTEXT_LENGTH}_quantizer.pt"),

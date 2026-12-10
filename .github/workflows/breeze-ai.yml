@@ -16,4 +16,6 @@ jobs:
       (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@breeze-ai')) ||
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@breeze-ai') || contains(github.event.issue.title, '@breeze-ai')))
     uses: qcom-eng-Nimbus/custom-templates/.github/workflows/breeze-ai.yaml@main
+    # The Breeze template declares no workflow_call secrets, so they can't be passed explicitly.
+    # nosemgrep: yaml.github-actions.security.secrets-inherit.secrets-inherit
     secrets: inherit

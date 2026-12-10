@@ -27,4 +27,6 @@ jobs:
   review:
     if: false  # Disabled: breeze-code-action resolution failing, blocking PRs. Re-enable once fixed upstream.
     uses: qcom-eng-Nimbus/custom-templates/.github/workflows/breeze-pr-review-agent.yaml@main
+    # The Breeze template declares no workflow_call secrets, so they can't be passed explicitly.
+    # nosemgrep: yaml.github-actions.security.secrets-inherit.secrets-inherit
     secrets: inherit

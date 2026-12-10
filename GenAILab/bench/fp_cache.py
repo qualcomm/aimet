@@ -63,6 +63,8 @@ class DiskBackedFPCache:
         file_path = self._cache_dir / f"{path_key}.pt"
         if file_path.exists():
             try:
+                # weights_only=True: only tensors/primitive containers are unpickled.
+                # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
                 data = torch.load(file_path, map_location="cpu", weights_only=True)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 # Lost or truncated since it was written: recompute it.
@@ -94,6 +96,8 @@ class DiskBackedFPCache:
             f".{file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
         try:
+            # Only writes a file; nothing is unpickled here.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             torch.save(data, tmp_path)
             os.replace(tmp_path, file_path)
         finally:

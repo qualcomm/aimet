@@ -509,6 +509,8 @@ def _load_weights(adapter_weights_path: str, use_safetensor: bool = True) -> Dic
             for key in f.keys():
                 tensors[key] = f.get_tensor(key)
     else:
-        tensors = torch.load(adapter_weights_path)
+        # weights_only=True: only tensors/primitive containers are unpickled.
+        # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
+        tensors = torch.load(adapter_weights_path, weights_only=True)
 
     return tensors

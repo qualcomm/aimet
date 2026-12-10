@@ -295,6 +295,8 @@ def run_experiment(
             if isinstance(sim_collection.embedding, QuantizationMixin):
                 sim_collection.embedding.fold_param_quantizers()
 
+            # Only writes a file; nothing is unpickled here.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             torch.save(
                 sim_collection.embedding.state_dict()["weight"].as_subclass(
                     torch.Tensor
@@ -317,6 +319,8 @@ def run_experiment(
                 if weight is None and hasattr(extra_mod, "state_dict"):
                     weight = extra_mod.state_dict().get("weight")
                 if weight is not None:
+                    # Only writes a file; nothing is unpickled here.
+                    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
                     torch.save(
                         weight.as_subclass(torch.Tensor),
                         os.path.join(extras_dir, f"{extra_name}.pth"),

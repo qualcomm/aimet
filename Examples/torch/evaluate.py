@@ -131,6 +131,8 @@ if __name__ == "__main__":
         hf_model.lm_head.weight = new_weight
 
     # Load model weights/buffers into original HF model (quantizers states will be ignored.)
+    # Loads the checkpoint this example's quantize.py wrote.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
     state_dict = torch.load(
         weights_ckpt_path,
         map_location="cpu",
@@ -181,6 +183,8 @@ if __name__ == "__main__":
             module.param_quantizers["weight"].bitwidth = 16
 
     # Load only quantizer states into quantsim.
+    # Loads the checkpoint this example's quantize.py wrote.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
     state_dict = torch.load(
         quantizers_ckpt_path,
         map_location="cpu",

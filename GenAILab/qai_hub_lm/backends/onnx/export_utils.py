@@ -109,6 +109,8 @@ def _load_embedding_pth(
     """
     if not os.path.exists(path):
         return None
+    # Loads an embedding written by the torch export.
+    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
     weights = torch.load(path, map_location="cpu")
     if isinstance(weights, dict) and "weight" in weights:
         weights = weights["weight"]

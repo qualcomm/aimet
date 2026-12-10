@@ -487,6 +487,8 @@ class RecipeCache:
     def _read_torch(state_dir: Path) -> tuple[dict | None, dict | None]:
         ckpt_path = state_dir / "checkpoint.pt"
         state_dict = (
+            # Loads a state_dict this cache wrote in _save_torch.
+            # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
             torch.load(ckpt_path, map_location="cpu") if ckpt_path.exists() else None
         )
         flags = _read_json(state_dir / "quantizer_flags.json")
