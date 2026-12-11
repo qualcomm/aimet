@@ -173,7 +173,8 @@ runs:
         # develop and release-* (outside pull requests) get one directory per
         # commit and installed-package set; any other ref gets one per branch,
         # so a broken cache only affects that branch's runs.
-        ROOT="/mnt/vast-ml-infra-inputs/Expire7Days/aimet/${USER:-$(id -un)}/genailab_cache"
+        BASE="/mnt/vast-ml-infra-inputs/Expire7Days/aimet/${USER:-$(id -un)}"
+        ROOT="$BASE/genailab_cache"
         if [[ "$EVENT_NAME" != "pull_request" && ( "$REF_NAME" == "develop" || "$REF_NAME" == release-* ) ]]; then
           # Local wheels resolve to file:// paths that differ per run, ignore
           ENV_HASH="$(.venv/bin/python -m pip freeze | sed 's/ @ file:.*//' | sort | sha256sum | cut -c1-16)"
@@ -188,6 +189,12 @@ runs:
         echo "Cache directory: $DIR"
         echo "model=$DIR/model" >> "$GITHUB_OUTPUT"
         echo "recipe=$DIR/recipe" >> "$GITHUB_OUTPUT"
+        # One HuggingFace cache for all runs, to stay under the Hub rate limit.
+        # Safe to share: hub downloads are file-locked and renamed into place.
+        HF_ROOT="$BASE/hf"
+        mkdir -p "$HF_ROOT/hub" "$HF_ROOT/datasets"
+        echo "hf-hub=$HF_ROOT/hub" >> "$GITHUB_OUTPUT"
+        echo "hf-datasets=$HF_ROOT/datasets" >> "$GITHUB_OUTPUT"
 
     - name: Run tests
       shell: bash
@@ -202,6 +209,8 @@ runs:
         REF_NAME: ${{ github.ref_name }}
         MODEL_CACHE_DIR: ${{ steps.cache-dirs.outputs.model }}
         RECIPE_CACHE_DIR: ${{ steps.cache-dirs.outputs.recipe }}
+        HF_HUB_CACHE: ${{ steps.cache-dirs.outputs.hf-hub }}
+        HF_DATASETS_CACHE: ${{ steps.cache-dirs.outputs.hf-datasets }}
         INPUT_HUGGINGFACE_TOKEN: ${{ inputs.huggingface-token }}
         INPUT_VARIANT: ${{ inputs.variant }}
         CONFIG_PATH: ${{ steps.select.outputs.path }}
@@ -246,6 +255,8 @@ runs:
       shell: bash
       env:
         RUN_MODE: ${{ inputs.run-mode }}
+        HF_HUB_CACHE: ${{ steps.cache-dirs.outputs.hf-hub }}
+        HF_DATASETS_CACHE: ${{ steps.cache-dirs.outputs.hf-datasets }}
         GIT_CLONE_PROTECTION_ACTIVE: "false"
         GIT_TERMINAL_PROMPT: "0"
         MPLBACKEND: "Agg"
