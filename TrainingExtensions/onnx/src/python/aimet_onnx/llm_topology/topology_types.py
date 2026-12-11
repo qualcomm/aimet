@@ -24,7 +24,7 @@ from aimet_onnx.llm_topology.layer_roles import (
     LinearRole,
     classify_linear_role,
 )
-from aimet_onnx.llm_topology.norm_detection import ActiveNorm
+from aimet_onnx.llm_topology.norm_detection import ActiveNorm, GroupedNorm
 
 _logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.LlmTopology)
 
@@ -76,6 +76,10 @@ class BlockKind(Enum):
     #: A selective state-space mixer (Mamba2): one norm, ``in_proj`` reads the
     #: residual stream, the scan, ``out_proj`` writes it back. No MLP.
     MAMBA = "mamba"
+    #: Hyper-connections (Qwen4): the residual stream is several parallel streams.
+    #: Attention and the MLP each read a gated mix of the streams through a grouped
+    #: ``hc_norm`` and write back through a gated injection into every stream.
+    HYPER_CONNECTION = "hyper_connection"
 
 
 @dataclass
@@ -163,6 +167,48 @@ class MambaBlockTopology(BlockTopology):
 
 
 @dataclass
+class HyperConnectionBlockTopology(BlockTopology):
+    """A decoder layer over ``num_streams`` parallel residual streams (Qwen4).
+
+    Each sub-block (attention, MLP) is wrapped in a gated residual: a grouped
+    ``hc_norm`` normalizes every stream, mixing linears turn it into per-channel
+    gates that collapse the streams into one input, and an injection linear sets
+    how strongly the sub-block's output is added back to each stream.
+
+    Only the boundaries and the gated-residual layers are reported. The attention
+    and MLP projections sit behind the gated stream mix, where no norm-to-linear
+    walk reaches them, so the attention/MLP roles that
+    :class:`AttentionBlockTopology` carries are not populated. A consumer that
+    needs them must reject this kind.
+
+    ``residual_input`` / ``residual_output`` bound the whole layer, including any
+    work it does before its attention gated residual (Qwen4's per-layer
+    embedding, which is added to the residual stream there).
+
+    :param attn_hc_norm: Grouped norm (fused node name) of the attention gated residual.
+    :param mlp_hc_norm: Grouped norm (fused node name) of the MLP gated residual.
+    :param attn_mix: Linears reading the attention ``hc_norm`` (Qwen4:
+        ``input_mix_weight_down`` and ``block_inject_weight``).
+    :param mlp_mix: Linears reading the MLP ``hc_norm``.
+    :param num_streams: Parallel residual streams (the grouped norm's group count),
+        when the export's shapes are static there.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.HYPER_CONNECTION
+    attn_hc_norm: Optional[str] = None
+    mlp_hc_norm: Optional[str] = None
+    attn_mix: LinearGroup = field(default_factory=LinearGroup)
+    mlp_mix: LinearGroup = field(default_factory=LinearGroup)
+    num_streams: Optional[int] = None
+
+
+#: Every concrete block topology a :class:`LlmTopology` may hold.
+AnyBlockTopology = Union[
+    AttentionBlockTopology, MambaBlockTopology, HyperConnectionBlockTopology
+]
+
+
+@dataclass
 class LlmTopology:
     """Topology of an ONNX decoder-stack model: blocks + backbone-level roles + dims.
 
@@ -188,17 +234,24 @@ class LlmTopology:
         (``*_out``) in declaration order.
     :param active_norms: Active norms in topological order used to build the
         topology.
-    :param hidden_size: Residual-stream hidden dimension (``None`` if not
-        inferred; :func:`~.topology.analyze_llm_topology` fills it).
+    :param grouped_norms: Grouped norms (see
+        :class:`~.norm_detection.GroupedNorm`) in topological order, for
+        topologies built from them (hyper-connection models); ``None`` otherwise.
+        Kept apart from ``active_norms`` so that nothing that folds an active
+        norm's scale can receive one.
+    :param hyper_connection_mixer: Linears of the gated residual that collapses
+        the parallel residual streams into one after the last block (Qwen4's
+        ``hyper_connection_mixer``). Empty for models without one.
+    :param hidden_size: Hidden dimension of one residual stream (``None`` if not
+        inferred; :func:`~.topology.analyze_llm_topology` fills it). For
+        hyper-connection blocks the residual stream is ``num_streams`` of these.
     :param head_dim: Per-head dimension (``None`` when it could not be derived,
         e.g. an export without KV-cache inputs).
     """
 
     embed_tokens: List[str] = field(default_factory=list)
     lm_head: List[str] = field(default_factory=list)
-    blocks: List[Union[AttentionBlockTopology, MambaBlockTopology]] = field(
-        default_factory=list
-    )
+    blocks: List[AnyBlockTopology] = field(default_factory=list)
     past_key_input_names: List[str] = field(default_factory=list)
     past_key_output_names: List[str] = field(default_factory=list)
     past_value_input_names: List[str] = field(default_factory=list)
@@ -206,6 +259,8 @@ class LlmTopology:
     recurrent_state_input_names: List[str] = field(default_factory=list)
     recurrent_state_output_names: List[str] = field(default_factory=list)
     active_norms: Optional[List[ActiveNorm]] = None
+    grouped_norms: Optional[List[GroupedNorm]] = None
+    hyper_connection_mixer: List[str] = field(default_factory=list)
     hidden_size: Optional[int] = None
     head_dim: Optional[int] = None
 
@@ -237,9 +292,11 @@ def split_by_role(
 
 
 __all__ = [
+    "AnyBlockTopology",
     "AttentionBlockTopology",
     "BlockKind",
     "BlockTopology",
+    "HyperConnectionBlockTopology",
     "LinearGroup",
     "LlmTopology",
     "MambaBlockTopology",

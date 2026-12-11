@@ -12,12 +12,16 @@ Describes the structure of an ONNX decoder-stack model at two levels:
   lm_head.
 
 :func:`analyze_llm_topology` is the entry point. It analyzes a ``model_type`` one
-of two ways:
+of three ways:
 
 * *by active norms* (:func:`analyze_llm_topology_by_norm_count`, built on
   :func:`get_llm_topology`) — infers blocks by counting active norms (from
   :func:`get_decoder_block_boundaries`) and splits roles by :mod:`layer_roles`.
   Used for the model types in :data:`ACTIVE_NORM_MODEL_TYPES`.
+* *by hyper-connection* (:func:`analyze_llm_topology_by_hyper_connection`) —
+  finds the gated residuals of a multi-stream residual model (Qwen4) and pairs
+  them into decoder layers (see :mod:`hyper_connection`). Used for the model
+  types in :data:`HYPER_CONNECTION_MODEL_TYPES`.
 * *by name* — finds every named layer by its HuggingFace module path (see
   :mod:`hf_patterns`), derives the unnamed parts (residual tensors, dynamic
   MatMuls) from the graph around them, and cross-checks the names against the
@@ -56,6 +60,7 @@ from aimet_onnx.llm_topology.hf_patterns import (
     get_hf_model_patterns,
     match_named_layers,
 )
+from aimet_onnx.llm_topology.hyper_connection import find_hyper_connection_blocks
 from aimet_onnx.llm_topology.layer_roles import (
     LinearRole,
 )
@@ -63,9 +68,11 @@ from aimet_onnx.llm_topology.norm_detection import (
     ActiveNorm,
     get_active_norm,
     find_active_norms_in_ir,
+    find_grouped_norms_in_ir,
 )
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
+    HyperConnectionBlockTopology,
     LinearGroup,
     LlmTopology,
     MambaBlockTopology,
@@ -131,10 +138,28 @@ ACTIVE_NORM_MODEL_TYPES = frozenset(
     }
 )
 
+#: HF ``model_type`` values that :func:`analyze_llm_topology` analyzes by their
+#: hyper-connection gated residuals (see :mod:`~.hyper_connection`). Their residual
+#: stream is several parallel streams normed by grouped RMSNorms, which carry no
+#: gamma of their own, so they have no active norms to count. Qwen4 ships under
+#: two transformers packages; both top-level and text-config types are listed.
+HYPER_CONNECTION_MODEL_TYPES = frozenset(
+    {
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
+)
+
 
 def get_supported_model_types() -> Set[str]:
     """Return every HF ``model_type`` :func:`analyze_llm_topology` accepts."""
-    return {*ACTIVE_NORM_MODEL_TYPES, *_HF_MODEL_PATTERNS}
+    return {
+        *ACTIVE_NORM_MODEL_TYPES,
+        *HYPER_CONNECTION_MODEL_TYPES,
+        *_HF_MODEL_PATTERNS,
+    }
 
 
 def get_llm_topology(
@@ -313,7 +338,31 @@ def get_llm_topology(
     else:
         _logger.debug("lm_head: %s", result.lm_head)
 
-    first_start_topo = boundary_topo[block_boundaries[0][0]]
+    _fill_embed_tokens_and_kv_cache(
+        result, ir_model, topo_index, boundary_topo[block_boundaries[0][0]]
+    )
+
+    _logger.info(
+        "Backbone: %d block(s), embed_tokens=%s, lm_head=%s.",
+        len(result.blocks),
+        result.embed_tokens,
+        result.lm_head,
+    )
+
+    return result
+
+
+def _fill_embed_tokens_and_kv_cache(
+    result: LlmTopology,
+    ir_model: onnx_ir.Model,
+    topo_index: Dict[onnx_ir.Node, int],
+    first_start_topo: int,
+) -> None:
+    """Set ``result``'s ``embed_tokens`` and KV-cache names.
+
+    :param first_start_topo: Topological index of the first block's start; the
+        embedding ``Gather`` ops are those before it.
+    """
     result.embed_tokens = ir_analysis.node_names(
         [
             node
@@ -355,15 +404,6 @@ def get_llm_topology(
     _logger.debug("recurrent state inputs: %s", result.recurrent_state_input_names)
     _logger.debug("recurrent state outputs: %s", result.recurrent_state_output_names)
 
-    _logger.info(
-        "Backbone: %d block(s), embed_tokens=%s, lm_head=%s.",
-        len(result.blocks),
-        result.embed_tokens,
-        result.lm_head,
-    )
-
-    return result
-
 
 def analyze_llm_topology(
     model: ModelProto,
@@ -378,6 +418,10 @@ def analyze_llm_topology(
     * For :data:`ACTIVE_NORM_MODEL_TYPES`, by graph structure, as
       :func:`analyze_llm_topology_by_norm_count` does with its defaults: every
       active RMSNorm is detected, and the norms are grouped two per decoder block.
+    * For :data:`HYPER_CONNECTION_MODEL_TYPES`, by graph structure, as
+      :func:`analyze_llm_topology_by_hyper_connection` does: the gated residuals
+      around every attention and MLP are paired into decoder blocks of kind
+      :attr:`~.topology_types.BlockKind.HYPER_CONNECTION`.
     * For every other supported model type, by HuggingFace module name (see
       :mod:`~.hf_patterns`): the per-block projections and norms,
       ``embed_tokens``, the final norm and ``lm_head``. Blocks are the decoder
@@ -429,6 +473,9 @@ def analyze_llm_topology(
     if model_type in ACTIVE_NORM_MODEL_TYPES:
         topology = analyze_llm_topology_by_norm_count(model, ir_model=ir_model)
         method = "by active norms"
+    elif model_type in HYPER_CONNECTION_MODEL_TYPES:
+        topology = analyze_llm_topology_by_hyper_connection(model, ir_model=ir_model)
+        method = "by hyper-connection"
     else:
         topology = _analyze_llm_topology_by_name(model, model_type, ir_model=ir_model)
         method = "by name"
@@ -532,6 +579,101 @@ def analyze_llm_topology_by_norm_count(
         topology.head_dim = None
 
     return topology
+
+
+def analyze_llm_topology_by_hyper_connection(
+    model: ModelProto,
+    ir_model: Optional[onnx_ir.Model] = None,
+) -> LlmTopology:
+    """Analyze a hyper-connection decoder (Qwen4) into blocks from its gated residuals.
+
+    Finds every grouped norm, pairs the gated residuals around each attention and
+    MLP into :class:`~.topology_types.HyperConnectionBlockTopology` blocks (see
+    :mod:`~.hyper_connection` for the structure that is required and checked), and
+    fills the backbone-level fields:
+
+    * ``lm_head`` — the weighted linear(s) after the last block whose output is a
+      graph output, reached through grid-preserving ops only. There is no final
+      norm to find it from: the streams are collapsed by the final mixer instead.
+    * ``hyper_connection_mixer`` — the final mixer's linears.
+    * ``embed_tokens``, KV-cache names, ``hidden_size`` and ``head_dim`` — as for
+      the other analyses. ``hidden_size`` is that of one stream.
+
+    ``active_norms`` is still computed and is normally empty: a grouped norm is
+    never an active norm, so consumers that fold active-norm scales (SpinQuant R1)
+    find nothing to fold rather than something folded wrongly.
+
+    :param model: ONNX ModelProto to analyze. Not mutated.
+    :param ir_model: Pre-built analysis IR for ``model``, as for
+        :func:`analyze_llm_topology`.
+    :return: LlmTopology with hyper-connection blocks.
+    :raises ValueError: If the graph does not have the hyper-connection structure.
+    """
+    if ir_model is None:
+        ir_model = ir_analysis.build_analysis_ir(model)
+    topo_index = ir_analysis.topological_index(ir_model)
+
+    grouped_norms = find_grouped_norms_in_ir(ir_model, topo_index)
+    blocks, mixer = find_hyper_connection_blocks(ir_model, grouped_norms, topo_index)
+    topology = LlmTopology(
+        blocks=list(blocks),
+        active_norms=find_active_norms_in_ir(ir_model, topo_index),
+        grouped_norms=grouped_norms,
+        hyper_connection_mixer=mixer,
+    )
+
+    nodes = ir_analysis.node_by_name(ir_model)
+    producers = ir_analysis.node_by_output_tensor(ir_model)
+    first_start = producers.get(blocks[0].residual_input)
+    _fill_embed_tokens_and_kv_cache(
+        topology,
+        ir_model,
+        topo_index,
+        topo_index[first_start] if first_start is not None else 0,
+    )
+
+    last_end_topo = topo_index[producers[blocks[-1].residual_output]]
+    if mixer:
+        last_end_topo = max(topo_index[nodes[name]] for name in mixer)
+    topology.lm_head = _graph_output_linears(ir_model, topo_index, last_end_topo)
+    if not topology.lm_head:
+        _logger.warning(
+            "Backbone: lm_head not detected: no weighted linear after the last "
+            "hyper-connection block writes a graph output. Precision settings that "
+            "target lm_head will not apply to it."
+        )
+
+    topology.hidden_size = _infer_hidden_size(ir_model, topology)
+    try:
+        topology.head_dim = _infer_head_dim(model)
+    except ValueError:
+        topology.head_dim = None
+    return topology
+
+
+def _graph_output_linears(
+    ir_model: onnx_ir.Model,
+    topo_index: Dict[onnx_ir.Node, int],
+    after_topo: int,
+) -> List[str]:
+    """Weighted linears after ``after_topo`` that write a graph output directly.
+
+    "Directly" allows grid-preserving ops between the linear and the output, and
+    nothing else, so a linear whose result only gates other values on the way to
+    the output (e.g. the final mixer's ``input_mix_weight_up``) is not reported.
+    """
+    found = []
+    for output in ir_model.graph.outputs:
+        value = output
+        while (producer := value.producer()) is not None:
+            if ir_analysis.is_weighted_linear(producer):
+                if topo_index[producer] > after_topo and producer not in found:
+                    found.append(producer)
+                break
+            if producer.op_type not in ir_analysis.GRID_PRESERVING_TYPES:
+                break
+            value = producer.inputs[0]
+    return ir_analysis.node_names(ir_analysis.sorted_by_topology(found, topo_index))
 
 
 def _build_named_topology(
@@ -975,6 +1117,11 @@ def _infer_hidden_size(ir_model: onnx_ir.Model, role_map: LlmTopology) -> int:
             candidates.extend(block.qkv.linears)
         elif isinstance(block, MambaBlockTopology):
             candidates.extend(block.mixer.linears)
+        elif isinstance(block, HyperConnectionBlockTopology):
+            # Its mixing linears read every stream at once (num_streams * hidden
+            # channels), so they would report the wrong size. embed_tokens or
+            # lm_head give that of one stream.
+            continue
         else:
             raise TypeError(f"Unsupported block topology: {type(block).__name__}")
     for linear_name in candidates:
@@ -1037,7 +1184,9 @@ def _infer_head_dim(model: ModelProto) -> int:
 
 __all__ = [
     "ACTIVE_NORM_MODEL_TYPES",
+    "HYPER_CONNECTION_MODEL_TYPES",
     "analyze_llm_topology",
+    "analyze_llm_topology_by_hyper_connection",
     "analyze_llm_topology_by_norm_count",
     "get_llm_topology",
     "get_supported_model_types",

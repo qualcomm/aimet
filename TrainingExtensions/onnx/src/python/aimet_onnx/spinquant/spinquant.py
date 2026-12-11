@@ -260,6 +260,20 @@ def _validate_topology(topology: LlmTopology) -> None:
             f"topology has Mamba blocks {mamba}, which SpinQuant does not support yet."
         )
 
+    # The passes read only attention/MLP roles, which a hyper-connection block
+    # does not carry, and R1 would rotate a residual stream that is gated
+    # per channel (the hc_norm scale cannot be folded away either).
+    hyper_connection = [
+        i
+        for i, block in enumerate(topology.blocks)
+        if block.kind is BlockKind.HYPER_CONNECTION
+    ]
+    if hyper_connection:
+        raise ValueError(
+            f"topology has hyper-connection blocks {hyper_connection}, which "
+            "SpinQuant does not support yet."
+        )
+
     if topology.hidden_size is None:
         raise ValueError(
             "topology.hidden_size is None, so R1 has no residual-stream dimension to build "

@@ -190,6 +190,19 @@ def _block_boundaries_from_topology(topology: LlmTopology) -> List[Tuple[str, st
             f"topology has Mamba blocks {mamba}, which AdaScale does not support yet."
         )
 
+    # Only the boundaries would be needed, but per-block AdaScale has not been
+    # validated on multi-stream residuals; refuse rather than run it untested.
+    hyper_connection = [
+        i
+        for i, block in enumerate(topology.blocks)
+        if block.kind is BlockKind.HYPER_CONNECTION
+    ]
+    if hyper_connection:
+        raise ValueError(
+            f"topology has hyper-connection blocks {hyper_connection}, which "
+            "AdaScale does not support yet."
+        )
+
     boundaries = []
     for block_idx, block in enumerate(topology.blocks):
         if block.residual_input is None or block.residual_output is None:

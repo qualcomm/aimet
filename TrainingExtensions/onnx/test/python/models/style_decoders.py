@@ -15,6 +15,8 @@ Naming mirrors real HF architectures at a coarse level:
 * :class:`Phi3StyleDecoder`  — fused ``qkv_proj`` / ``gate_up_proj``.
 * :class:`Gemma3StyleDecoder` — post-writing norms after o_proj / down_proj.
 * :class:`Gemma4StyleDecoder` — later attention reuses an earlier block's K/V.
+* :class:`HyperConnectionStyleDecoder` — Qwen4-style parallel residual streams
+  behind gated residuals with grouped norms; no active norms at all.
 * :class:`ViTEncoder` / :class:`LayerNormViTEncoder` — vision encoders + PatchMerger.
 * :class:`VLMBackbone` — decoder consuming ``inputs_embeds`` (no embed Gather).
 """
@@ -601,3 +603,170 @@ class LayerNormViTEncoder(nn.Module):
         h = self.block0(h)
         h = self.block1(h)
         return self.linear2(h)
+
+
+# ---------------------------------------------------------------------------
+# Hyper-connection (Qwen4-style) decoder.
+# ---------------------------------------------------------------------------
+_HC = 2  # parallel residual streams
+_HC_LOWRANK = 4  # rank of the gated residual's mixing projection
+
+
+class _GroupedRMSNorm(nn.Module):
+    """Qwen4's grouped ``hc_norm``: each stream is normalized on its own, then the
+    flattened result is scaled by ``(1 + weight)``, so the fused norm carries no
+    gamma and the scale is a trailing ``Mul``."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(_HC * _H) * 0.1)
+        self.variance_epsilon = 0.003
+
+    def forward(self, stream):
+        # Static grouping so the export keeps the grouped shape (the analysis
+        # reads the group dims off it); the flatten below stays dynamic, which
+        # makes torchscript read the normed tensor's Shape as well.
+        x = stream.reshape(_B, _SEQ, _HC, _H)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.variance_epsilon)
+        return x.flatten(-2) * (1.0 + self.weight)
+
+
+class _GatedResidual(nn.Module):
+    """Qwen4's gated residual: mixes the streams into one input, and (unless it is
+    the final mixer) returns how strongly to inject the sub-block output back."""
+
+    def __init__(self, combine: bool = True):
+        super().__init__()
+        self.hc_norm = _GroupedRMSNorm()
+        self.input_mix_weight_down = nn.Linear(_HC * _H, _HC_LOWRANK, bias=False)
+        self.input_mix_weight_up = nn.Linear(_HC_LOWRANK, _HC * _H, bias=False)
+        self.block_inject_weight = (
+            nn.Linear(_HC * _H, _HC, bias=False) if combine else None
+        )
+
+    def forward(self, stream):
+        normed = self.hc_norm(stream)
+        gates = torch.sigmoid(
+            self.input_mix_weight_up(
+                torch.nn.functional.silu(self.input_mix_weight_down(normed))
+            )
+        )
+        mixed = (gates.unflatten(-1, (_HC, _H)) * normed.unflatten(-1, (_HC, _H))).mean(
+            -2
+        )
+        if self.block_inject_weight is None:
+            return mixed
+        return mixed, torch.sigmoid(self.block_inject_weight(normed))
+
+
+def _inject(stream, out, inject):
+    """Add a sub-block's output into every stream, weighted per stream."""
+    return stream + (out.unsqueeze(-2) * inject.unsqueeze(-1)).flatten(-2)
+
+
+class _PerLayerEmbeddingStandIn(nn.Module):
+    """Stands in for Qwen4's per-layer embedding: a grouped norm reading the
+    residual stream that feeds no weighted linear, added to the stream before the
+    layer's attention gated residual."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm_query = _GroupedRMSNorm()
+        self.key = nn.Parameter(torch.randn(_HC * _H))
+
+    def forward(self, stream):
+        query = self.norm_query(stream)
+        return torch.sigmoid((query * self.key).sum(-1, keepdim=True)) * query
+
+
+class _HyperConnectionLayer(nn.Module):
+    """Attention and MLP, each wrapped in a gated residual.
+
+    :param with_ple: Add a per-layer-embedding stand-in before attention.
+    :param miswired: Feed the MLP gated residual the attention output alone
+        (repeated into streams) rather than the residual it wrote, breaking the
+        structure the analysis requires.
+    :param extra_stream_reader: Also add a bias to the attention stream in an
+        ``Add`` that is not the gated residual's write-back; its result feeds the
+        attention output.
+    """
+
+    def __init__(
+        self,
+        with_ple: bool = False,
+        miswired: bool = False,
+        extra_stream_reader: bool = False,
+    ):
+        super().__init__()
+        self.miswired = miswired
+        self.side_bias = (
+            nn.Parameter(torch.randn(_HC * _H)) if extra_stream_reader else None
+        )
+        self.ple = _PerLayerEmbeddingStandIn() if with_ple else None
+        self.attn_hyper_connection = _GatedResidual()
+        self.q_proj = nn.Linear(_H, _H, bias=False)
+        self.k_proj = nn.Linear(_H, _H, bias=False)
+        self.v_proj = nn.Linear(_H, _H, bias=False)
+        self.o_proj = nn.Linear(_H, _H, bias=False)
+        self.mlp_hyper_connection = _GatedResidual()
+        self.gate_proj = nn.Linear(_H, _I, bias=False)
+        self.up_proj = nn.Linear(_H, _I, bias=False)
+        self.down_proj = nn.Linear(_I, _H, bias=False)
+
+    def forward(self, stream):
+        if self.ple is not None:
+            stream = stream + self.ple(stream)
+        side = stream + self.side_bias if self.side_bias is not None else None
+        x, inject = self.attn_hyper_connection(stream)
+        y = _mha(self.q_proj(x), self.k_proj(x), self.v_proj(x), _NUM_HEADS, _HEAD_DIM)
+        attn_out = self.o_proj(y)
+        if side is not None:
+            attn_out = attn_out + side.sum(-1, keepdim=True)
+        stream = _inject(stream, attn_out, inject)
+        x, inject = self.mlp_hyper_connection(
+            attn_out.repeat(1, 1, _HC) if self.miswired else stream
+        )
+        y = self.down_proj(self.gate_proj(x) * self.up_proj(x))
+        return _inject(stream, y, inject)
+
+
+class HyperConnectionStyleDecoder(nn.Module):
+    """Qwen4-style decoder over ``_HC`` parallel residual streams.
+
+    embed_tokens -> repeat into streams -> ``num_layers`` hyper-connection layers
+    (a per-layer-embedding stand-in in ``ple_layer``) -> final mixer collapsing
+    the streams -> lm_head. No final norm.
+
+    :param miswired_layer: Index of a layer to build with ``miswired=True``.
+    :param extra_stream_reader_layer: Index of a layer to build with
+        ``extra_stream_reader=True``.
+    """
+
+    def __init__(
+        self,
+        num_layers: int = 3,
+        ple_layer: int = 1,
+        miswired_layer=None,
+        extra_stream_reader_layer=None,
+    ):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(_VOCAB, _H)
+        self.layers = nn.ModuleList(
+            [
+                _HyperConnectionLayer(
+                    with_ple=i == ple_layer,
+                    miswired=i == miswired_layer,
+                    extra_stream_reader=i == extra_stream_reader_layer,
+                )
+                for i in range(num_layers)
+            ]
+        )
+        self.hyper_connection_mixer = _GatedResidual(combine=False)
+        self.lm_head = nn.Linear(_H, _VOCAB, bias=False)
+
+    def forward(self, token_ids):
+        stream = self.embed_tokens(token_ids).repeat(1, 1, _HC)
+        for layer in self.layers:
+            stream = layer(stream)
+        return self.lm_head(self.hyper_connection_mixer(stream))

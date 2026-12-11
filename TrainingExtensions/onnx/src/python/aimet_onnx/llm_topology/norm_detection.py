@@ -16,7 +16,7 @@ pattern match, and needs no ConnectedGraph.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import onnx_ir
 
@@ -260,8 +260,222 @@ def _find_downstream_linears(
     ]
 
 
+#: Ops a grouped norm's scale may sit behind, and its input may be grouped by,
+#: without changing which value is scaled or normalized.
+_GROUPING_TYPES = frozenset(("Reshape", "Flatten"))
+
+#: Readers of a tensor's metadata, not its values (e.g. the ``Shape`` a
+#: torchscript export uses to compute a dynamic ``flatten``). Ignored when asking
+#: which ops consume a normalized value.
+_METADATA_ONLY_TYPES = frozenset(("Shape", "Size"))
+
+
+def _value_consumers(value: onnx_ir.Value) -> List[onnx_ir.Node]:
+    """Consumers of ``value`` that read its values (see ``_METADATA_ONLY_TYPES``)."""
+    return [
+        node for node in value.consumers() if node.op_type not in _METADATA_ONLY_TYPES
+    ]
+
+
+@dataclass
+class GroupedNorm:
+    """An RMSNorm over groups of channels whose scale is applied after regrouping.
+
+    The input is reshaped to ``(..., num_groups, group_size)``, each group is
+    normalized, and the result is flattened back before a ``Mul`` by a constant
+    scale of ``num_groups * group_size`` channels. The fused ``RMSNormalization``
+    node therefore carries no gamma: the scale is the trailing ``Mul``'s constant
+    (e.g. Qwen4's ``(1 + weight)`` in its hyper-connection ``hc_norm``).
+
+    Deliberately not an :class:`ActiveNorm`. Consumers of active norms fold the
+    gamma into the norm's downstream linears and reset it (SpinQuant R1), which
+    is only correct when the linears are the norm's *only* consumers. A grouped
+    norm commonly also feeds elementwise ops (Qwen4 multiplies the normed streams
+    by a learned gate), so folding would silently drop the scale from that path.
+    Keeping grouped norms in a separate list means no existing consumer can
+    receive one by accident; :attr:`foldable` says whether folding would be exact.
+
+    :param norm: Name of the fused ``RMSNormalization`` node (no gamma input).
+    :param scale_mul: Name of the trailing ``Mul`` that applies the scale.
+    :param scale_name: Name of that ``Mul``'s constant (scale) input.
+    :param input_tensor: The tensor entering the norm before it is regrouped
+        (and before any ``Cast``), i.e. the activation being normalized at its
+        original layout. For a hyper-connection norm this is the residual stream.
+    :param num_groups: Groups the input is split into, when its shape is static.
+    :param group_size: Channels normalized together, when its shape is static.
+    :param downstream_linears: Weighted linears reached from the scaled output
+        through grid-preserving ops, in topological order.
+    :param elementwise_consumers: Names of every other op reading the scaled
+        output (through grid-preserving ops), in topological order.
+    :param topo_index: Position of the norm node in the analysis IR's topological
+        order.
+    """
+
+    norm: str
+    scale_mul: str
+    scale_name: str
+    input_tensor: str
+    num_groups: Optional[int] = None
+    group_size: Optional[int] = None
+    downstream_linears: List[str] = field(default_factory=list)
+    elementwise_consumers: List[str] = field(default_factory=list)
+    topo_index: int = -1
+
+    @property
+    def foldable(self) -> bool:
+        """Whether the scale could be folded exactly into the downstream linears."""
+        return bool(self.downstream_linears) and not self.elementwise_consumers
+
+
+def find_grouped_norms_in_ir(
+    ir_model: onnx_ir.Model,
+    topo_index: Optional[Dict[onnx_ir.Node, int]] = None,
+) -> List[GroupedNorm]:
+    """Return every :class:`GroupedNorm` in an analysis IR, in topological order.
+
+    A fused ``RMSNormalization`` qualifies when it has no gamma input, its input
+    is regrouped by a ``Reshape``/``Flatten`` (possibly behind ``Cast`` ops), and
+    its output reaches a ``Mul`` by a constant through single-consumer
+    grid-preserving ops. Norms with no downstream linears are included: whether
+    they matter is the caller's decision.
+
+    :param ir_model: Analysis IR model from :func:`~.ir_analysis.build_analysis_ir`.
+    :param topo_index: Precomputed node → topological index map; computed here
+        when omitted.
+    :return: ``GroupedNorm`` objects in topological order.
+    """
+    if topo_index is None:
+        topo_index = ir_analysis.topological_index(ir_model)
+
+    result: List[GroupedNorm] = []
+    for node in ir_model.graph:
+        if not ir_analysis.is_rms_norm(node) or _gamma_input(node) is not None:
+            continue
+        input_tensor = _pre_grouping_input(node)
+        scale_mul = _trailing_scale_mul(node)
+        if input_tensor is None or scale_mul is None:
+            continue
+        scale = next(
+            value
+            for value in scale_mul.inputs
+            if value is not None and is_static(value)
+        )
+        linears, elementwise = _scaled_output_consumers(scale_mul.outputs[0])
+        num_groups, group_size = _group_dims(node)
+        result.append(
+            GroupedNorm(
+                norm=ir_analysis.node_name(node),
+                scale_mul=ir_analysis.node_name(scale_mul),
+                scale_name=scale.name or "",
+                input_tensor=input_tensor.name,
+                num_groups=num_groups,
+                group_size=group_size,
+                downstream_linears=ir_analysis.node_names(
+                    ir_analysis.sorted_by_topology(linears, topo_index)
+                ),
+                elementwise_consumers=ir_analysis.node_names(
+                    ir_analysis.sorted_by_topology(elementwise, topo_index)
+                ),
+                topo_index=topo_index[node],
+            )
+        )
+    _logger.debug("Found %d grouped norm(s).", len(result))
+    return result
+
+
+def _pre_grouping_input(norm_node: onnx_ir.Node) -> Optional[onnx_ir.Value]:
+    """Walk back from ``norm_node``'s input past ``Cast`` and grouping ops.
+
+    Returns the activation before it was regrouped, or None when no grouping op
+    sits on the path (then the norm is not grouped) or the input is constant.
+    """
+    value = norm_node.inputs[0] if norm_node.inputs else None
+    grouped = False
+    while value is not None and not is_static(value):
+        producer = value.producer()
+        if producer is None or producer.op_type not in _GROUPING_TYPES | {"Cast"}:
+            break
+        grouped = grouped or producer.op_type in _GROUPING_TYPES
+        value = producer.inputs[0]
+    if not grouped or value is None or is_static(value) or not value.name:
+        return None
+    return value
+
+
+def _trailing_scale_mul(norm_node: onnx_ir.Node) -> Optional[onnx_ir.Node]:
+    """The ``Mul`` by a constant that scales ``norm_node``'s output, if any.
+
+    Followed through single-consumer grid-preserving ops only, so the ``Mul``
+    provably scales the whole normalized tensor and nothing else.
+    """
+    value = norm_node.outputs[0]
+    while True:
+        consumers = _value_consumers(value)
+        if len(consumers) != 1:
+            return None
+        consumer = consumers[0]
+        if consumer.op_type == "Mul":
+            others = [operand for operand in consumer.inputs if operand is not value]
+            if len(others) == 1 and others[0] is not None and is_static(others[0]):
+                return consumer
+            return None
+        if consumer.op_type not in ir_analysis.GRID_PRESERVING_TYPES:
+            return None
+        value = consumer.outputs[0]
+
+
+def _scaled_output_consumers(
+    value: onnx_ir.Value,
+) -> Tuple[List[onnx_ir.Node], List[onnx_ir.Node]]:
+    """Split the readers of ``value`` into weighted linears and everything else.
+
+    Walks through grid-preserving ops like :func:`_find_downstream_linears`, but
+    reports the non-linear readers it stops at instead of dropping them.
+    """
+    linears, elementwise, visited = [], [], set()
+    queue = _value_consumers(value)
+    while queue:
+        consumer = queue.pop()
+        if consumer in visited:
+            continue
+        visited.add(consumer)
+        if ir_analysis.is_weighted_linear(consumer):
+            linears.append(consumer)
+        elif consumer.op_type in ir_analysis.GRID_PRESERVING_TYPES:
+            for output in consumer.outputs:
+                queue.extend(_value_consumers(output))
+        else:
+            elementwise.append(consumer)
+    return linears, elementwise
+
+
+def _group_dims(norm_node: onnx_ir.Node) -> Tuple[Optional[int], Optional[int]]:
+    """``(num_groups, group_size)`` from the normalized input's static shape.
+
+    ``RMSNormalization`` normalizes from ``axis`` (default ``-1``) to the last
+    dim; the dim just before ``axis`` indexes the groups.
+    """
+    shape = norm_node.inputs[0].shape
+    if shape is None:
+        return None, None
+    attribute = norm_node.attributes.get("axis")
+    axis = attribute.as_int() if attribute is not None else -1
+    rank = len(shape)
+    axis = axis + rank if axis < 0 else axis
+    normalized = [shape[i] for i in range(axis, rank)]
+    if axis < 1 or not all(isinstance(dim, int) for dim in normalized):
+        return None, None
+    group_size = 1
+    for dim in normalized:
+        group_size *= dim
+    groups = shape[axis - 1]
+    return (groups if isinstance(groups, int) else None), group_size
+
+
 __all__ = [
     "ActiveNorm",
+    "GroupedNorm",
+    "find_grouped_norms_in_ir",
     "get_active_norm",
     "find_active_norms",
     "find_active_norms_in_ir",

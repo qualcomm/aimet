@@ -40,6 +40,7 @@ from aimet_onnx.llm_topology.norm_detection import ActiveNorm
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
     BlockKind,
+    HyperConnectionBlockTopology,
     LinearGroup,
     LlmTopology,
     MambaBlockTopology,
@@ -182,6 +183,25 @@ class IrMambaBlockTopology(IrBlockTopology):
 
 
 @dataclass
+class IrHyperConnectionBlockTopology(IrBlockTopology):
+    """The gated-residual layers of a hyper-connection decoder layer.
+
+    The grouped ``hc_norm`` nodes are not carried: they exist only as fused
+    supergroups in the analysis IR, not in the faithful graph this resolves
+    against.
+
+    :param attn_mix: Linears reading the attention gated residual's ``hc_norm``.
+    :param mlp_mix: Linears reading the MLP gated residual's ``hc_norm``.
+    :param num_streams: Parallel residual streams, when known.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.HYPER_CONNECTION
+    attn_mix: IrLinearGroup = field(default_factory=IrLinearGroup)
+    mlp_mix: IrLinearGroup = field(default_factory=IrLinearGroup)
+    num_streams: Optional[int] = None
+
+
+@dataclass
 class IrLlmTopology:
     """Topology of an ONNX decoder-stack model: blocks + backbone-level roles + dims.
 
@@ -211,9 +231,13 @@ class IrLlmTopology:
 
     embed_tokens: List[onnx_ir.Node] = field(default_factory=list)
     lm_head: List[onnx_ir.Node] = field(default_factory=list)
-    blocks: List[Union[IrAttentionBlockTopology, IrMambaBlockTopology]] = field(
-        default_factory=list
-    )
+    blocks: List[
+        Union[
+            IrAttentionBlockTopology,
+            IrMambaBlockTopology,
+            IrHyperConnectionBlockTopology,
+        ]
+    ] = field(default_factory=list)
     past_key_input_names: List[str] = field(default_factory=list)
     past_key_output_names: List[str] = field(default_factory=list)
     past_value_input_names: List[str] = field(default_factory=list)
@@ -276,6 +300,14 @@ def resolve_topology(
             resolved_block = IrMambaBlockTopology(
                 mixer=_resolve_group(block.mixer, nodes),
                 mixer_out_proj=_resolve_nodes(block.mixer_out_proj, nodes),
+                residual_input=residual_input,
+                residual_output=residual_output,
+            )
+        elif isinstance(block, HyperConnectionBlockTopology):
+            resolved_block = IrHyperConnectionBlockTopology(
+                attn_mix=_resolve_group(block.attn_mix, nodes),
+                mlp_mix=_resolve_group(block.mlp_mix, nodes),
+                num_streams=block.num_streams,
                 residual_input=residual_input,
                 residual_output=residual_output,
             )
@@ -375,6 +407,7 @@ __all__ = [
     "IrActiveNorm",
     "IrAttentionBlockTopology",
     "IrBlockTopology",
+    "IrHyperConnectionBlockTopology",
     "IrLinearGroup",
     "IrLlmTopology",
     "IrMambaBlockTopology",
