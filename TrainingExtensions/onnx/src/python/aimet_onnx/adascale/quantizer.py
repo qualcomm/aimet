@@ -620,6 +620,8 @@ def add_qlinear_layers(
     def _convert_to_qmodule(module: torch.nn.Module, name: str = ""):
         if isinstance(module, torch.nn.Linear):
             source_quantizer = per_module_quantizers[name]
+            if not source_quantizer.enabled:
+                return module
             enc_shape = (module.weight.shape[0], 1)
             qmodule = QuantizedLinear(
                 module,
@@ -631,6 +633,8 @@ def add_qlinear_layers(
 
         elif isinstance(module, torch.nn.Conv2d):
             source_quantizer = per_module_quantizers[name]
+            if not source_quantizer.enabled:
+                return module
             enc_shape = (module.weight.shape[0], 1, 1, 1)
             qmodule = QuantizedConv2d(
                 module,
