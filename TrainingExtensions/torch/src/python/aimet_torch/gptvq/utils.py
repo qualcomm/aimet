@@ -384,13 +384,12 @@ def get_module_name_to_hessian_tensor(
         name_to_hessian[module_name] = torch.zeros((num_cols, num_cols), device=device)
 
     act_sampler = ActivationSampler(sim.model, gptvq_params.forward_fn, module_names)
-    n_samples = 0
+    n_samples = {name: 0 for name in module_names}
     for current_data in gptvq_params.data_loader:
         module_name_to_input_tensor = act_sampler.sample_activation_tensors(
             current_data
         )
 
-        curr_batch_size = 0
         for name, inp_data in module_name_to_input_tensor.items():
             if len(inp_data.shape) == 2:
                 inp_data = inp_data.unsqueeze(0)
@@ -400,12 +399,12 @@ def get_module_name_to_hessian_tensor(
             update_hessian(
                 quant_module,
                 inp_data,
-                n_samples,
+                n_samples[name],
                 curr_batch_size,
                 name_to_hessian[name],
             )
 
-        n_samples += curr_batch_size
+            n_samples[name] += curr_batch_size
 
     return name_to_hessian
 
