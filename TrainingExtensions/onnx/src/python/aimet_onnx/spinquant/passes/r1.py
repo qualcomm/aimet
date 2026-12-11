@@ -129,6 +129,23 @@ def _rotate_backbone(
     )
     if rotate_embeddings_online:
         _insert_embedding_hadamard_rotation(ir_model, role_map, R1, value_dtypes)
+        # Qwen3-VL deepstack features enter between decoder blocks, bypassing
+        # the input embedding rotation while the visual encoder stays unrotated.
+        for value in ir_model.graph.inputs:
+            name = value.name or ""
+            if name == "deepstack_visual_embeds" or name.startswith(
+                "deepstack_visual_embeds_"
+            ):
+                consumer_nodes = list(value.consumers())
+                if consumer_nodes:
+                    insert_online_hadamard_node(
+                        ir_model,
+                        target_value=value,
+                        consumer_nodes=consumer_nodes,
+                        H=R1,
+                        name_prefix=f"spinquant_{name}_R1",
+                        value_dtypes=value_dtypes,
+                    )
     else:
         for node in role_map.embed_tokens:
             rotate_gather_weight(node, R1)
