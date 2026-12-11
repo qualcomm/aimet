@@ -412,7 +412,9 @@ def run_single_config(
     model_artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n[Step 1] Loading model and dataset from QAI Hub Models...")
-    model, _dataset, input_spec, _ = load_model_data(model_name)
+    model, _dataset, input_spec, _ = load_model_data(
+        model_name, config.get("model_component")
+    )
     dataset_cls = resolve_eval_dataset_cls(model)
     calib_dataset_cls = resolve_calibration_dataset_cls(model)
     print(f"Eval dataset: {dataset_cls.dataset_name()}")

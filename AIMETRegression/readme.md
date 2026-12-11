@@ -171,6 +171,7 @@ The `framework` field at suite level is a shorthand that overrides `_defaults.ya
 | `max_accuracy_drop` | 1.0 | Max acceptable accuracy drop (percentage points) |
 | `apply_prepare_model` | false | Apply AIMET prepare_model before quantsim (Torch) |
 | `apply_bn_fold` | true | Apply batch norm folding (Torch) |
+| `model_component` | null | Component to test when the QAI Hub model is a collection (e.g. `pose_estimator` for `hrnet_pose`) |
 
 ## Usage
 

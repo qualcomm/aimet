@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import sys
 import functools
+import importlib
 from typing import Callable, Dict, List
 
 import torch
@@ -32,6 +33,25 @@ import torch
 _PATCH_APPLIED = False
 _ORIGINAL_FUNCTIONS: Dict[str, Callable] = {}
 _PATCHED_MODULES: List[str] = []
+
+# Modules that define normalize_image_torchvision, newest qai-hub-models first.
+# qai-hub-models 0.67 moved it from qai_hub_models.utils to the corevision template.
+_IMAGE_PROCESSING_MODULES = (
+    "qai_hub_models.models.templates.corevision.image_processing",
+    "qai_hub_models.utils.image_processing",
+)
+
+
+def _import_image_processing():
+    """Import the qai-hub-models module that defines normalize_image_torchvision."""
+    for module_name in _IMAGE_PROCESSING_MODULES:
+        try:
+            return importlib.import_module(module_name)
+        except ModuleNotFoundError:
+            continue
+    raise ModuleNotFoundError(
+        f"normalize_image_torchvision not found in any of {list(_IMAGE_PROCESSING_MODULES)}"
+    )
 
 
 def _make_device_aware_wrapper(original_fn: Callable) -> Callable:
@@ -93,7 +113,7 @@ def apply_device_patch() -> None:
     Apply device-aware patches to QAI Hub preprocessing functions.
 
     This patches normalize_image_torchvision in:
-    1. The source module (qai_hub_models.utils.image_processing)
+    1. The source module (see _IMAGE_PROCESSING_MODULES)
     2. ALL other modules that have already imported this function
 
     This comprehensive approach ensures the patch works regardless of
@@ -105,7 +125,7 @@ def apply_device_patch() -> None:
         return
 
     try:
-        from qai_hub_models.utils import image_processing
+        image_processing = _import_image_processing()
 
         # Check if already patched by another mechanism
         if hasattr(image_processing, "_device_patched"):
@@ -125,11 +145,11 @@ def apply_device_patch() -> None:
         # Patch the source module
         image_processing.normalize_image_torchvision = patched_fn
         image_processing._device_patched = True
-        _PATCHED_MODULES.append("qai_hub_models.utils.image_processing")
+        _PATCHED_MODULES.append(image_processing.__name__)
 
         # Find and patch ALL modules that have imported this function
         # This is critical because some model modules do:
-        #   from qai_hub_models.utils.image_processing import normalize_image_torchvision
+        #   from <image_processing module> import normalize_image_torchvision
         # which creates a separate reference that won't be updated by patching the source
         for module_name, module in list(sys.modules.items()):
             if module is None:
@@ -150,9 +170,9 @@ def apply_device_patch() -> None:
             f"[DevicePatch] Patched normalize_image_torchvision in {len(_PATCHED_MODULES)} modules"
         )
 
-    except ImportError:
-        # qai_hub_models not installed
-        pass
+    except ImportError as e:
+        # Don't fail silently: without the patch, CUDA calibration hits device mismatches
+        print(f"[DevicePatch] WARNING: device patch NOT applied: {e}")
 
 
 def remove_device_patch() -> None:
@@ -167,7 +187,7 @@ def remove_device_patch() -> None:
         return
 
     try:
-        from qai_hub_models.utils import image_processing
+        image_processing = _import_image_processing()
 
         # Restore original function to all patched modules
         if "normalize_image_torchvision" in _ORIGINAL_FUNCTIONS:

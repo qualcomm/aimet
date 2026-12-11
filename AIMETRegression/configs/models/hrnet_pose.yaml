@@ -1,4 +1,7 @@
 model_name: hrnet_pose
+# qai-hub-models 0.68 made hrnet_pose a collection (person_detector + pose_estimator).
+# pose_estimator is the HRNet network previously tested here, with the same evaluator.
+model_component: pose_estimator
 apply_prepare_model: true
 qnn_options: null
 

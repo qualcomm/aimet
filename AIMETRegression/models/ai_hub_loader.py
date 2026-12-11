@@ -27,6 +27,7 @@ import importlib
 from typing import Tuple, Any, Optional, Union, List
 
 from qai_hub_models.datasets import BaseDataset, DatasetSplit, instantiate_dataset
+from qai_hub_models.utils.base_collection_model import WorkbenchModelCollection
 from qai_hub_models.utils.base_model import BaseModel
 from qai_hub_models.utils.asset_loaders import always_answer_prompts
 
@@ -87,10 +88,39 @@ def _pick_model_cls(module) -> type:
             pass
 
     # No suitable class found
+    hint = "Ensure the model module exports a class inheriting from BaseModel."
+    if _is_collection_cls(getattr(module, "Model", None)):
+        hint = "It is a model collection: set 'model_component' in the model config."
     raise RuntimeError(
-        f"No BaseModel subclass found in module {module.__name__}. "
-        f"Ensure the model module exports a class inheriting from BaseModel."
+        f"No BaseModel subclass found in module {module.__name__}. {hint}"
     )
+
+
+def _is_collection_cls(obj) -> bool:
+    return isinstance(obj, type) and issubclass(obj, WorkbenchModelCollection)
+
+
+def _load_collection_component(module, component_name: str) -> BaseModel:
+    """
+    Load one component of a QAI Hub model collection with pretrained weights.
+
+    Some QAI Hub models are pipelines of several networks (e.g. since v0.68,
+    hrnet_pose = person_detector + pose_estimator). AIMET regression quantizes
+    a single network, selected by name.
+    """
+    collection_cls = getattr(module, "Model", None)
+    if not _is_collection_cls(collection_cls):
+        raise RuntimeError(
+            f"'model_component' is set, but {module.__name__}.Model is not a model collection."
+        )
+
+    collection = collection_cls.from_pretrained()
+    if component_name not in collection.components:
+        raise RuntimeError(
+            f"Component '{component_name}' not found in {module.__name__}. "
+            f"Available: {list(collection.components)}"
+        )
+    return collection.components[component_name]
 
 
 def resolve_eval_dataset_cls(model: BaseModel) -> type[BaseDataset]:
@@ -130,7 +160,9 @@ def resolve_calibration_dataset_cls(model: BaseModel) -> type[BaseDataset]:
 # ==================== Main API ====================
 
 
-def load_model_data(model_name: str) -> Tuple[BaseModel, Any, dict, Any]:
+def load_model_data(
+    model_name: str, model_component: Optional[str] = None
+) -> Tuple[BaseModel, Any, dict, Any]:
     """
     Load a model from QAI Hub Models with its associated dataset and specifications.
 
@@ -145,6 +177,8 @@ def load_model_data(model_name: str) -> Tuple[BaseModel, Any, dict, Any]:
     Args:
         model_name: Name of the model in qai_hub_models
                    (e.g., "resnet50", "mobilenet_v2", "yolov5s")
+        model_component: For model collections, name of the component to load
+                   (e.g., "pose_estimator" for hrnet_pose)
 
     Returns:
         Tuple containing:
@@ -183,12 +217,12 @@ def load_model_data(model_name: str) -> Tuple[BaseModel, Any, dict, Any]:
                 f"Available models can be found at: https://github.com/qualcomm/ai-hub-models"
             ) from e
 
-        # ============ Step 2: Find Model Class ============
-        model_cls = _pick_model_cls(module)
-
-        # ============ Step 3: Instantiate Model ============
+        # ============ Step 2-3: Find and Instantiate Model ============
         # Load with pretrained weights (standard for evaluation)
-        model: BaseModel = model_cls.from_pretrained()
+        if model_component is not None:
+            model = _load_collection_component(module, model_component)
+        else:
+            model = _pick_model_cls(module).from_pretrained()
 
         # ============ Step 4: Resolve Dataset ============
         dataset_cls = resolve_eval_dataset_cls(model)
