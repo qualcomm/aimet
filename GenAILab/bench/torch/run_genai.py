@@ -4,6 +4,7 @@
 """GenAI experiment runner (torch)"""
 
 import contextlib
+from typing import TYPE_CHECKING, TypeAlias
 import uuid
 import torch
 import gc
@@ -11,10 +12,11 @@ import os
 import yaml
 from pathlib import Path
 
-from aimet_torch.v2.nn import QuantizationMixin, compute_param_encodings
-from aimet_torch.v2.utils import remove_all_quantizers
+import aimet_torch
+from aimet_torch.nn import QuantizationMixin, compute_param_encodings
+from aimet_torch.utils import remove_all_quantizers
 
-from GenAILab.qai_hub_lm.models.base import LLM, VLM
+from GenAILab.qai_hub_lm.models.base import VLM
 from GenAILab.qai_hub_lm.models.utils.layer_cache import build_layer_cache_descriptors
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser
 from GenAILab.bench.profiler import (
@@ -36,6 +38,11 @@ from GenAILab.bench import datasets, metrics  # noqa: F401 — triggers registra
 from GenAILab.qai_hub_lm.backends import torch as models  # noqa: F401 — triggers registration
 from GenAILab.bench.torch import quant_recipes  # noqa: F401 — triggers registration
 from GenAILab.qai_hub_lm.backends.torch.generator_utils import generator_factory
+
+if TYPE_CHECKING:
+    from GenAILab.qai_hub_lm.models.base import SimCollection as _SimCollection
+
+    SimCollection: TypeAlias = _SimCollection[aimet_torch.QuantizationSimModel]
 
 
 def run_experiment(
@@ -103,7 +110,7 @@ def run_experiment(
     # Pass model_id so a QAT-aware instantiate_quantsim (e.g. Gemma4_Torch) can
     # locate the packed checkpoint's scales. Other backends absorb it via **kwargs.
     with log_wall_clock("Created quantsim", model_id):
-        sim_collection = model_cls.instantiate_quantsim(
+        sim_collection: SimCollection = model_cls.instantiate_quantsim(
             model,
             context_length,
             sequence_length,
@@ -113,6 +120,7 @@ def run_experiment(
             model_id=model_id,
             **model_kwargs,
         )
+
     tokenizer = model_cls.instantiate_tokenizer(model_id)
     generator = generator_factory(
         sim_collection,
@@ -121,7 +129,7 @@ def run_experiment(
         sequence_length,
         context_length,
         visual_output_names=model_cls.get_visual_output_names()
-        if sim_collection.has("visual")
+        if issubclass(model_cls, VLM) and sim_collection.has("visual")
         else None,
         image_size=image_size,
         audio_frames=audio_frames,

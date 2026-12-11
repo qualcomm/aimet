@@ -5,6 +5,7 @@
 
 import types
 from abc import abstractmethod, ABC
+from typing import TYPE_CHECKING, Generic, TypeVar
 import torch
 from transformers import (
     PreTrainedTokenizerBase,
@@ -27,7 +28,18 @@ from .utils.layer_cache import (
 )
 
 
-class SimCollection:
+if TYPE_CHECKING:
+    import aimet_torch
+    import aimet_onnx
+
+QuantizationSimModel = TypeVar(
+    "QuantizationSimModel",
+    "aimet_torch.QuantizationSimModel",
+    "aimet_onnx.QuantizationSimModel",
+)
+
+
+class SimCollection(Generic[QuantizationSimModel]):
     """Holds the QuantSim models for the components of an LLM.
 
     Each modality component is an optional field, ``None`` when absent -- the
@@ -40,14 +52,14 @@ class SimCollection:
 
     def __init__(
         self,
-        backbone: "QuantizationSimModel",
+        backbone: QuantizationSimModel,
         *,
-        visual: "QuantizationSimModel" = None,
-        audio: "QuantizationSimModel" = None,
-        embedding: torch.nn.Module = None,
-        config: PretrainedConfig = None,
-        position_id_processor: types.FunctionType = None,
-        extras: dict[str, torch.nn.Module] = None,
+        visual: QuantizationSimModel | None = None,
+        audio: QuantizationSimModel | None = None,
+        embedding: torch.nn.Module | None = None,
+        config: PretrainedConfig | None = None,
+        position_id_processor: types.FunctionType | None = None,
+        extras: dict[str, torch.nn.Module] | None = None,
     ):
         self.backbone = backbone
         self.visual = visual
@@ -57,7 +69,7 @@ class SimCollection:
         self.position_id_processor = position_id_processor
         self.extras = extras or {}
 
-    def component(self, name: str) -> "QuantizationSimModel":
+    def component(self, name: str) -> QuantizationSimModel:
         """The sim for a modality component, or ``None`` if this model lacks it."""
         spec(name)  # raises KeyError for an unknown component
         return getattr(self, name)
@@ -87,7 +99,7 @@ class SimCollection:
         return self.has(VISUAL.name)
 
 
-class LLM(ABC):
+class LLM(ABC, Generic[QuantizationSimModel]):
     #: The adaptations this class was built with, kwargs included, as
     #: ``[[name, sorted kwargs], ...]``; set by ``YAMLConfigParser.get_model_class``.
     adaptation_identity: list = []
@@ -134,7 +146,9 @@ class LLM(ABC):
 
     @classmethod
     @abstractmethod
-    def instantiate_quantsim(cls, model, *args, **kwargs) -> SimCollection:
+    def instantiate_quantsim(
+        cls, model, *args, **kwargs
+    ) -> SimCollection[QuantizationSimModel]:
         """Instantiate QuantSim models for components from a raw float model.
 
         A model whose checkpoint is a packed QAT variant may override this to

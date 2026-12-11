@@ -4,12 +4,14 @@
 """GenAI experiment runner (onnx)"""
 
 import contextlib
+from typing import TYPE_CHECKING, TypeAlias
 import warnings
 import torch
 import gc
 import os
 from pathlib import Path
 
+import aimet_onnx
 import aimet_onnx.quantsim
 from aimet_onnx.quantsim import load_encodings_to_sim
 from aimet_onnx.llm_topology import analyze_llm_topology
@@ -43,6 +45,11 @@ from GenAILab.bench.onnx import analysis_passes  # noqa: F401 — triggers regis
 from GenAILab.qai_hub_lm.backends.onnx.generator_utils import generator_factory
 from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import quantize_embedding_weights
 from GenAILab.qai_hub_lm.transforms.exportable_moe import expert_predicates_on_cpu
+
+if TYPE_CHECKING:
+    from GenAILab.qai_hub_lm.models.base import SimCollection as _SimCollection
+
+    SimCollection: TypeAlias = _SimCollection[aimet_onnx.QuantizationSimModel]
 
 # Build every sim's ORT sessions to hold less GPU memory: LLM weights and activations
 # are large, and ORT's default arena and memory-pattern settings over-allocate them.
@@ -278,7 +285,7 @@ def run_experiment(
     # Includes configure_llm. A sim builds its ORT session on first use, so the session
     # build is counted here only if creating the sims uses it.
     with log_wall_clock("Created quantsim", model_id):
-        sim_collection = model_cls.instantiate_quantsim(
+        sim_collection: SimCollection = model_cls.instantiate_quantsim(
             entry,
             topology=topology,
             precision=precision,
@@ -286,6 +293,7 @@ def run_experiment(
             audio_frames=audio_frames,
             **model_kwargs,
         )
+
     tokenizer = model_cls.instantiate_tokenizer(model_id)
     generator = generator_factory(
         sim_collection,
@@ -296,7 +304,7 @@ def run_experiment(
         # Keyed off the live sim rather than `issubclass(model_cls, VLM)`: an
         # audio-only model is also a VLM subclass but has no visual hooks.
         visual_output_names=model_cls.get_visual_output_names()
-        if sim_collection.has("visual")
+        if issubclass(model_cls, VLM) and sim_collection.has("visual")
         else None,
         image_size=image_size,
         audio_frames=audio_frames,

@@ -47,7 +47,7 @@ from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
 
 
 @YAMLConfigParser.register_default_llm
-class LLM_ONNX(LLM):
+class LLM_ONNX(LLM[QuantizationSimModel]):
     """Generic LLM for AIMET-ONNX quantization."""
 
     @classmethod

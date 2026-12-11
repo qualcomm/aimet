@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from .export import get_test_artifacts_path
 from GenAILab.bench.precision import PrecisionConfig
-from GenAILab.qai_hub_lm.models.base import VLM
+from GenAILab.qai_hub_lm.models.base import LLM
 from GenAILab.qai_hub_lm.models.components import model_components
 from GenAILab.qai_hub_lm.schema.components import (
     MODALITY_COMPONENTS,
@@ -119,7 +119,7 @@ class ResolvedAnalysis:
 class ModelConfig:
     """Parsed model section."""
 
-    model_cls: type
+    model_cls: type[LLM]
     model_id: str
     model_type: str
     context_length: int

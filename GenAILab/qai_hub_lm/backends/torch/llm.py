@@ -38,7 +38,7 @@ from GenAILab.qai_hub_lm.backends.torch.quantsim_utils import (
 
 
 @YAMLConfigParser.register_default_llm
-class LLM_Torch(LLM):
+class LLM_Torch(LLM[QuantizationSimModel]):
     """Generic LLM for AIMET-Torch quantization."""
 
     @classmethod
