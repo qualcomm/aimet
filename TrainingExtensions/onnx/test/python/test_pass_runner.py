@@ -25,7 +25,11 @@ from aimet_onnx.experimental.pass_runner.passes import (
     SeqMSE,
     SpinQuant,
 )
-from aimet_onnx.experimental.pass_runner.runner import run_passes, validate_passes
+from aimet_onnx.experimental.pass_runner.runner import (
+    _map_data_fields,
+    run_passes,
+    validate_passes,
+)
 from aimet_onnx.llm_topology import analyze_llm_topology
 
 from .models.style_decoders import (
@@ -36,6 +40,7 @@ from .models.style_decoders import (
     LlamaStyleDecoder,
     STRUCTURAL_MODEL_TYPE,
 )
+from .models.transformer_blocks import sha_gqa_decoder
 
 RUNNER = "aimet_onnx.experimental.pass_runner.runner"
 
@@ -90,10 +95,14 @@ class TestPassValidation:
         with pytest.raises(ValueError, match="kv_cache_type.*not a defined qtype"):
             ConfigureLLM(kv_cache_type="invalid")
 
-    @pytest.mark.parametrize("pass_type", [SeqMSE, AdaScale])
-    @pytest.mark.parametrize("inputs", [iter(_INPUTS), np.ones((1, 2))])
-    def test_optimization_pass_requires_collection(self, pass_type, inputs):
-        with pytest.raises(TypeError, match="must be Collection"):
+    @pytest.mark.parametrize("pass_type", [SeqMSE, AdaScale, ComputeEncodings])
+    def test_data_pass_accepts_iterable(self, pass_type):
+        assert pass_type(inputs=iter(_INPUTS)).inputs is not None
+
+    @pytest.mark.parametrize("pass_type", [SeqMSE, AdaScale, ComputeEncodings])
+    @pytest.mark.parametrize("inputs", [42, np.ones((1, 2))])
+    def test_data_pass_rejects_non_iterable(self, pass_type, inputs):
+        with pytest.raises(TypeError, match="must be Iterable"):
             pass_type(inputs=inputs)
 
     def test_optimization_pass_validation_does_not_access_inputs(self):
@@ -120,16 +129,6 @@ class TestPassValidation:
         with pytest.raises(ValueError, match="invalid"):
             QuantSimInit(quant_scheme="invalid")
 
-    def test_compute_encodings_accepts_iterable(self):
-        pass_def = ComputeEncodings(inputs=iter(_INPUTS))
-
-        assert pass_def.inputs is not None
-
-    @pytest.mark.parametrize("inputs", [42, np.ones((1, 2))])
-    def test_compute_encodings_rejects_non_iterable(self, inputs):
-        with pytest.raises(TypeError, match="must be Iterable"):
-            ComputeEncodings(inputs=inputs)
-
     def test_export_qdq_rejects_invalid_activation_signedness(self):
         with pytest.raises(ValueError, match="force_activation_as"):
             ExportQDQ(force_activation_as="invalid")
@@ -139,10 +138,10 @@ class TestPassApplication:
     def test_spinquant_forwards_rotation_flags(self):
         pass_def = SpinQuant(enable_r2=True)
         model = mock.sentinel.model
-        topology = mock.sentinel.topology
+        topology = mock.Mock(past_value_input_names=[], past_key_input_names=[])
 
         with mock.patch("aimet_onnx.spinquant.apply_spinquant") as apply_spinquant:
-            result = pass_def.apply(model, topology)
+            result, _ = pass_def.apply(model, topology)
 
         assert result is model
         apply_spinquant.assert_called_once_with(
@@ -159,9 +158,10 @@ class TestPassApplication:
         topology = mock.sentinel.topology
 
         with mock.patch("aimet_onnx.llm_configurator.configure_llm") as configure_llm:
-            result = pass_def.apply(sim, topology)
+            result, input_map = pass_def.apply(sim, topology)
 
         assert result is sim
+        assert input_map is None
         configure_llm.assert_called_once_with(
             sim,
             topology=topology,
@@ -181,9 +181,10 @@ class TestPassApplication:
         with mock.patch(
             "aimet_onnx.sequential_mse.seq_mse.apply_seq_mse"
         ) as apply_seq_mse:
-            result = pass_def.apply(sim)
+            result, input_map = pass_def.apply(sim)
 
         assert result is sim
+        assert input_map is None
         apply_seq_mse.assert_called_once_with(
             sim,
             inputs=_INPUTS,
@@ -199,9 +200,10 @@ class TestPassApplication:
         with mock.patch(
             "aimet_onnx.adascale.adascale_optimizer.apply_adascale"
         ) as apply_adascale:
-            result = pass_def.apply(sim, topology)
+            result, input_map = pass_def.apply(sim, topology)
 
         assert result is sim
+        assert input_map is None
         apply_adascale.assert_called_once_with(
             sim=sim,
             inputs=_INPUTS,
@@ -283,6 +285,12 @@ class TestRunPasses:
         logger.exception.assert_called_once_with(
             "Pass %d/%d (%s) failed", 1, 1, "_Failing"
         )
+
+    def test_data_fields_are_untouched_without_input_maps(self):
+        pass_def = AdaScale(inputs=_INPUTS)
+
+        # Keeps re-iterable inputs re-iterable instead of wrapping in a generator
+        assert _map_data_fields(pass_def, []) is pass_def
 
 
 def _float_initializers(model: onnx.ModelProto) -> dict[str, np.ndarray]:
@@ -405,3 +413,126 @@ class TestRunPassesIntegration:
         sim = run_passes(decoder_path, [QuantSimInit(), ComputeEncodings(_TOKEN_IDS)])
 
         assert isinstance(sim, QuantizationSimModel)
+
+
+@pytest.fixture(scope="module", name="kv_decoder")
+def exported_kv_decoder(tmp_path_factory):
+    """``(path, topology)`` of a decoder with ``past_key_<i>_in`` / ``past_value_<i>_in`` inputs."""
+    torch.manual_seed(0)
+    model = sha_gqa_decoder()
+    path = tmp_path_factory.mktemp("kv_decoder") / "decoder.onnx"
+    onnx.save(model, str(path))
+    return str(path), analyze_llm_topology(model, "llama")
+
+
+def _kv_sample(path: str, filled: bool) -> dict[str, np.ndarray]:
+    """A sample for the decoder, with random KV cache or all-zero KV cache, which counts as
+    empty. The export's past length is static, so the cache can't be zero-size."""
+    rng = np.random.default_rng(0)
+    sample = {}
+    for value in onnx.load(path).graph.input:
+        shape = [dim.dim_value for dim in value.type.tensor_type.shape.dim]
+        if value.name == "input_ids":
+            sample[value.name] = rng.integers(0, 16, shape).astype(np.int64)
+        elif value.name.startswith("past_") and not filled:
+            sample[value.name] = np.zeros(shape, dtype=np.float32)
+        else:
+            sample[value.name] = rng.standard_normal(shape).astype(np.float32)
+    return sample
+
+
+class TestRunPassesKVCache:
+    """SpinQuant R2/R3 rotate the KV cache, so later data passes reject KV cache filled by the
+    original model."""
+
+    @pytest.mark.parametrize(
+        "pass_builder",
+        [
+            pytest.param(
+                lambda inputs: [ComputeEncodings(inputs)], id="compute_encodings"
+            ),
+            pytest.param(
+                lambda inputs: [
+                    AdaScale(inputs, num_iterations=1),
+                    ComputeEncodings(inputs),
+                ],
+                id="adascale",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("filled", [True, False], ids=["filled_kv", "empty_kv"])
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            pytest.param({}, id="r1"),
+            pytest.param({"enable_r2": True}, id="r1_r2"),
+            pytest.param({"enable_r1": False, "enable_r3": True}, id="r3"),
+        ],
+    )
+    def test_raises_if_rotated_kv_cache_is_filled(
+        self, kv_decoder, flags, filled, pass_builder
+    ):
+        path, topology = kv_decoder
+        passes = [
+            SpinQuant(**flags),
+            QuantSimInit(),
+            *pass_builder([_kv_sample(path, filled)]),
+        ]
+
+        if filled and (flags.get("enable_r2") or flags.get("enable_r3")):
+            with pytest.raises(
+                ValueError, match=r"'past_(key|value)_\d_in' must be empty"
+            ):
+                run_passes(path, passes, topology)
+        else:
+            assert isinstance(run_passes(path, passes, topology), QuantizationSimModel)
+
+
+class TestSpinQuantInputMap:
+    """SpinQuant returns an input map only if it rotates the KV cache. The map rejects samples
+    whose rotated KV cache is filled, since that data came from the unrotated model."""
+
+    def test_returns_no_input_map_without_kv_rotation(self, kv_decoder):
+        path, topology = kv_decoder
+        _, input_map = SpinQuant(enable_r1=True).apply(onnx.load(path), topology)
+
+        assert input_map is None
+
+    @pytest.mark.parametrize(
+        "flags, rotated, unrotated",
+        [
+            pytest.param({"enable_r2": True}, "past_value", "past_key", id="r2"),
+            pytest.param(
+                {"enable_r1": False, "enable_r3": True},
+                "past_key",
+                "past_value",
+                id="r3",
+            ),
+        ],
+    )
+    def test_input_map_rejects_only_filled_rotated_kv(
+        self, kv_decoder, flags, rotated, unrotated
+    ):
+        path, topology = kv_decoder
+        _, input_map = SpinQuant(**flags).apply(onnx.load(path), topology)
+        empty = _kv_sample(path, filled=False)
+        filled = _kv_sample(path, filled=True)
+
+        # All-zero and zero-size KV cache count as empty, so the sample passes through as is.
+        assert input_map(empty) is empty
+        zero_size = {
+            name: np.zeros(0, np.float32) if name.startswith("past_") else value
+            for name, value in filled.items()
+        }
+        assert input_map(zero_size) is zero_size
+
+        # Filled KV cache the rotation doesn't touch is still valid.
+        unrotated_filled = {
+            **empty,
+            **{name: v for name, v in filled.items() if name.startswith(unrotated)},
+        }
+        assert input_map(unrotated_filled) is unrotated_filled
+
+        rotated_filled = {**empty, f"{rotated}_1_in": filled[f"{rotated}_1_in"]}
+        with pytest.raises(ValueError, match=f"'{rotated}_1_in' must be empty"):
+            input_map(rotated_filled)

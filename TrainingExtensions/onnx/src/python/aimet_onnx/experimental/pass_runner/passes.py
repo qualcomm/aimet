@@ -6,7 +6,7 @@
 # pylint: disable=arguments-differ, arguments-renamed
 
 import abc
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Optional
 
@@ -16,6 +16,8 @@ import onnx
 from aimet_onnx import QSpec, QuantizationSimModel, int8, qtype
 from aimet_onnx.quantsim import QuantScheme
 from aimet_onnx.llm_topology import LlmTopology
+
+InputMap = Callable[[Mapping[str, np.ndarray]], Mapping[str, np.ndarray]]
 
 
 def _validate_bool(name: str, value: object) -> None:
@@ -75,6 +77,8 @@ class Pass(abc.ABC):
     input_type: ClassVar[type]
     output_type: ClassVar[type]
     requires_topology: ClassVar[bool] = False
+    # Fields holding input samples, which the runner maps through earlier passes' input maps.
+    data_fields: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self) -> None:
         """Validate pass arguments immediately after construction."""
@@ -84,8 +88,15 @@ class Pass(abc.ABC):
         """Validate pass arguments."""
 
     @abc.abstractmethod
-    def apply(self, target: Any, *args: Any, **kwargs: Any) -> Any:
-        """Apply this pass to its target and return the resulting target."""
+    def apply(
+        self, target: Any, *args: Any, **kwargs: Any
+    ) -> tuple[Any, Optional[InputMap]]:
+        """Apply this pass to its target.
+
+        Returns:
+            The resulting target, and a function mapping each input sample for the old model to
+            one for the new model, or None if this pass doesn't change them.
+        """
         raise NotImplementedError
 
 
@@ -97,7 +108,9 @@ class ModelPass(Pass):
     output_type: ClassVar[type] = onnx.ModelProto
 
     @abc.abstractmethod
-    def apply(self, model: onnx.ModelProto, *args, **kwargs) -> onnx.ModelProto:
+    def apply(
+        self, model: onnx.ModelProto, *args, **kwargs
+    ) -> tuple[onnx.ModelProto, Optional[InputMap]]:
         pass
 
 
@@ -109,7 +122,9 @@ class SimPass(Pass):
     output_type: ClassVar[type] = QuantizationSimModel
 
     @abc.abstractmethod
-    def apply(self, sim: QuantizationSimModel, *args, **kwargs) -> QuantizationSimModel:
+    def apply(
+        self, sim: QuantizationSimModel, *args, **kwargs
+    ) -> tuple[QuantizationSimModel, Optional[InputMap]]:
         pass
 
 
@@ -137,7 +152,9 @@ class SpinQuant(ModelPass):
         if not any((self.enable_r1, self.enable_r2, self.enable_r3)):
             raise ValueError("SpinQuant requires at least one enabled rotation")
 
-    def apply(self, model: onnx.ModelProto, topology: LlmTopology) -> onnx.ModelProto:
+    def apply(
+        self, model: onnx.ModelProto, topology: LlmTopology
+    ) -> tuple[onnx.ModelProto, Optional[InputMap]]:
         from aimet_onnx.spinquant import apply_spinquant
 
         apply_spinquant(
@@ -147,7 +164,27 @@ class SpinQuant(ModelPass):
             enable_r3=self.enable_r3,
             topology=topology,
         )
-        return model
+
+        # R2/R3 rotate the KV cache, so KV data from the unrotated model is invalid.
+        rotated = set()
+        if self.enable_r2:
+            rotated.update(topology.past_value_input_names)
+        if self.enable_r3:
+            rotated.update(topology.past_key_input_names)
+        if not rotated:
+            return model, None
+
+        def require_empty_kv(sample):
+            for name in rotated:
+                # Zero-size and all-zero data count as empty.
+                if name in sample and np.any(sample[name]):
+                    raise ValueError(
+                        f"Input '{name}' must be empty because SpinQuant R2/R3 rotated the KV "
+                        "cache, so data from the unrotated model is invalid for it"
+                    )
+            return sample
+
+        return model, require_empty_kv
 
 
 @dataclass(frozen=True)
@@ -184,7 +221,7 @@ class ConfigureLLM(SimPass):
 
     def apply(
         self, sim: QuantizationSimModel, topology: LlmTopology
-    ) -> QuantizationSimModel:
+    ) -> tuple[QuantizationSimModel, None]:
         from aimet_onnx.llm_configurator import configure_llm
 
         configure_llm(
@@ -194,7 +231,7 @@ class ConfigureLLM(SimPass):
             backbone_weight_type=self.backbone_weight_type,
             lm_head_weight_type=self.lm_head_weight_type,
         )
-        return sim
+        return sim, None
 
 
 @dataclass(frozen=True)
@@ -206,12 +243,14 @@ class SeqMSE(SimPass):
         inputs: Representative inputs to use during optimization.
     """
 
-    inputs: Collection[Mapping[str, np.ndarray]]
+    data_fields: ClassVar[tuple[str, ...]] = ("inputs",)
+
+    inputs: Iterable[Mapping[str, np.ndarray]]
     num_candidates: int = 20
     nodes_to_exclude: list[str] | None = None
 
     def validate(self) -> None:
-        _validate_inputs("inputs", self.inputs, Collection)
+        _validate_inputs("inputs", self.inputs, Iterable)
         _validate_positive_int("num_candidates", self.num_candidates)
         if self.nodes_to_exclude is not None:
             if not isinstance(self.nodes_to_exclude, list) or not all(
@@ -219,7 +258,7 @@ class SeqMSE(SimPass):
             ):
                 raise TypeError("nodes_to_exclude must be a list of strings or None")
 
-    def apply(self, sim: QuantizationSimModel) -> QuantizationSimModel:
+    def apply(self, sim: QuantizationSimModel) -> tuple[QuantizationSimModel, None]:
         from aimet_onnx.sequential_mse.seq_mse import apply_seq_mse
 
         apply_seq_mse(
@@ -228,7 +267,7 @@ class SeqMSE(SimPass):
             num_candidates=self.num_candidates,
             nodes_to_exclude=self.nodes_to_exclude,
         )
-        return sim
+        return sim, None
 
 
 @dataclass(frozen=True)
@@ -242,15 +281,18 @@ class AdaScale(SimPass):
     """
 
     requires_topology: ClassVar[bool] = True
+    data_fields: ClassVar[tuple[str, ...]] = ("inputs",)
 
-    inputs: Collection[Mapping[str, np.ndarray]]
+    inputs: Iterable[Mapping[str, np.ndarray]]
     num_iterations: int = 1500
 
     def validate(self) -> None:
-        _validate_inputs("inputs", self.inputs, Collection)
+        _validate_inputs("inputs", self.inputs, Iterable)
         _validate_positive_int("num_iterations", self.num_iterations)
 
-    def apply(self, sim, topology):
+    def apply(
+        self, sim: QuantizationSimModel, topology: LlmTopology
+    ) -> tuple[QuantizationSimModel, None]:
         from aimet_onnx.adascale.adascale_optimizer import (
             AdaScaleModelConfig,
             apply_adascale,
@@ -260,14 +302,19 @@ class AdaScale(SimPass):
         # model_type attr is never accessed and can be left empty
         config = AdaScaleModelConfig("")
 
+        # apply_adascale indexes and re-iterates its inputs, so it needs a Sequence.
+        inputs = self.inputs
+        if not isinstance(inputs, Sequence):
+            inputs = list(inputs)
+
         apply_adascale(
             sim=sim,
-            inputs=self.inputs,
+            inputs=inputs,
             adascale_model_config=config,
             num_iterations=self.num_iterations,
             topology=topology,
         )
-        return sim
+        return sim, None
 
 
 @dataclass(frozen=True)
@@ -298,8 +345,8 @@ class QuantSimInit(Pass):
                 f"got {type(self.quant_scheme).__name__}"
             )
 
-    def apply(self, model: onnx.ModelProto) -> QuantizationSimModel:
-        return QuantizationSimModel(
+    def apply(self, model: onnx.ModelProto) -> tuple[QuantizationSimModel, None]:
+        sim = QuantizationSimModel(
             model,
             param_type=self.param_type,
             activation_type=self.activation_type,
@@ -310,20 +357,23 @@ class QuantSimInit(Pass):
             path=self.path,
             session_options_kwargs=self.session_options_kwargs,
         )
+        return sim, None
 
 
 @dataclass(frozen=True)
 class ComputeEncodings(SimPass):
     """Calibrate the sim's quantizers with ``compute_encodings``."""
 
+    data_fields: ClassVar[tuple[str, ...]] = ("inputs",)
+
     inputs: Iterable[Mapping[str, np.ndarray]]
 
     def validate(self) -> None:
         _validate_inputs("inputs", self.inputs, Iterable)
 
-    def apply(self, sim: QuantizationSimModel) -> QuantizationSimModel:
+    def apply(self, sim: QuantizationSimModel) -> tuple[QuantizationSimModel, None]:
         sim.compute_encodings(self.inputs)
-        return sim
+        return sim, None
 
 
 @dataclass(frozen=True)
@@ -346,9 +396,10 @@ class ExportQDQ(Pass):
                 f"got {self.force_activation_as!r}"
             )
 
-    def apply(self, sim: QuantizationSimModel) -> onnx.ModelProto:
-        return sim.to_onnx_qdq(
+    def apply(self, sim: QuantizationSimModel) -> tuple[onnx.ModelProto, None]:
+        model = sim.to_onnx_qdq(
             export_int32_bias=self.export_int32_bias,
             prequantize_constants=self.prequantize_constants,
             force_activation_as=self.force_activation_as,
         )
+        return model, None

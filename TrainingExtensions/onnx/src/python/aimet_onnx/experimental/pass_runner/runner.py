@@ -1,15 +1,18 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import dataclasses
 import os
-from typing import Optional, List, Sequence, Any, Union
+from typing import Optional, List, Sequence, Any, TypeVar, Union
 import onnx
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.llm_topology import LlmTopology
 
-from .passes import Pass, ComputeEncodings, ExportQDQ
+from .passes import InputMap, Pass, ComputeEncodings, ExportQDQ
 
 _logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.PassRunner)
+
+_PassT = TypeVar("_PassT", bound=Pass)
 
 
 def run_passes(
@@ -43,20 +46,47 @@ def run_passes(
     total = len(passes)
 
     target = onnx.load(model)
+    input_maps = []
     for index, current_pass in enumerate(passes, start=1):
         pass_name = type(current_pass).__name__
         _logger.info("Running pass %d/%d: %s", index, total, pass_name)
         try:
+            if input_maps:
+                current_pass = _map_data_fields(current_pass, input_maps)
             if current_pass.requires_topology:
-                target = current_pass.apply(target, topology)
+                target, input_map = current_pass.apply(target, topology)
             else:
-                target = current_pass.apply(target)
+                target, input_map = current_pass.apply(target)
         except Exception:
             _logger.exception("Pass %d/%d (%s) failed", index, total, pass_name)
             raise
+        if input_map is not None:
+            input_maps.append(input_map)
 
     _logger.info("Workflow completed: %d passes ran", total)
     return target
+
+
+def _map_inputs(inputs, input_maps):
+    """Lazily map each sample through ``input_maps`` in order."""
+    for sample in inputs:
+        for input_map in input_maps:
+            sample = input_map(sample)
+        yield sample
+
+
+def _map_data_fields(current_pass: _PassT, input_maps: Sequence[InputMap]) -> _PassT:
+    """Copy ``current_pass`` with its data fields lazily mapped through ``input_maps``."""
+    if not input_maps:
+        return current_pass
+
+    return dataclasses.replace(
+        current_pass,
+        **{
+            field: _map_inputs(getattr(current_pass, field), input_maps)
+            for field in current_pass.data_fields
+        },
+    )
 
 
 def validate_passes(passes: Sequence[Pass]):
