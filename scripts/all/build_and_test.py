@@ -319,7 +319,11 @@ class WheelBuildTask(Task):
         # Create constraints file (same approach as CI Dockerfile)
         constraints = [f"torch=={self.ver_torch or '2.10.*'}"]
         if self.enable_onnx:
-            constraints.append(f"onnxruntime=={self.ver_onnxruntime or '1.19.*'}")
+            ort_requirement = _onnxruntime_requirement(
+                self.enable_cuda, self.ver_onnxruntime
+            )
+            if "==" in ort_requirement:
+                constraints.append(ort_requirement)
         constraints_file.write_text("\n".join(constraints) + "\n")
         logger.info(f"Created constraints file: {constraints_file}")
 
@@ -401,13 +405,17 @@ class WheelBuildTask(Task):
                     f"dev deps install failed with exit code {e.returncode}",
                 )
 
-        # CMake's configure step imports onnx/onnxruntime/pybind11 directly
-        # (set_onnx_version, set_onnxruntime_variables, add_library_pybind11)
-        # to read their version/include paths; the dev/test extras above
-        # don't carry these, so install them explicitly before `python -m build`.
+        # CMake's configure step imports onnx/pybind11 directly
+        # (set_onnx_version, add_library_pybind11) to read their version/include
+        # paths; the dev/test extras above don't carry these, so install them
+        # explicitly before `python -m build`. The build itself doesn't need
+        # ONNX Runtime (its headers are vendored), but aimet-onnx doesn't depend
+        # on it either, so install one here for the dev venv to import aimet_onnx.
         if self.enable_onnx:
             build_time_deps = ["onnx", "build", "pybind11"]
-            build_time_deps.append(f"onnxruntime=={self.ver_onnxruntime or '1.19.*'}")
+            build_time_deps.append(
+                _onnxruntime_requirement(self.enable_cuda, self.ver_onnxruntime)
+            )
             install_cmd = ["uv", "pip", "install", *build_time_deps]
             logger.info(f"Running: {' '.join(install_cmd)}")
             try:
@@ -905,6 +913,26 @@ class WheelRetagTask(Task):
         return TaskResult(TaskStatus.SUCCESS)
 
 
+def _onnxruntime_requirement(enable_cuda: bool, ver_onnxruntime: str) -> str:
+    """The one ONNX Runtime build a dev venv gets. `ver_onnxruntime` pins only the CPU
+    onnxruntime (default: the oldest supported); CUDA builds take the latest
+    onnxruntime-gpu, since older ones lack CUDA 13 support."""
+    if enable_cuda:
+        return "onnxruntime-gpu"
+    return f"onnxruntime=={ver_onnxruntime or '1.19.*'}"
+
+
+def _wheel_with_test_extras(wheel_path: Path, enable_cuda: bool) -> str:
+    """`wheel[test]`, plus the ONNX Runtime extra for aimet-onnx, which leaves the
+    choice between onnxruntime and onnxruntime-gpu to its installer. The Windows
+    ARM64 wheel has no such extra: it depends on onnxruntime-qnn."""
+    if wheel_path.name.startswith("aimet_onnx") and not wheel_path.name.endswith(
+        "win_arm64.whl"
+    ):
+        return f"{wheel_path}[test,{'gpu' if enable_cuda else 'cpu'}]"
+    return f"{wheel_path}[test]"
+
+
 class PyTestTask(Task):
     """Task that installs wheel with [test] extras and runs pytest."""
 
@@ -968,7 +996,7 @@ class PyTestTask(Task):
                 torch_index_url,
                 "--index-strategy",
                 "unsafe-best-match",
-                f"{wheel_path}[test]",
+                _wheel_with_test_extras(wheel_path, self.enable_cuda),
             ]
             logger.info(f"Running: {' '.join(install_cmd)}")
             try:
@@ -1044,8 +1072,10 @@ class _CiTaskBase(Task):
     def _install_test_deps(self, install_all_wheels: bool) -> TaskResult:
         if install_all_wheels:
             # Acceptance tests exercise both packages together, so install
-            # whatever wheels were downloaded (torch and onnx).
-            wheel_paths = sorted(self.wheel_dir.glob("aimet_*.whl"))
+            # whatever wheels were downloaded (torch and onnx). aimet_torch[test]
+            # pulls in onnxruntime, so install aimet_onnx last: on CUDA legs, its
+            # onnxruntime-gpu must overwrite the shared `onnxruntime` module.
+            wheel_paths = sorted(self.wheel_dir.glob("aimet_*.whl"), reverse=True)
         else:
             wheel_paths = sorted(self.wheel_dir.glob(f"aimet_{self.framework}*.whl"))[
                 :1
@@ -1063,7 +1093,7 @@ class _CiTaskBase(Task):
                 "uv",
                 "pip",
                 "install",
-                f"{wheel_path}[test]",
+                _wheel_with_test_extras(wheel_path, bool(self.ver_cuda)),
                 "--extra-index-url",
                 torch_index_url,
                 "--index-strategy",
@@ -1076,28 +1106,6 @@ class _CiTaskBase(Task):
                 return TaskResult(
                     TaskStatus.FAILED,
                     f"uv pip install failed with exit code {e.returncode}",
-                )
-
-        # A PIP_INDEX=pypi aimet-onnx wheel depends on onnxruntime (CPU), not
-        # onnxruntime-gpu (see packaging/plugins/local/aimet.py), so CUDA legs
-        # would otherwise run every ORT session on the CPU EP. Reinstalling the GPU
-        # build
-        if self.framework == "onnx" and self.ver_cuda:
-            install_cmd = [
-                "uv",
-                "pip",
-                "install",
-                "--reinstall",
-                "--no-deps",
-                "onnxruntime-gpu",
-            ]
-            logger.info(f"Running: {' '.join(install_cmd)}")
-            try:
-                subprocess.run(install_cmd, check=True, capture_output=False, env=env)
-            except subprocess.CalledProcessError as e:
-                return TaskResult(
-                    TaskStatus.FAILED,
-                    f"onnxruntime-gpu install failed with exit code {e.returncode}",
                 )
 
         return TaskResult(TaskStatus.SUCCESS)
@@ -2007,8 +2015,9 @@ def parse_arguments() -> argparse.Namespace:
         "--ver-onnxruntime",
         type=str,
         default="",
-        help="(build) onnxruntime version to pin, e.g. for a release wheel "
-        "build. Empty leaves onnxruntime unpinned.",
+        help="(build) onnxruntime version to pin in the build venv of a CPU "
+        "build. Empty pins 1.19.*. CUDA builds always take the latest "
+        "onnxruntime-gpu.",
     )
 
     parser.add_argument(

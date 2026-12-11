@@ -34,9 +34,9 @@ Install AIMET from PyPI
 
       .. code-block:: bash
 
-        pip install aimet-onnx
-        # Optional: To accelerate quantization with CUDA
-        pip install onnxruntime-gpu
+        pip install "aimet-onnx[cpu]"
+        # Or, to accelerate quantization with CUDA
+        pip install "aimet-onnx[gpu]"
 
     .. tab-item:: PyTorch
       :sync: torch
@@ -86,19 +86,21 @@ CUDA (GPU) acceleration
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 CUDA 12.x is validated for aimet-torch and aimet-onnx on Linux (x86-64).
-Windows and macOS builds are CPU-only. A single wheel per platform serves both
-CPU and GPU users, so there is nothing CUDA-specific to pick at install time.
-GPU acceleration additionally requires:
+Windows and macOS builds are CPU-only. GPU acceleration additionally requires:
 
 * Nvidia GPU card (Compute capability 5.2 or later)
 * Nvidia driver version 455 or later (using the latest driver is recommended; both CUDA and cuDNN are supported)
 
-For aimet-onnx, the wheel depends on ``onnxruntime`` (CPU). To run on GPU,
-install ``onnxruntime-gpu`` yourself:
+aimet-onnx does not pick an ONNX Runtime build for you. Install it with the ``gpu``
+extra to get ``onnxruntime-gpu``, or the ``cpu`` extra to get ``onnxruntime``:
 
 .. code-block:: bash
 
-    pip install onnxruntime-gpu
+    pip install "aimet-onnx[gpu]"
+
+If your environment already pins ``onnxruntime`` or ``onnxruntime-gpu``, install
+``aimet-onnx`` without an extra. Never install both packages: they share the
+``onnxruntime`` module and overwrite each other's files.
 
 For aimet-torch, install the CUDA build of ``torch`` from
 https://pytorch.org/get-started/locally/ if pip did not already resolve one.
@@ -128,16 +130,16 @@ ONNX
 
         .. code-block:: bash
 
-            python3 -m pip install |download_url||version|/aimet_onnx-|version||whl_suffix|
-            # Optional: To accelerate quantization with CUDA
-            python3 -m pip install onnxruntime-gpu
+            python3 -m pip install "aimet-onnx[cpu] @ |download_url||version|/aimet_onnx-|version||whl_suffix|"
+            # Or, to accelerate quantization with CUDA
+            python3 -m pip install "aimet-onnx[gpu] @ |download_url||version|/aimet_onnx-|version||whl_suffix|"
 
     .. tab-item:: Windows (x86-64)
         :sync: win-x86
 
         .. code-block:: bash
 
-            python -m pip install |download_url||version|/aimet_onnx-|version||win_amd64_whl_suffix|
+            python -m pip install "aimet-onnx[cpu] @ |download_url||version|/aimet_onnx-|version||win_amd64_whl_suffix|"
 
         .. note::
             CPU only.
@@ -157,7 +159,7 @@ ONNX
 
         .. code-block:: bash
 
-            python3 -m pip install |download_url||version|/aimet_onnx-|version||macos_arm64_whl_suffix|
+            python3 -m pip install "aimet-onnx[cpu] @ |download_url||version|/aimet_onnx-|version||macos_arm64_whl_suffix|"
 
         .. note::
             CPU only. Requires macOS 15 or later.
