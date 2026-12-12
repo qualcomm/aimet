@@ -8,6 +8,76 @@
 Release notes
 #############
 
+2.46.0
+======
+
+* New Features
+    * ONNX
+        * Add MXFP4 and NVFP4 support: ``float4e2m1`` (FP4) qtype, MXFP4 blockwise encodings, and ``set_mxfp4_int8_for_params`` / ``set_nvfp4_int8_for_params`` to produce MXFP4-INT8 / NVFP4-INT8 weights, which are exported to QDQ. Loading MXFP4/NVFP4 encodings into a sim now raises a clear error (`a66f2bd`_, `0e72eba`_, `ee78394`_, `fbb95ff`_, `59f5ab9`_, `ade9ae9`_, `248a97b`_, `a76d1c2`_)
+        * Add a ``"mse-hessian"`` loss option to ``SequentialMse`` (`4af0fe4`_)
+        * Export version 2.1.0 encodings from ``QuantizationSimModel`` (`a0feeac`_)
+        * Allow strict reload of a sim's own 2.0.0 export with ``load_encodings`` (`5beb9a9`_)
+        * Support hyper-connection decoders (e.g. Qwen4) in ``analyze_llm_topology`` and tie linear-attention state quantizers in ``configure_llm`` (`444efea`_, `4b723ae`_)
+
+
+* Bug fixes and Improvements
+    * ONNX
+        * ``QuantizationSimModel`` is now built on ``onnx_ir`` and its ORT session is created without copying the model, which speeds up sim creation and lowers memory usage (`26b0ac2`_, `8c6643e`_, `a096f7f`_, `515cafb`_, `59fc692`_, `fdbae4f`_, `084bc36`_, `3c845d5`_)
+        * ``aimet-onnx`` no longer depends on ONNX Runtime, so it can't overwrite an installed ``onnxruntime-gpu``. Install ``aimet-onnx[cpu]`` or ``aimet-onnx[gpu]``, or bring your own build; importing ``aimet_onnx`` without ONNX Runtime now raises an error naming both extras (`32d80d9`_)
+        * Skip ambiguous input encodings of multi-op layers and preserve graph order when exporting input encodings (`4f10df3`_, `1f38f4f`_)
+        * Quantize top-level parameters inside the ``If`` branch that reads them (`a4a4148`_)
+        * Raise a clear error when SpinQuant R1 is applied to an ``lm_head`` tied to ``embed_tokens`` (`2f79600`_)
+
+    * Torch
+        * Raise a clear error when loading 2.0.0 encodings into an ``aimet_torch`` sim (`82ceee2`_)
+        * Disable parameter quantization of ``LayerNorm`` and ``RMSNorm`` in the LPAI backend configs (`e59d8c7`_)
+        * Fix mixed-attention block sampling in ``BlockwiseSampler`` (`a4a37b9`_)
+        * Fix quadratic memory growth in ``aimet_torch.onnx.export`` for models with many ``Linear`` layers (`d7ad772`_)
+        * Make ``fix_node_name_pass`` a no-op for TorchScript exports (`357070e`_)
+
+    * Common
+        * Restructure docs into guided non-GenAI and GenAI paths, and add MXFP4/NVFP4 API reference pages (`9707100`_)
+        * Bump GenAI Lab to transformers 5.27 (`9300c4f`_)
+        * Improve GenAI Lab generation, ONNX evaluation and export memory/time behavior (`f6b0ca8`_, `365fc5e`_, `b46d75d`_, `2d2cac5`_)
+
+.. _32d80d9: https://github.com/qualcomm/aimet/commit/32d80d9168d6ae81766c39e5c3f9c19e8bdd42da
+.. _a66f2bd: https://github.com/qualcomm/aimet/commit/a66f2bdba8b20e8b3b2d4cc81d02e95be302eb0e
+.. _0e72eba: https://github.com/qualcomm/aimet/commit/0e72eba46ae72838e9145d452c160b28266fa9fb
+.. _ee78394: https://github.com/qualcomm/aimet/commit/ee78394b74c5e5213e4902b78adac7b63051b120
+.. _fbb95ff: https://github.com/qualcomm/aimet/commit/fbb95ff2464e29c5d785426bb59d58174c01d0f1
+.. _59f5ab9: https://github.com/qualcomm/aimet/commit/59f5ab9111dd4ce350c34e39e54cd96134ca5719
+.. _ade9ae9: https://github.com/qualcomm/aimet/commit/ade9ae92595d5ade5090e6a9dc05befee447da18
+.. _248a97b: https://github.com/qualcomm/aimet/commit/248a97b43c11b60819d1c2f82d5a29ee52fa0195
+.. _a76d1c2: https://github.com/qualcomm/aimet/commit/a76d1c2330de975f4e2828b98c15d8630d6c0fb7
+.. _4af0fe4: https://github.com/qualcomm/aimet/commit/4af0fe4daac2591cc5f695fba4bcf02bb84993f0
+.. _a0feeac: https://github.com/qualcomm/aimet/commit/a0feeaccda6c67c34bc477d28c2b2297e8a1d304
+.. _5beb9a9: https://github.com/qualcomm/aimet/commit/5beb9a9c87f09956619676c344edd21387b031fe
+.. _444efea: https://github.com/qualcomm/aimet/commit/444efea00e9eb2447d7f4e6fe720a50741d48d06
+.. _4b723ae: https://github.com/qualcomm/aimet/commit/4b723ae139181d049efc46ac4a70f280c2dd959a
+.. _4f10df3: https://github.com/qualcomm/aimet/commit/4f10df3ff88c46329f93963b371d92e9a0b5ee37
+.. _1f38f4f: https://github.com/qualcomm/aimet/commit/1f38f4f255ddd226cb14a69a7a200192ab0290c1
+.. _26b0ac2: https://github.com/qualcomm/aimet/commit/26b0ac208a05c50090b9bf3ef4621c1921676fb8
+.. _8c6643e: https://github.com/qualcomm/aimet/commit/8c6643e5f37eb7a211661347d7c125bc0a5b6227
+.. _a096f7f: https://github.com/qualcomm/aimet/commit/a096f7fc98a5afdfbd1548cd38d61b99c2a0975d
+.. _515cafb: https://github.com/qualcomm/aimet/commit/515cafb8e9aa9d8dce83d08972f58d051f56f953
+.. _59fc692: https://github.com/qualcomm/aimet/commit/59fc692214bbfea185eccff7c5cf5541977ec707
+.. _fdbae4f: https://github.com/qualcomm/aimet/commit/fdbae4fa7200549ffee0cdd54320aa285424c8eb
+.. _084bc36: https://github.com/qualcomm/aimet/commit/084bc36b31f6b0760598e42f387064ef61a63d89
+.. _3c845d5: https://github.com/qualcomm/aimet/commit/3c845d524b7a9726a8ce9e34a8c579990c1ba185
+.. _a4a4148: https://github.com/qualcomm/aimet/commit/a4a414845aadd7f44a544d4b79a2bfdd35fec633
+.. _2f79600: https://github.com/qualcomm/aimet/commit/2f79600a1c394edc483b0d352300cda2d4beef5e
+.. _82ceee2: https://github.com/qualcomm/aimet/commit/82ceee2feca29eea309ab8318943bc79747c4d71
+.. _e59d8c7: https://github.com/qualcomm/aimet/commit/e59d8c71817bf996d4a59ef75305a9af98fbf03a
+.. _a4a37b9: https://github.com/qualcomm/aimet/commit/a4a37b91f5be7b6f7a6511e6aedbfc9f88342279
+.. _d7ad772: https://github.com/qualcomm/aimet/commit/d7ad77275d4192c7d8e6b261f2402414c3955757
+.. _357070e: https://github.com/qualcomm/aimet/commit/357070e53ca7035588201231f21139c8e2f2b3ad
+.. _9707100: https://github.com/qualcomm/aimet/commit/9707100fd86bf10fb453a0db6c578fc9ea9ff0f8
+.. _9300c4f: https://github.com/qualcomm/aimet/commit/9300c4f4d95317578bdf18cbf5e7bc68339ad7c1
+.. _f6b0ca8: https://github.com/qualcomm/aimet/commit/f6b0ca87f47bfc2e58a0fcd58fdcba4d2824f9a9
+.. _365fc5e: https://github.com/qualcomm/aimet/commit/365fc5e869f1dc5fc16d77dcfa6f9bd16eb37ffb
+.. _b46d75d: https://github.com/qualcomm/aimet/commit/b46d75dae83590d1d5ef0444205d622e02624102
+.. _2d2cac5: https://github.com/qualcomm/aimet/commit/2d2cac5873b9347465411a7e903454d715c48be3
+
 2.45.0
 ======
 

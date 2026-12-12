@@ -6,7 +6,8 @@
 AIMET documentation versions
 ############################
 
-* `2.45.0 (current) <https://qualcomm.github.io/aimet-pages/releases/2.45.0/index.html>`_
+* `2.46.0 (current) <https://qualcomm.github.io/aimet-pages/releases/2.46.0/index.html>`_
+* `2.45.0 <https://qualcomm.github.io/aimet-pages/releases/2.45.0/index.html>`_
 * `2.44.0 <https://qualcomm.github.io/aimet-pages/releases/2.44.0/index.html>`_
 * `2.43.0 <https://qualcomm.github.io/aimet-pages/releases/2.43.0/index.html>`_
 * `2.42.0 <https://qualcomm.github.io/aimet-pages/releases/2.42.0/index.html>`_
