@@ -275,7 +275,9 @@ class _HistogramObserver(_Observer[_Histogram]):
                 histogram_updates = curr_stats.histogram
             else:
                 dest_bin_width = (updated_max - updated_min) / self.num_bins
-                src_bin_width = curr_stats.bin_edges[1] - curr_stats.bin_edges[0]
+                src_bin_width = (
+                    curr_stats.bin_edges[-1] - curr_stats.bin_edges[0]
+                ) / self.num_bins
                 histogram_updates = torch.zeros(
                     self.num_bins, device=input_tensor.device
                 )
@@ -869,7 +871,7 @@ class _LpNormEncodingAnalyzer(EncodingAnalyzer[_Histogram]):
         tensor_kwargs = {"device": test_deltas.device, "dtype": test_deltas.dtype}
         hists = torch.stack([stat.histogram for stat in stats])
         bin_edges = torch.stack([stat.bin_edges for stat in stats])
-        hist_delta = bin_edges[:, 1] - bin_edges[:, 0]
+        hist_delta = (bin_edges[:, -1] - bin_edges[:, 0]) / hists.shape[-1]
         # hist_midpoints is shape (hists, num_bins)
         hist_offsets = (
             hist_delta[:, None]
