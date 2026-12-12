@@ -84,7 +84,8 @@ private:
      * For GAMMA==1, this function computes the means square error introduced
      * by this specific fixed point encoding.
      */
-    double _quantAndSatCost(const PDF& pdf, const std::vector<DTYPE>& binCenters, int bw, DTYPE delta, int offset) const;
+    double _quantAndSatCost(const PDF& pdf, const std::vector<DTYPE>& binCenters, DTYPE numSteps, DTYPE delta,
+                           int offset) const;
 
     /**
      * Pick asymmetric test candidates to use for searching the lowest quantized cost. Each candidates is expressed
@@ -124,11 +125,11 @@ private:
                                 int& testOffset) const;
     /**
      * Given a set of test candidates (delta x offsets), find the best candidate with the lowest cost
-     * @param bw Bitwidth
+     * @param numSteps Number of delta steps, including the strict-symmetric adjustment
      * @param test_candidates Vector of tuples (test-delta and test-offset)
      * @return Tuple of <best delta, best offset>
      */
-    std::tuple<DTYPE, int> _findBestCandidate(uint8_t bw,
+    std::tuple<DTYPE, int> _findBestCandidate(DTYPE numSteps,
                                               const std::vector<std::tuple<DTYPE, int>>& testCandidates) const;
 
     /**
