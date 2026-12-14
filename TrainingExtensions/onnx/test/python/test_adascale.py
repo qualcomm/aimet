@@ -449,6 +449,39 @@ class TestAdascaleQuantizer:
         assert len(scales) == 2
 
     @pytest.mark.parallel
+    @pytest.mark.parametrize(
+        "make_layer, qmodule_cls",
+        [
+            (lambda: torch.nn.Linear(4, 4), QuantizedLinear),
+            (lambda: torch.nn.Conv2d(4, 4, 1), QuantizedConv2d),
+        ],
+    )
+    def test_disabled_quantizer_layer_is_left_unwrapped(self, make_layer, qmodule_cls):
+        model = torch.nn.Sequential(make_layer(), make_layer())
+        disabled_layer = model[0]
+        disabled_weight = disabled_layer.weight.detach().clone()
+
+        quantizers = _make_quantizer_map(model)
+        quantizers["0"].enabled = False
+        quantizers["1"].enabled = True
+        add_qlinear_layers(model, per_module_quantizers=quantizers)
+
+        # Disabled layer stays the original fp module, so the block matches the sim
+        assert model[0] is disabled_layer
+        assert not isinstance(model[0], qmodule_cls)
+        assert torch.equal(model[0].weight, disabled_weight)
+        assert isinstance(model[1], qmodule_cls)
+
+        # Only the enabled layer contributes AdaScale params
+        beta_gamma, scales = get_adascale_trainable_params(model)
+        trainable = {id(p) for p in beta_gamma + scales}
+        enabled_params = {
+            id(p) for p in model[1].param_quantizers["weight"].parameters()
+        }
+        assert trainable
+        assert trainable <= enabled_params
+
+    @pytest.mark.parallel
     def test_single_quantizer_backprop(self):
         """
         Given:
