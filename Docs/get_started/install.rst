@@ -149,7 +149,7 @@ ONNX
 
         .. code-block:: bash
 
-            python -m pip install |download_url||version|/aimet_onnx-|version||win_arm64_whl_suffix|
+            python -m pip install "aimet-onnx[cpu] @ |download_url||version|/aimet_onnx-|version||win_arm64_whl_suffix|"
 
         .. note::
             CPU only.
