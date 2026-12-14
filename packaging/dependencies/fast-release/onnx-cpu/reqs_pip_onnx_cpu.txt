@@ -7,7 +7,7 @@ numpy
 onnx
 onnx_ir>=0.1.16
 onnxscript>=0.4.0
-osqp
+osqp; sys_platform != 'win32' or platform_machine not in 'ARM64,aarch64'
 pandas
 psutil
 pybind11

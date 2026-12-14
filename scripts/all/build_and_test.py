@@ -924,11 +924,8 @@ def _onnxruntime_requirement(enable_cuda: bool, ver_onnxruntime: str) -> str:
 
 def _wheel_with_test_extras(wheel_path: Path, enable_cuda: bool) -> str:
     """`wheel[test]`, plus the ONNX Runtime extra for aimet-onnx, which leaves the
-    choice between onnxruntime and onnxruntime-gpu to its installer. The Windows
-    ARM64 wheel has no such extra: it depends on onnxruntime-qnn."""
-    if wheel_path.name.startswith("aimet_onnx") and not wheel_path.name.endswith(
-        "win_arm64.whl"
-    ):
+    choice between onnxruntime and onnxruntime-gpu to its installer."""
+    if wheel_path.name.startswith("aimet_onnx"):
         return f"{wheel_path}[test,{'gpu' if enable_cuda else 'cpu'}]"
     return f"{wheel_path}[test]"
 

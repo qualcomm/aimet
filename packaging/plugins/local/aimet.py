@@ -8,7 +8,6 @@ import os
 import pathlib
 import shlex
 import subprocess
-import sys
 
 __all__ = ["dynamic_metadata"]
 _PKG_ROOT = (
@@ -35,37 +34,6 @@ def is_cmake_option_enabled(option_name: str) -> bool:
         "0",
         "N",
     }
-
-
-def is_target_windows_arm64() -> bool:
-    """Returns True if running on Windows with ARM64 target platform.
-
-    Checks CMAKE_ARGS for generator platform/system processor, or detects native ARM64.
-    Matches CMake logic: WIN32 AND (CMAKE_GENERATOR_PLATFORM == "ARM64" OR CMAKE_SYSTEM_PROCESSOR matches "ARM64|aarch64")
-    """
-    import platform
-
-    is_windows = sys.platform == "win32"
-
-    # Check CMAKE_ARGS for -DCMAKE_GENERATOR_PLATFORM and -DCMAKE_SYSTEM_PROCESSOR
-    cmake_args = {
-        k: v
-        for k, v in (
-            arg.split("=", 1) for arg in shlex.split(os.environ.get("CMAKE_ARGS", ""))
-        )
-    }
-    cmake_generator_platform = cmake_args.get("-DCMAKE_GENERATOR_PLATFORM", "").upper()
-    cmake_system_processor = cmake_args.get("-DCMAKE_SYSTEM_PROCESSOR", "").upper()
-
-    # Check if ARM64 is specified in CMAKE_ARGS or if running natively on ARM64
-    native_machine = platform.machine().upper()
-    is_arm64 = (
-        cmake_generator_platform == "ARM64"
-        or cmake_system_processor in ("ARM64", "AARCH64")
-        or native_machine in ("ARM64", "AARCH64")
-    )
-
-    return is_windows and is_arm64
 
 
 def is_pip_index_pypi() -> bool:
@@ -111,12 +79,7 @@ def get_aimet_variant() -> str:
             )
         )
 
-    if enable_cuda:
-        variant += "gpu"
-    elif is_target_windows_arm64():
-        variant += "qnn"
-    else:
-        variant += "cpu"
+    variant += "gpu" if enable_cuda else "cpu"
     return variant
 
 
@@ -124,7 +87,7 @@ def get_name() -> str:
     aimet_variant = get_aimet_variant()
 
     # List of suffixes to remove
-    suffixes = ["-cpu", "-gpu", "-qnn"]
+    suffixes = ["-cpu", "-gpu"]
 
     # Remove suffix from the aimet_variant
     for suffix in suffixes:
@@ -259,13 +222,6 @@ def optional_dependencies() -> dict[str, list[str]]:
         # install both into the same directory wherever the other is pinned.
         optional_deps["cpu"] = ["onnxruntime>=1.19.2"]
         optional_deps["gpu"] = ["onnxruntime-gpu>=1.19.2"]
-
-    if aimet_variant in ("onnx-qnn",):
-        optional_deps["test"].extend(
-            [
-                "onnxruntime-qnn",
-            ]
-        )
 
     if aimet_variant in ("torch-gpu", "torch-cpu"):
         # Read torch-specific test deps (deepspeed, spconv - Linux only)
