@@ -209,6 +209,15 @@ jobs:
             FAILED_STAGE="AIMET build (ONNX)"
           elif [ "$BUILD_TORCH_RESULT" = "failure" ]; then
             FAILED_STAGE="AIMET build (Torch)"
+          # A regression job that failed before uploading its comparison summary
+          # never produced results, so it can't be judged from the summary and
+          # must be reported as a failed stage. Cancelled runs are not reported.
+          elif [ "$ONNX_RESULT" = "failure" ] \
+               && [ ! -f summaries/onnx/comparison_summary.json ]; then
+            FAILED_STAGE="Regression (ONNX)"
+          elif [ "$TORCH_RESULT" = "failure" ] \
+               && [ ! -f summaries/torch/comparison_summary.json ]; then
+            FAILED_STAGE="Regression (Torch)"
           fi
           echo "failed_stage=$FAILED_STAGE" >> "$GITHUB_OUTPUT"
 
