@@ -10,7 +10,7 @@ import copy
 from collections import OrderedDict
 import contextlib
 import weakref
-from typing import Optional, List, Dict, TYPE_CHECKING, overload, Type, TypeVar
+from typing import Optional, List, Dict, TYPE_CHECKING, overload, Type, TypeVar, Generic
 
 import torch
 from torch import nn
@@ -310,7 +310,7 @@ class QuantizerBase(abc.ABC, torch.nn.Module):
 T = TypeVar("T", bound=QuantizerBase)
 
 
-class QuantizerPlaceholderBase[T](torch.nn.Module):
+class QuantizerPlaceholderBase(torch.nn.Module, Generic[T]):
     """
     No-op placeholder for QuantizeDequantize module.
 
