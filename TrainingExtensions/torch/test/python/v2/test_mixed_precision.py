@@ -13,6 +13,7 @@ import json
 import numpy as np
 import math
 import functools
+import inspect
 
 import torch
 import torch.nn as nn
@@ -2043,3 +2044,16 @@ def test_quantizer_groups_branch_model():
             assert len(q_groups) == 1
             (q_group,) = q_groups
             assert len(q_group) == 1
+
+
+def test_choose_mixed_precision_exposes_docstring_and_signature():
+    """The public wrapper must carry the documented API, not ``(sim, *args, **kwargs)``."""
+    from aimet_torch._base.mixed_precision import (
+        choose_mixed_precision as _base_choose_mixed_precision,
+    )
+
+    assert choose_mixed_precision.__doc__ == _base_choose_mixed_precision.__doc__
+    assert ":return:" in choose_mixed_precision.__doc__
+    params = inspect.signature(choose_mixed_precision).parameters
+    assert "candidates" in params
+    assert "allowed_accuracy_drop" in params
