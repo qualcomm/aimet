@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Union, Tuple
 
 import pytest
@@ -18,6 +19,7 @@ from torch.utils.data import DataLoader, Dataset
 from aimet_torch.common import quantsim
 from aimet_torch.gptvq.defs import GPTVQSupportedModules
 from aimet_torch.gptvq.gptvq_weight import GPTVQ, GPTVQParameters
+from aimet_torch.gptvq.utils import get_module_name_to_hessian_tensor
 from aimet_torch.utils import is_vector_encoding
 from aimet_torch.v2.nn import BaseQuantizationMixin
 from aimet_torch.v2.quantization.affine import VectorEncoding
@@ -490,3 +492,36 @@ class TestGPTVQWeight:
         for i in range(0, num_scales, rows_per_block):
             # per-channel scales should be same within a block
             assert len(set(conv_encoding["scale"][i : i + rows_per_block])) == 1
+
+    def test_block_level_hessian_matches_per_module_hessian(self):
+        """
+        Given: A block whose two Linears see different leading dims ([B, S, C] and [B*S, C])
+        When: Sampling Hessians for both modules together over several calibration batches
+        Then: Each Hessian matches the one sampled for that module alone
+        """
+
+        class _ReshapeBetweenLinears(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear1 = torch.nn.Linear(8, 8)
+                self.linear2 = torch.nn.Linear(8, 8)
+
+            def forward(self, x):
+                x = self.linear1(x)
+                return self.linear2(x.reshape(-1, x.shape[-1]))
+
+        torch.manual_seed(0)
+        sim = SimpleNamespace(model=_ReshapeBetweenLinears().eval())
+        gptvq_parameters = GPTVQParameters(
+            data_loader=[torch.randn(2, 4, 8) for _ in range(3)],
+            forward_fn=lambda m, d: m(d),
+        )
+
+        block_hessians = get_module_name_to_hessian_tensor(
+            gptvq_parameters, sim, ["linear1", "linear2"]
+        )
+        for name in ("linear1", "linear2"):
+            (module_hessian,) = get_module_name_to_hessian_tensor(
+                gptvq_parameters, sim, [name]
+            ).values()
+            assert torch.allclose(block_hessians[name], module_hessian, atol=1e-6)
