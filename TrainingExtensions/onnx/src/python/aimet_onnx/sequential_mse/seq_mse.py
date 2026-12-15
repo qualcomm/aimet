@@ -212,7 +212,9 @@ class SequentialMse:
             _temporarily_disable_block_grouping(self.sim),
             _use_min_max_quant_scheme(quantizers_to_optimize),
         ):
-            self.sim._compute_param_encodings(overwrite=False)
+            self.sim._compute_param_encodings(
+                dummy_input=self._inputs[0], overwrite=False
+            )
 
             with (
                 disable_quantizers(

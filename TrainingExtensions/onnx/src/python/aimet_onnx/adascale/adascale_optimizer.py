@@ -615,7 +615,7 @@ class AdaScale:
         Warning: This feature is currently considered experimental pending API changes
         """
         # pylint: disable=protected-access
-        sim._compute_param_encodings(overwrite=False)
+        sim._compute_param_encodings(dummy_input=next(iter(inputs)), overwrite=False)
 
         # TODO: if 'topology' is ever made required, delete this branch along with
         # the get_decoder_block_boundaries import.
