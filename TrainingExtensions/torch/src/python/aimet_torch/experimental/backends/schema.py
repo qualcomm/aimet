@@ -585,6 +585,23 @@ def w8a16():
     }
 
 
+@register_qtzn_profile("w4a16")
+def w4a16():
+    return {
+        "aten::conv1d": ["w4a16"],
+        "aten::conv2d": ["w4a16"],
+        "aten::conv3d": ["w4a16"],
+        "aten::conv_transpose1d": ["w4a16"],
+        "aten::conv_transpose2d": ["w4a16"],
+        "aten::conv_transpose3d": ["w4a16"],
+        "aten::linear": ["w4a16"],
+        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        "aten::mm": ["a16xa16", "a16xa8"],
+        "aten::bmm": ["a16xa16", "a16xa8"],
+        "*": ["w16a16", "a16"],
+    }
+
+
 @register_qtzn_profile("w16a16")
 def w16a16():
     return {

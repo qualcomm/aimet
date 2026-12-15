@@ -463,6 +463,66 @@ def test_compute_encodings(tmp_path: Path, device: str):
 
 @pytest.mark.parallel
 @pytest.mark.parametrize(
+    "qtzn_profile, expected_weight_dtype, expected_act_dtype",
+    [
+        ("w8a8", torch.int8, torch.uint8),
+        ("w8a16", torch.int8, torch.uint16),
+        ("w16a16", torch.int16, torch.uint16),
+        ("w4a16", torch.int8, torch.uint16),
+    ],
+)
+def test_configure_with_registered_qtzn_profiles(
+    qtzn_profile: str,
+    expected_weight_dtype: torch.dtype,
+    expected_act_dtype: torch.dtype,
+):
+    """
+    Given: A model exported to ATen IR
+    When: Configured with each qtzn_profile preset registered against "htp_v69"
+    Then: configure/compute_encodings/finalize all succeed, and the inlined
+    weight/activation dequantize nodes carry the dtype that preset's name promises.
+    """
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU())
+    example_inputs = (torch.randn(2, 8),)
+    ep = torch.export.export(model, example_inputs)
+
+    ep = AIMETExportedProgram.from_exported_program(ep).configure(
+        qtzn_profile, "htp_v69"
+    )
+
+    with ep.compute_encodings():
+        ep.module()(*example_inputs)
+
+    ep.finalize()
+
+    assert any(_is_torch_ao_qdq_node(node) for node in ep.graph.nodes)
+
+    weight_dq_node, bias_dq_node = (
+        node
+        for node in ep.graph.nodes
+        if _is_torch_ao_qdq_node(node)
+        and node.target == torch.ops.quantized_decomposed.dequantize_per_channel.default
+    )
+    activation_dq_nodes = [
+        node
+        for node in ep.graph.nodes
+        if _is_torch_ao_qdq_node(node)
+        and node.target == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+    ]
+    assert len(activation_dq_nodes) == 3
+
+    *_, weight_dtype = weight_dq_node.args
+    assert weight_dtype == expected_weight_dtype
+
+    *_, bias_dtype = bias_dq_node.args
+    assert bias_dtype == torch.int32
+
+    *_, act_dtype = activation_dq_nodes[0].args
+    assert act_dtype == expected_act_dtype
+
+
+@pytest.mark.parallel
+@pytest.mark.parametrize(
     "op",
     [
         partial(torch.ops.aten.split, split_size=5, dim=-1),
