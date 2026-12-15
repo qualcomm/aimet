@@ -382,7 +382,7 @@ class TestOmniquant:
         assert torch.allclose(peft_let_output, peft_ori_output, atol=1e-5)
 
 
-def _get_gqa_llama():
+def _get_gqa_llama(attention_bias=False):
     """Tiny Llama with grouped-query attention: 4 query heads share 2 KV heads (head_dim 8)"""
     torch.manual_seed(42)
     config = LlamaConfig(
@@ -392,8 +392,16 @@ def _get_gqa_llama():
         num_hidden_layers=1,
         num_attention_heads=4,
         num_key_value_heads=2,
+        attention_bias=attention_bias,
     )
-    return LlamaForCausalLM(config).eval()
+    model = LlamaForCausalLM(config).eval()
+    if attention_bias:
+        # HF zero-initializes biases, which would hide bias handling bugs
+        with torch.no_grad():
+            for module in model.modules():
+                if isinstance(module, torch.nn.Linear) and module.bias is not None:
+                    module.bias.normal_()
+    return model
 
 
 class TestOmniquantGqa:
@@ -433,13 +441,15 @@ class TestOmniquantGqa:
 
         assert torch.allclose(out_let, out_fp, atol=1e-5)
 
-    def test_update_base_model_with_omniquant_metadata_gqa(self):
+    @pytest.mark.parametrize("attention_bias", [False, True])
+    def test_update_base_model_with_omniquant_metadata_gqa(self, attention_bias):
         """
-        Given: OmniQuant metadata with a nonuniform scale for the (v_proj, o_proj) pair of a GQA Llama
+        Given: OmniQuant metadata with a nonuniform scale for the (v_proj, o_proj) pair of a GQA Llama,
+               with and without nonzero attention biases
         When: Applying it with update_base_model_with_omniquant_metadata
         Then: Logits match the original model
         """
-        model = _get_gqa_llama()
+        model = _get_gqa_llama(attention_bias)
         input_ids = torch.randint(0, model.config.vocab_size, (1, 8))
         with torch.no_grad():
             out_fp = model(input_ids).logits
