@@ -298,3 +298,193 @@ class TestRemoveActivationQuantizers:
         act_op.reset_encoding_stats.assert_called_once()
         assert act_op.enabled is False
         weight_op.reset_encoding_stats.assert_not_called()
+
+
+def _quantizer_nodes(sim):
+    """Every QcQuantizeOp node, control-flow bodies included, by the tensor it quantizes."""
+    from aimet_onnx.common.onnx._utils import _iterate_graphs_recursive
+
+    return {
+        node.input[0]: node
+        for graph in _iterate_graphs_recursive(sim.model.model.graph)
+        for node in graph.node
+        if node.op_type == "QcQuantizeOp"
+    }
+
+
+def _graph_outputs(sim):
+    from aimet_onnx.common.onnx._utils import _iterate_graphs_recursive
+
+    return {
+        output.name
+        for graph in _iterate_graphs_recursive(sim.model.model.graph)
+        for output in graph.output
+    }
+
+
+def _if_sim():
+    """A calibrated sim of an If with quantized tensors inside both branches.
+
+    x -> Relu -> h;  then: h -> Relu -> t1 -> Mul(t1, t1) -> t_o;  else: h -> Neg -> e1 -> Abs -> e_o
+    """
+    import aimet_onnx.quantsim as quantsim
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper
+
+    from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import AttributePatch
+
+    def info(name, elem=TensorProto.FLOAT, shape=(4, 4)):
+        return helper.make_tensor_value_info(name, elem, list(shape))
+
+    then_branch = helper.make_graph(
+        [
+            helper.make_node("Relu", ["h"], ["t1"], name="t_relu"),
+            helper.make_node("Mul", ["t1", "t1"], ["t_o"], name="t_mul"),
+        ],
+        "then",
+        [],
+        [info("t_o")],
+    )
+    else_branch = helper.make_graph(
+        [
+            helper.make_node("Neg", ["h"], ["e1"], name="e_neg"),
+            helper.make_node("Abs", ["e1"], ["e_o"], name="e_abs"),
+        ],
+        "else",
+        [],
+        [info("e_o")],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node("Relu", ["x"], ["h"], name="pre"),
+            helper.make_node(
+                "If",
+                ["cond"],
+                ["y"],
+                name="the_if",
+                then_branch=then_branch,
+                else_branch=else_branch,
+            ),
+        ],
+        "outer",
+        [info("x"), info("cond", TensorProto.BOOL, (1,))],
+        [info("y")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    with AttributePatch(quantsim, "_quantize_subgraphs", True):
+        sim = quantsim.QuantizationSimModel(model, providers=["CPUExecutionProvider"])
+    x = np.random.default_rng(0).standard_normal((4, 4)).astype(np.float32)
+    sim.compute_encodings([{"x": x, "cond": np.array([c])} for c in (True, False)])
+    return sim, x
+
+
+class TestRemoveDisabledQuantizers:
+    def test_removes_disabled_nodes_and_keeps_outputs(self):
+        """
+        Given: a calibrated sim with a disabled activation quantizer
+        When: _remove_disabled_quantizers() is called
+        Then: 1) the disabled quantizer's node is gone, the enabled ones' remain
+              2) the quantizer object stays in qc_quantize_op_dict, still disabled
+              3) the output is bit-identical
+        """
+        import numpy as np
+
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _remove_disabled_quantizers,
+        )
+        from GenAILab.tests.unit.onnx.test_generator_utils import _tiny_sim
+
+        sim = _tiny_sim()
+        x = {"x": np.random.randn(1, 8).astype(np.float32)}
+        sim.compute_encodings([x])
+        sim.qc_quantize_op_dict["x"].enabled = False
+        enabled = {
+            name
+            for name in _quantizer_nodes(sim)
+            if sim.qc_quantize_op_dict[name].enabled
+        }
+        expected = sim.session.run(None, x)[0]
+
+        _remove_disabled_quantizers(sim)
+
+        assert "x" not in _quantizer_nodes(sim)
+        assert enabled <= set(_quantizer_nodes(sim))
+        assert sim.qc_quantize_op_dict["x"].enabled is False
+        np.testing.assert_array_equal(sim.session.run(None, x)[0], expected)
+
+    def test_graph_output_quantizer_keeps_its_node(self):
+        """A disabled quantizer on a graph output keeps its node, so the output name is unchanged."""
+        import numpy as np
+
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _remove_disabled_quantizers,
+        )
+        from GenAILab.tests.unit.onnx.test_generator_utils import _tiny_sim
+
+        sim = _tiny_sim()
+        x = {"x": np.random.randn(1, 8).astype(np.float32)}
+        sim.compute_encodings([x])
+        outputs = [o.name for o in sim.session.get_outputs()]
+        (quantized,) = [
+            name
+            for name, node in _quantizer_nodes(sim).items()
+            if node.output[0] in outputs
+        ]
+        sim.qc_quantize_op_dict[quantized].enabled = False
+        expected = sim.session.run(None, x)[0]
+
+        _remove_disabled_quantizers(sim)
+
+        assert quantized in _quantizer_nodes(sim)
+        assert [o.name for o in sim.session.get_outputs()] == outputs
+        np.testing.assert_array_equal(sim.session.run(None, x)[0], expected)
+
+    def test_nothing_to_remove_leaves_the_sim_alone(self, monkeypatch):
+        """With no removable quantizer, the graph is untouched and the session not rebuilt."""
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _remove_disabled_quantizers,
+        )
+        from GenAILab.tests.unit.onnx.test_generator_utils import _tiny_sim
+
+        sim = _tiny_sim()
+        for quantizer in sim.qc_quantize_op_dict.values():
+            quantizer.enabled = True
+        before = sim.model.model.SerializeToString()
+        rebuilds = []
+        monkeypatch.setattr(sim, "_rebuild_session", lambda: rebuilds.append(1))
+
+        _remove_disabled_quantizers(sim)
+
+        assert sim.model.model.SerializeToString() == before
+        assert not rebuilds
+
+    @pytest.mark.parametrize("cond", [True, False])
+    def test_quantizers_inside_if_branches(self, cond):
+        """
+        Given: an If whose branches hold quantizers, with every quantizer disabled
+        When: _remove_disabled_quantizers() is called
+        Then: only quantizers on graph outputs (top level or branch outputs) keep
+              a node, and the output is bit-identical for either branch
+        """
+        import numpy as np
+
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _remove_disabled_quantizers,
+        )
+
+        sim, x = _if_sim()
+        assert {"t1", "e1"} <= set(_quantizer_nodes(sim))
+        for quantizer in sim.qc_quantize_op_dict.values():
+            quantizer.enabled = False
+        feed = {"x": x, "cond": np.array([cond])}
+        expected = sim.session.run(None, feed)[0]
+
+        _remove_disabled_quantizers(sim)
+
+        nodes = _quantizer_nodes(sim)
+        assert not {"h", "t1", "e1"} & set(nodes)
+        assert all(node.output[0] in _graph_outputs(sim) for node in nodes.values())
+        np.testing.assert_array_equal(sim.session.run(None, feed)[0], expected)

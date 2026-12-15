@@ -43,7 +43,10 @@ from GenAILab.qai_hub_lm.backends import onnx as models  # noqa: F401 — trigge
 from GenAILab.bench.onnx import quant_recipes  # noqa: F401 — triggers registration
 from GenAILab.bench.onnx import analysis_passes  # noqa: F401 — triggers registration
 from GenAILab.qai_hub_lm.backends.onnx.generator_utils import generator_factory
-from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import quantize_embedding_weights
+from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+    _remove_disabled_quantizers,
+    quantize_embedding_weights,
+)
 from GenAILab.qai_hub_lm.transforms.exportable_moe import expert_predicates_on_cpu
 
 if TYPE_CHECKING:
@@ -464,6 +467,11 @@ def run_experiment(
                 sim_collection.embedding.state_dict(),
                 os.path.join(export_dir, "embedding.pth"),
             )
+
+    # After every recipe chain and export; nothing later re-enables a quantizer.
+    _remove_disabled_quantizers(sim_collection.backbone)
+    for _component in sim_collection.present_components():
+        _remove_disabled_quantizers(sim_collection.component(_component))
 
     # After export, so the exported model still carries the unfolded weights.
     if _can_fold_param_quantizers(config):

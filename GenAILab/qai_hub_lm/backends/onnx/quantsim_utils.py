@@ -3,6 +3,7 @@
 
 """Utilities for configuring AIMET-ONNX. Borrowed from AI Hub Models."""
 
+import onnx_ir
 import torch
 
 from aimet_onnx.defs import QSpec
@@ -121,3 +122,26 @@ def _disable_float_quantizers(sim: QuantizationSimModel):
     for quantizer in sim.qc_quantize_op_dict.values():
         if quantizer.precision() in (float16, float32):
             quantizer.enabled = False
+
+
+def _remove_disabled_quantizers(sim: QuantizationSimModel):
+    """Remove ``sim``'s disabled quantizer nodes; call once quantization is complete."""
+    model = onnx_ir.from_proto(sim.model.model)
+    removable = set()
+    for node in model.graph.all_nodes():
+        if node.op_type != "QcQuantizeOp" or node.inputs[0] is None:
+            continue
+        quantizer = sim.qc_quantize_op_dict.get(node.inputs[0].name)
+        if (
+            quantizer is not None
+            and not quantizer.enabled
+            # Removing it would undo aimet's "<name>_updated" output rename.
+            and not node.outputs[0].is_graph_output()
+        ):
+            removable.add(node.name)
+    if not removable:
+        return
+    # pylint: disable=protected-access
+    sim._remove_quantizers(model, removable)
+    sim._reset_model(onnx_ir.to_proto(model))
+    sim._rebuild_session()
