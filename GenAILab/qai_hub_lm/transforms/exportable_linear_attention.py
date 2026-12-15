@@ -82,6 +82,10 @@ from transformers import PreTrainedModel
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser
 from GenAILab.qai_hub_lm.models.utils.compat import linear_attention_states
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import (
+    qwen4_classes,
+    qwen4_modeling_modules,
+)
 
 
 def l2norm(x, eps=1e-6):
@@ -594,13 +598,9 @@ def _patch_gated_delta_net_instances(
         modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet,
     )
     namespaces = (modeling_qwen3_5, modeling_qwen3_5_moe)
-    try:
-        from transformers.models.qwen4_exp import modeling_qwen4_exp
-
-        gdn_classes += (modeling_qwen4_exp.Qwen4ExpTextGatedDeltaNet,)
-        namespaces += (modeling_qwen4_exp,)
-    except ImportError:
-        pass
+    gdn_classes += qwen4_classes("GatedDeltaNet")
+    qwen4_modules = qwen4_modeling_modules()
+    namespaces += tuple(qwen4_modules)
 
     for module in model.modules():
         if isinstance(module, gdn_classes):
@@ -635,7 +635,7 @@ def _patch_gated_delta_net_instances(
         if hasattr(namespace, "create_recurrent_attention_mask"):
             namespace.create_recurrent_attention_mask = (
                 _real_token_recurrent_attn_mask
-                if namespace.__name__.endswith("modeling_qwen4_exp")
+                if namespace in qwen4_modules
                 else _passthrough_recurrent_attn_mask
             )
             patched_any = True
@@ -951,6 +951,8 @@ _LINEAR_ATTENTION_MODEL_TYPES = (
     "qwen3_5_moe_text",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
 )
 
 

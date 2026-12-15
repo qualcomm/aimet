@@ -1,21 +1,22 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for Qwen4-Exp PLE: host-computed n-gram embeddings and the ExportablePLE layer."""
+"""Tests for Qwen4 PLE: host-computed n-gram embeddings and the ExportablePLE layer."""
 
 from unittest.mock import MagicMock
 
 import pytest
 
 torch = pytest.importorskip("torch")
-modeling_qwen4_exp = pytest.importorskip(
-    "transformers.models.qwen4_exp.modeling_qwen4_exp"
+
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import (  # noqa: E402
+    qwen4_modeling_modules,
 )
 
+if not qwen4_modeling_modules():
+    pytest.skip("transformers has no Qwen4 package", allow_module_level=True)
+
 from transformers import DynamicCache  # noqa: E402
-from transformers.models.qwen4_exp.configuration_qwen4_exp import (  # noqa: E402
-    Qwen4ExpTextConfig,
-)
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser  # noqa: E402
 from GenAILab.qai_hub_lm.models.qwen4_exp import Qwen4ExpGenerator  # noqa: E402
@@ -29,12 +30,16 @@ from GenAILab.qai_hub_lm.transforms.exportable_ple import (  # noqa: E402
     exportable_ple_layer_forward,
     register_adaptations,
 )
+from GenAILab.tests.unit.models.qwen4_packages import (  # noqa: E402
+    MODEL_TYPES,
+    PACKAGES,
+)
 
 VOCAB = 128
 
 
-def _config(ple_layer_ids=(1,), num_layers=4):
-    return Qwen4ExpTextConfig(
+def _config(qwen4, ple_layer_ids=(1,), num_layers=4):
+    return qwen4.config_cls(
         vocab_size=VOCAB,
         hidden_size=32,
         num_hidden_layers=num_layers,
@@ -68,10 +73,10 @@ def _config(ple_layer_ids=(1,), num_layers=4):
     )
 
 
-def _model(config):
+def _model(qwen4, config):
     config._attn_implementation = "sdpa"
     torch.manual_seed(0)
-    model = modeling_qwen4_exp.Qwen4ExpForCausalLM(config).eval()
+    model = qwen4.causal_lm_cls(config).eval()
     with torch.no_grad():
         for param in model.parameters():
             if param.abs().sum() == 0:
@@ -79,14 +84,14 @@ def _model(config):
     return model
 
 
-def _adapted(config):
+def _adapted(qwen4, config):
     from GenAILab.qai_hub_lm.transforms.exportable_linear_attention import (
         _patch_gated_delta_net_instances,
     )
     from GenAILab.qai_hub_lm.transforms.exportable_moe import replace_fused_experts
     from GenAILab.qai_hub_lm.transforms.exportable_qsa import _patch_qsa_instances
 
-    model = _model(config)
+    model = _model(qwen4, config)
     _patch_gated_delta_net_instances(model)
     replace_fused_experts(model, execution="dense", export_execution="predicated")
     _patch_qsa_instances(model)
@@ -94,13 +99,13 @@ def _adapted(config):
     return model
 
 
-def _generator(config, sequence_length):
+def _generator(qwen4, config, sequence_length):
     from GenAILab.qai_hub_lm.backends.torch.qwen4_exp import Qwen4Exp
     from GenAILab.qai_hub_lm.models.utils.exportable import (
         ONNXExportableModuleWithCache,
     )
 
-    model = _adapted(config)
+    model = _adapted(qwen4, config)
     names = Qwen4Exp.get_backbone_input_names(
         build_layer_cache_descriptors(model.config)
     )
@@ -118,10 +123,10 @@ class TestLayer:
     window reproduce the stock layer run unpadded over the whole sequence."""
 
     @pytest.fixture
-    def layer(self):
+    def layer(self, qwen4):
         torch.manual_seed(0)
-        layer = modeling_qwen4_exp.Qwen4ExpTextPLELayer(
-            _config(num_layers=2), layer_idx=0, ple_layer_index=0
+        layer = qwen4.text("PLELayer")(
+            _config(qwen4, num_layers=2), layer_idx=0, ple_layer_index=0
         ).eval()
         with torch.no_grad():
             for param in layer.parameters():
@@ -130,8 +135,8 @@ class TestLayer:
         return layer
 
     @pytest.mark.parametrize("chunk", [8, 1])
-    def test_chunked_matches_stock(self, layer, chunk):
-        config = _config(num_layers=2)
+    def test_chunked_matches_stock(self, qwen4, layer, chunk):
+        config = _config(qwen4, num_layers=2)
         channels, window = (
             config.hidden_size * config.hc_count,
             layer.short_conv_state_len,
@@ -170,8 +175,8 @@ class TestLayer:
                 state = cache.layers[0].conv_states[PLE_CONV_STATE_IDX]
         torch.testing.assert_close(torch.cat(outputs, 1), reference, rtol=0, atol=1e-6)
 
-    def test_rejects_token_ids(self, layer):
-        cache = DynamicCache(config=_config(num_layers=2))
+    def test_rejects_token_ids(self, qwen4, layer):
+        cache = DynamicCache(config=_config(qwen4, num_layers=2))
         with pytest.raises(ValueError, match="n-gram embeddings"):
             exportable_ple_layer_forward(
                 layer, torch.randn(1, 4, 64), torch.randint(2, VOCAB, (1, 4)), cache
@@ -180,16 +185,16 @@ class TestLayer:
 
 class TestGenerator:
     @pytest.mark.parametrize("ple_layer_ids", [(1,), (1, 3)])
-    def test_chunked_matches_one_call(self, ple_layer_ids):
+    def test_chunked_matches_one_call(self, qwen4, ple_layer_ids):
         """Chunked, left-padded prefill and token-by-token decode give the same
         logits as one call over the whole prompt: the carried conv windows and
         the host n-gram history lose nothing between calls."""
-        config = _config(ple_layer_ids)
+        config = _config(qwen4, ple_layer_ids)
         torch.manual_seed(7)
         input_ids = torch.randint(2, VOCAB, (1, 21))
         with torch.no_grad():
-            one_call = _generator(config, 24)(input_ids=input_ids).logits
-            gen = _generator(config, 8)
+            one_call = _generator(qwen4, config, 24)(input_ids=input_ids).logits
+            gen = _generator(qwen4, config, 8)
             out = gen(input_ids=input_ids[:, :15])
             logits, past = [out.logits], out.past_key_values
             for pos in range(15, input_ids.shape[1]):
@@ -198,26 +203,28 @@ class TestGenerator:
                 past = out.past_key_values
         torch.testing.assert_close(torch.cat(logits, 1), one_call, rtol=0, atol=1e-6)
 
-    def test_matches_stock(self):
-        config = _config((1, 3))
+    def test_matches_stock(self, qwen4):
+        config = _config(qwen4, (1, 3))
         torch.manual_seed(7)
         input_ids = torch.randint(2, VOCAB, (1, 21))
         with torch.no_grad():
-            reference = _model(config)(input_ids=input_ids, use_cache=False).logits
-            got = _generator(config, 8)(input_ids=input_ids).logits
+            reference = _model(qwen4, config)(
+                input_ids=input_ids, use_cache=False
+            ).logits
+            got = _generator(qwen4, config, 8)(input_ids=input_ids).logits
         # ExportableLinearAttention's kernel is approximate; the PLE path adds
         # nothing beyond it (see test_chunked_matches_one_call)
         torch.testing.assert_close(got, reference, rtol=0, atol=2e-3)
 
-    def test_ngram_history_carries_across_calls(self):
-        gen = _generator(_config((1,)), 8)
+    def test_ngram_history_carries_across_calls(self, qwen4):
+        gen = _generator(qwen4, _config(qwen4, (1,)), 8)
         input_ids = torch.randint(2, VOCAB, (1, 10))
         with torch.no_grad():
             out = gen(input_ids=input_ids)
         assert torch.equal(out.past_key_values.ple_token_history, input_ids[:, -2:])
 
 
-def test_dynamo_export_matches_torch(tmp_path):
+def test_dynamo_export_matches_torch(tmp_path, qwen4):
     ort = pytest.importorskip("onnxruntime")
     from GenAILab.qai_hub_lm.backends.onnx.export_utils import (
         ONNX_OPSET_VERSION,
@@ -230,8 +237,8 @@ def test_dynamo_export_matches_torch(tmp_path):
     )
     from GenAILab.qai_hub_lm.transforms.exportable_moe import forced_expert_activation
 
-    config = _config((1, 3))
-    model = _adapted(config)
+    config = _config(qwen4, (1, 3))
+    model = _adapted(qwen4, config)
     descriptors = build_layer_cache_descriptors(model.config)
     input_names = Qwen4Exp.get_backbone_input_names(descriptors)
     wrapped = ONNXExportableModuleWithCache(model, input_names=input_names).eval()
@@ -265,9 +272,10 @@ def test_dynamo_export_matches_torch(tmp_path):
         torch.testing.assert_close(got, want.to(got.dtype), rtol=0, atol=1e-5)
 
 
-def test_registered_for_qwen4_exp_model_types():
+@pytest.mark.parametrize("package", PACKAGES)
+def test_registered_for_qwen4_model_types(package):
     register_adaptations()
-    for model_type in ("qwen4_exp", "qwen4_exp_text"):
+    for model_type in MODEL_TYPES[package]:
         info = YAMLConfigParser._get_adaptation_info(model_type, "ExportablePLE")
         assert info.mixin_cls is Qwen4ExpExportablePLEAdaptation
         assert info.required_for_export

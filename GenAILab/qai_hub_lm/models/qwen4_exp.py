@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 from .generator import Generator
-from .utils.layer_cache import LayerCacheDescriptor
+from .utils.layer_cache import LayerCacheDescriptor, build_layer_cache_descriptors
 
 
 class Qwen4ExpGenerator(Generator):
@@ -76,6 +76,12 @@ class Qwen4ExpGenerator(Generator):
         Same hash and lookup as ``Qwen4ExpTextNGramEmbedding.forward``, but the
         previous tokens come from ``history`` rather than a cache layer.
         """
+        # Look up on the table's device (CPU) and hand back the result where the
+        # inputs were, so only the small embeddings ever reach the accelerator.
+        out_device = input_ids.device
+        table_device = module.ngram_embedding.weight.device
+        input_ids = input_ids.to(table_device)
+        history = None if history is None else history.to(table_device)
         context_len = module.context_len
         if history is None:
             history = input_ids.new_full(
@@ -100,7 +106,7 @@ class Qwen4ExpGenerator(Generator):
             ids = torch.remainder(mixed.unsqueeze(-1), sizes.view(1, 1, -1))
             blocks.append(ids + offsets.view(1, 1, -1))
         ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
-        return module.ngram_embedding(ngram_ids).flatten(-2)
+        return module.ngram_embedding(ngram_ids).flatten(-2).to(out_device)
 
     def slice_inputs_for_inference(
         self, inputs, attention_mask, sequence_length, position_ids=None, **kwargs
@@ -157,13 +163,10 @@ class Qwen4ExpMixin:
 
     @classmethod
     def get_extras(cls, model) -> dict:
-        """The PLE layers' n-gram embedding modules, which run on the host."""
-        layers = model.model.layers
-        ngram = {
-            idx: layer.ple.ple_embedding
-            for idx, layer in enumerate(layers)
-            if getattr(layer, "ple", None) is not None
-        }
+        """The PLE layers' n-gram embedding modules, which run on the host (CPU)."""
+        from GenAILab.qai_hub_lm.transforms.exportable_ple import host_ple_embeddings
+
+        ngram = host_ple_embeddings(model)
         if not ngram:
             return {}
         return {
@@ -195,6 +198,10 @@ class Qwen4ExpMixin:
         *args,
         **kwargs,
     ):
+        # Callers (e.g. the ONNX export) may omit the descriptors, as the base
+        # class tolerates by deriving them; the PLE inputs must match the names.
+        if layer_cache_descriptors is None:
+            layer_cache_descriptors = build_layer_cache_descriptors(model.config)
         names = _ple_input_names(layer_cache_descriptors)
         if not names:
             return super().get_sample_backbone_inputs(

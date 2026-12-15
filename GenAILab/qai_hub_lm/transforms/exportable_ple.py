@@ -41,6 +41,7 @@ from GenAILab.qai_hub_lm.transforms.exportable_linear_attention import (
     _real_token_mask,
     _roll_indices,
 )
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import qwen4_classes
 
 
 def exportable_ple_layer_forward(
@@ -75,7 +76,11 @@ def exportable_ple_layer_forward(
     gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(
         self.hidden_size
     )
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    # The stock forward's clamp_min(1e-6), as a maximum: clamp_min exports as Clip, for
+    # which ORT has no bfloat16 CUDA kernel. ORT then expands the Clip into nodes it
+    # never assigns to an execution provider, and session creation fails ("Provider
+    # type for Less node ... is not set"). Max has one, and the result is the same.
+    gate = torch.maximum(gate.abs(), gate.new_tensor(1e-6)).sqrt() * gate.sign()
     gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
     gated_value_normed = self.norm_conv(gated_value.flatten(-2))
     gated_value = gated_value.flatten(-2)
@@ -131,13 +136,54 @@ def _route_ple_embeds(forward):
     return routed
 
 
-def _patch_ple_instances(model: PreTrainedModel) -> None:
-    from transformers.models.qwen4_exp import modeling_qwen4_exp
+#: Attribute on the model holding its host-resident n-gram tables, by decoder layer.
+HOST_PLE_EMBEDDINGS = "_host_ple_embeddings"
 
+
+def host_ple_embeddings(model: PreTrainedModel) -> dict[int, torch.nn.Module]:
+    """The model's n-gram embedding modules by decoder layer index.
+
+    After :func:`_patch_ple_instances` they live in a plain dict outside the
+    module tree; an unadapted model still has them as ``layer.ple.ple_embedding``.
+    """
+    host = getattr(model, HOST_PLE_EMBEDDINGS, None)
+    if host is not None:
+        return host
+    return {
+        idx: layer.ple.ple_embedding
+        for idx, layer in enumerate(model.model.layers)
+        if getattr(layer, "ple", None) is not None
+    }
+
+
+def _move_ple_tables_to_host(model: PreTrainedModel, ple_layers: tuple) -> None:
+    """Keep every n-gram table on CPU, out of the module tree.
+
+    The tables are huge and only ever looked up by the host-side generator, as
+    plain torch/transformers would on CPU. Left under ``layer.ple`` they would
+    follow the backbone to the GPU (device placement, QuantSim) and into the
+    export. Detached, nothing that moves or traces the backbone sees them.
+    """
+    host = model.__dict__.setdefault(HOST_PLE_EMBEDDINGS, {})
     for module in model.modules():
-        if isinstance(module, modeling_qwen4_exp.Qwen4ExpTextPLELayer):
+        if isinstance(module, ple_layers) and module.ple_embedding is not None:
+            table = module.ple_embedding
+            # Meta tensors are accelerate-offloaded; their hooks own placement
+            if not any(p.is_meta for p in table.parameters()):
+                table.to("cpu")
+            host[module.layer_idx] = table
+            module.ple_embedding = None
+
+
+def _patch_ple_instances(model: PreTrainedModel) -> None:
+    ple_layers = qwen4_classes("PLELayer")
+    decoder_layers = qwen4_classes("DecoderLayer")
+
+    _move_ple_tables_to_host(model, ple_layers)
+    for module in model.modules():
+        if isinstance(module, ple_layers):
             module.forward = types.MethodType(exportable_ple_layer_forward, module)
-        elif isinstance(module, modeling_qwen4_exp.Qwen4ExpTextDecoderLayer):
+        elif isinstance(module, decoder_layers):
             module.forward = _route_ple_embeds(module.forward)
 
 
@@ -151,7 +197,7 @@ class Qwen4ExpExportablePLEAdaptation:
         return model
 
 
-_PLE_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
+_PLE_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
 
 
 def register_adaptations() -> None:

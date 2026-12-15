@@ -48,6 +48,7 @@ from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe
 from transformers.models.qwen3_moe import modeling_qwen3_moe
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import qwen4_classes
 from GenAILab.qai_hub_lm.transforms.exportable_moe import (
     _MOE_MODEL_TYPES,
     ExportableMoEMixin,
@@ -59,13 +60,8 @@ _MOE_BLOCKS = (
     modeling_qwen3_5_moe.Qwen3_5MoeSparseMoeBlock,
 )
 
-# Qwen4-Exp ships only in the newest transformers releases.
-try:
-    from transformers.models.qwen4_exp import modeling_qwen4_exp
-
-    _MOE_BLOCKS += (modeling_qwen4_exp.Qwen4ExpTextSparseMoeBlock,)
-except ImportError:
-    pass
+# Qwen4 ships only in the newest transformers releases (as qwen4_exp / qwen4_moe).
+_MOE_BLOCKS += qwen4_classes("SparseMoeBlock")
 
 
 class SubselectedTopKRouter(nn.Module):

@@ -32,6 +32,10 @@ from GenAILab.qai_hub_lm.schema.components import (
 )
 
 
+#: Suffix of an extra saved as a whole pickled module (vs. a bare 2D ``.pth`` weight).
+_MODULE_EXTRA = ".module.pt"
+
+
 @dataclass
 class ModelCacheEntry:
     """Container for the ONNX model components returned by an export.
@@ -113,11 +117,18 @@ class DiskBackedModelCache:
     # Public API
     # ------------------------------------------------------------------
 
-    def get(self, key: str) -> ModelCacheEntry | None:
+    def get(
+        self, key: str, *, loaded_extras: Optional[dict] = None
+    ) -> ModelCacheEntry | None:
         """Return a cached :class:`ModelCacheEntry` if it exists on disk, else ``None``.
 
         An entry missing any of its files, or one that fails to load, is
         discarded and reported as a miss.
+
+        :param loaded_extras: Extras already in memory, by name, to use instead of
+            reading their saved copies. Only whole-module extras are taken from it
+            (they are CPU-resident either way); single-weight extras are still read,
+            so where they are placed does not depend on how the entry was obtained.
         """
         entry_dir = self._cache_dir / key
         if not entry_dir.exists():
@@ -134,7 +145,7 @@ class DiskBackedModelCache:
             self._discard(key, "files missing")
             return None
         try:
-            return self._load_entry(entry_dir)
+            return self._load_entry(entry_dir, loaded_extras or {})
         except Exception as e:  # pylint: disable=broad-exception-caught
             self._discard(key, f"failed to load: {type(e).__name__}: {e}")
             return None
@@ -145,7 +156,7 @@ class DiskBackedModelCache:
         self._update_index(key, None)
 
     @staticmethod
-    def _load_entry(entry_dir: Path) -> ModelCacheEntry:
+    def _load_entry(entry_dir: Path, loaded_extras: dict) -> ModelCacheEntry:
         """Read every component of the entry in *entry_dir*."""
         backbone_path = entry_dir / "backbone" / "model.onnx"
         config_path = entry_dir / "config.json"
@@ -195,6 +206,18 @@ class DiskBackedModelCache:
                 module = torch.nn.Embedding(*tensor.shape)
                 module.weight = torch.nn.Parameter(tensor, requires_grad=False)
                 extras[name] = module.to(device)
+            # Whole-module extras stay on CPU. Our own cache wrote them, so full
+            # unpickling is as trusted as the ONNX files beside them.
+            for pt_file in sorted(extras_dir.glob(f"*{_MODULE_EXTRA}")):
+                name = pt_file.name.removesuffix(_MODULE_EXTRA)
+                module = loaded_extras.get(name)
+                if module is None:
+                    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
+                    module = torch.load(
+                        str(pt_file), map_location="cpu", weights_only=False
+                    )
+                module.requires_grad_(False)
+                extras[name] = module
 
         return ModelCacheEntry(
             backbone=backbone,
@@ -262,13 +285,19 @@ class DiskBackedModelCache:
             extras_dir = entry_dir / "extras"
             extras_dir.mkdir(parents=True, exist_ok=True)
             for name, module in entry.extras.items():
-                if module is not None:
+                if module is None:
+                    continue
+                state = module.state_dict()
+                if set(state) == {"weight"}:
                     # Only writes a file; nothing is unpickled here.
                     # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
-                    torch.save(
-                        module.state_dict()["weight"],
-                        str(extras_dir / f"{name}.pth"),
-                    )
+                    torch.save(state["weight"], str(extras_dir / f"{name}.pth"))
+                else:
+                    # More than one tensor (e.g. Qwen4's n-gram tables with their
+                    # hash buffers, which the host-side lookup needs): keep the
+                    # module whole, on CPU, where such host lookups run.
+                    # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch
+                    torch.save(module.cpu(), str(extras_dir / f"{name}{_MODULE_EXTRA}"))
 
         # Save config if present
         if entry.config is not None:
@@ -294,8 +323,11 @@ class DiskBackedModelCache:
             metadata, exported - start, time.perf_counter() - exported
         )
         # Read back rather than return *result*: onnx.save_model with external
-        # data strips the tensors out of the protos it saves.
-        stored = self.get(key)
+        # data strips the tensors out of the protos it saves. Whole-module extras
+        # are not stripped, so the in-memory ones are kept: reading them back would
+        # hold a second copy of each until *result* is released, and Qwen4's PLE
+        # table alone is 38 GB.
+        stored = self.get(key, loaded_extras=result.extras)
         if stored is None:
             raise RuntimeError(
                 f"Model cache entry {key} could not be read back right after it "

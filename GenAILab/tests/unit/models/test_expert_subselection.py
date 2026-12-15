@@ -36,6 +36,7 @@ from GenAILab.qai_hub_lm.transforms.exportable_moe import (  # noqa: E402
     forced_expert_activation,
     replace_fused_experts,
 )
+from GenAILab.tests.unit.models.qwen4_packages import ALL_MODEL_TYPES  # noqa: E402
 from GenAILab.tests.unit.models.test_exportable_moe import (  # noqa: E402
     E,
     HIDDEN,
@@ -282,8 +283,7 @@ class TestRegistration:
             "qwen3_moe",
             "qwen3_5_moe",
             "qwen3_5_moe_text",
-            "qwen4_exp",
-            "qwen4_exp_text",
+            *ALL_MODEL_TYPES,
         ):
             info = YAMLConfigParser._get_adaptation_info(
                 model_type, "ExpertSubselection"

@@ -9,6 +9,7 @@ import time
 
 import onnx
 import pytest
+import torch
 from onnx import TensorProto, helper
 from transformers import LlamaConfig
 
@@ -23,6 +24,16 @@ def _tiny_entry():
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
     )
     return ModelCacheEntry(backbone=helper.make_model(graph), config=LlamaConfig())
+
+
+class _NGramTable(torch.nn.Module):
+    """Like Qwen4's n-gram embedding: a table plus hash buffers."""
+
+    def __init__(self):
+        super().__init__()
+        self.context_len = 2
+        self.multipliers = torch.nn.Buffer(torch.tensor([3, 5]))
+        self.ngram_embedding = torch.nn.Embedding(7, 4)
 
 
 class TestBuildKey:
@@ -127,6 +138,51 @@ class TestDiskBackedModelCache:
             cache.put("key_a", _tiny_entry())
         assert cache.get("key_a") is None
         assert [p.name for p in cache_dir.iterdir()] == []
+
+
+class TestExtras:
+    """Extras round-trip through the cache: bare embeddings and whole modules."""
+
+    def test_embedding_extra_round_trips(self, tmp_path):
+        entry = _tiny_entry()
+        entry.extras = {"table": torch.nn.Embedding(5, 3)}
+        cache = DiskBackedModelCache(tmp_path / "model_cache")
+        cache.put("k", entry)
+        loaded = cache.get("k").extras["table"]
+        assert torch.equal(loaded.weight.cpu(), entry.extras["table"].weight)
+
+    def test_multi_tensor_extra_stays_a_cpu_module(self, tmp_path):
+        module = torch.nn.ModuleDict({"1": _NGramTable()})
+        entry = _tiny_entry()
+        entry.extras = {"ngram_embeddings": module}
+        cache = DiskBackedModelCache(tmp_path / "model_cache")
+        cache.put("k", entry)
+
+        loaded = cache.get("k").extras["ngram_embeddings"]["1"]
+        assert loaded.context_len == 2
+        assert torch.equal(loaded.multipliers, module["1"].multipliers)
+        assert torch.equal(
+            loaded.ngram_embedding.weight, module["1"].ngram_embedding.weight
+        )
+        assert loaded.ngram_embedding.weight.device.type == "cpu"
+        assert not loaded.ngram_embedding.weight.requires_grad
+
+    def test_fresh_export_keeps_its_in_memory_module_extras(self, tmp_path):
+        """A fresh export's whole-module extras are returned as they are, not read
+        back from disk beside the originals; single-weight extras are still read."""
+        table = torch.nn.ModuleDict({"1": _NGramTable()})
+        embedding = torch.nn.Embedding(5, 3)
+        entry = _tiny_entry()
+        entry.extras = {"ngram_embeddings": table, "per_layer": embedding}
+        cache = DiskBackedModelCache(tmp_path / "model_cache")
+
+        exported = cache.get_or_export("k", lambda: entry)
+
+        assert exported.extras["ngram_embeddings"] is table
+        assert exported.extras["per_layer"] is not embedding
+        assert torch.equal(exported.extras["per_layer"].weight.cpu(), embedding.weight)
+        # A later hit still loads its own copy from disk
+        assert cache.get("k").extras["ngram_embeddings"] is not table
 
 
 class TestUnusableEntries:

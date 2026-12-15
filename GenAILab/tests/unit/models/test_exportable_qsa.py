@@ -1,22 +1,23 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Parity tests for the Qwen4-Exp ExportableQSA indexer against HuggingFace."""
+"""Parity tests for the Qwen4 ExportableQSA indexer against HuggingFace."""
 
 import types
 
 import pytest
 
 torch = pytest.importorskip("torch")
-modeling_qwen4_exp = pytest.importorskip(
-    "transformers.models.qwen4_exp.modeling_qwen4_exp"
+
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import (  # noqa: E402
+    qwen4_modeling_modules,
 )
+
+if not qwen4_modeling_modules():
+    pytest.skip("transformers has no Qwen4 package", allow_module_level=True)
 
 from transformers import DynamicCache  # noqa: E402
 from transformers.masking_utils import create_compression_mask  # noqa: E402
-from transformers.models.qwen4_exp.configuration_qwen4_exp import (  # noqa: E402
-    Qwen4ExpTextConfig,
-)
 
 from GenAILab.bench.yaml_config_parser import YAMLConfigParser  # noqa: E402
 from GenAILab.qai_hub_lm.models.utils.layer_cache import (  # noqa: E402
@@ -32,11 +33,15 @@ from GenAILab.qai_hub_lm.transforms.exportable_qsa import (  # noqa: E402
     exportable_qsa_indexer_forward,
     register_adaptations,
 )
+from GenAILab.tests.unit.models.qwen4_packages import (  # noqa: E402
+    MODEL_TYPES,
+    PACKAGES,
+)
 
 VOCAB = 128
 
 
-def _config(**overrides):
+def _config(qwen4, **overrides):
     kwargs = dict(
         vocab_size=VOCAB,
         hidden_size=32,
@@ -66,13 +71,13 @@ def _config(**overrides):
         pad_token_id=0,
     )
     kwargs.update(overrides)
-    return Qwen4ExpTextConfig(**kwargs)
+    return qwen4.config_cls(**kwargs)
 
 
-def _model(config, attn_implementation="sdpa"):
+def _model(qwen4, config, attn_implementation="sdpa"):
     config._attn_implementation = attn_implementation
     torch.manual_seed(0)
-    model = modeling_qwen4_exp.Qwen4ExpForCausalLM(config).eval()
+    model = qwen4.causal_lm_cls(config).eval()
     with torch.no_grad():
         for param in model.parameters():
             if param.abs().sum() == 0:
@@ -112,8 +117,8 @@ def _selection_mask(indices, kv_length):
     return mask.scatter(-1, slots, True)[..., :kv_length].unsqueeze(1)
 
 
-def test_mask_from_counts_matches_causal_mask():
-    config = _config()
+def test_mask_from_counts_matches_causal_mask(qwen4):
+    config = _config(qwen4)
     for seq, pad in ((1, 0), (6, 3), (13, 5)):
         counts = create_compression_mask(
             config, torch.zeros(2, seq, 32), _padding_mask(2, seq, pad=pad)
@@ -123,30 +128,30 @@ def test_mask_from_counts_matches_causal_mask():
         )
 
 
-def test_requires_transformers_5_27(monkeypatch):
+def test_requires_transformers_5_27(monkeypatch, qwen4):
     import transformers
 
     monkeypatch.setattr(transformers, "__version__", "5.22.0")
     with pytest.raises(RuntimeError, match="transformers>=5.27"):
-        _patch_qsa_instances(_model(_config()))
+        _patch_qsa_instances(_model(qwen4, _config(qwen4)))
 
 
 class TestIndexerMask:
     @pytest.fixture
-    def indexer(self):
-        model = _model(_config())
+    def indexer(self, qwen4):
+        model = _model(qwen4, _config(qwen4))
         return model.model.layers[1].self_attn.indexer
 
     @pytest.mark.parametrize("seq", [1, 3, 4, 13, 32])
     @pytest.mark.parametrize("dtype", [torch.bool, torch.float32])
-    def test_matches_stock(self, indexer, seq, dtype):
+    def test_matches_stock(self, qwen4, indexer, seq, dtype):
         torch.manual_seed(seq)
         batch = 2
         hidden_states = torch.randn(batch, seq, 32)
         cos, sin = torch.randn(2, batch, seq, 16).unbind(0)
         pad = min(5, seq - 1)
         counts = create_compression_mask(
-            _config(), hidden_states, _padding_mask(batch, seq, pad=pad)
+            _config(qwen4), hidden_states, _padding_mask(batch, seq, pad=pad)
         )
         mask = _causal_mask(batch, seq, pad=pad, dtype=dtype)
 
@@ -173,9 +178,9 @@ class TestIndexerMask:
 
 class TestModel:
     @pytest.mark.parametrize("attn_implementation", ["sdpa", "eager"])
-    def test_logits_match_stock_with_padding(self, attn_implementation):
-        stock = _model(_config(), attn_implementation)
-        patched = _model(_config(), attn_implementation)
+    def test_logits_match_stock_with_padding(self, qwen4, attn_implementation):
+        stock = _model(qwen4, _config(qwen4), attn_implementation)
+        patched = _model(qwen4, _config(qwen4), attn_implementation)
         _patch_qsa_instances(patched)
 
         torch.manual_seed(1)
@@ -195,9 +200,9 @@ class TestModel:
             out.logits, ref.logits, rtol=0, atol=1e-5, equal_nan=True
         )
 
-    def test_decode_with_cache_matches_stock(self):
-        stock = _model(_config())
-        patched = _model(_config())
+    def test_decode_with_cache_matches_stock(self, qwen4):
+        stock = _model(qwen4, _config(qwen4))
+        patched = _model(qwen4, _config(qwen4))
         _patch_qsa_instances(patched)
 
         torch.manual_seed(2)
@@ -223,8 +228,8 @@ class TestModel:
             patched.collected, stock.collected, rtol=0, atol=1e-5
         )
 
-    def test_cached_decode_without_carried_states_raises(self):
-        model = _model(_config())
+    def test_cached_decode_without_carried_states_raises(self, qwen4):
+        model = _model(qwen4, _config(qwen4))
         _patch_qsa_instances(model)
         input_ids = torch.randint(2, VOCAB, (1, 9))
         cache = DynamicCache(config=model.config)
@@ -233,8 +238,8 @@ class TestModel:
             with pytest.raises(ValueError, match="carried_states"):
                 model(input_ids=input_ids[:, 8:], past_key_values=cache)
 
-    def test_jit_trace(self):
-        model = _model(_config())
+    def test_jit_trace(self, qwen4):
+        model = _model(qwen4, _config(qwen4))
         _patch_qsa_instances(model)
         input_ids = torch.randint(2, VOCAB, (1, 16))
 
@@ -255,18 +260,14 @@ class TestModel:
 @pytest.mark.parametrize(
     "module_cls, forward",
     [
-        ("Qwen4ExpTextQSAIndexer", exportable_qsa_indexer_forward),
-        ("Qwen4ExpTextAttention", exportable_qsa_attention_forward),
+        ("QSAIndexer", exportable_qsa_indexer_forward),
+        ("Attention", exportable_qsa_attention_forward),
     ],
 )
-def test_patch_binds_every_qsa_module(module_cls, forward):
-    model = _model(_config(layer_types=["qwen_sparse_attention"] * 2))
+def test_patch_binds_every_qsa_module(qwen4, module_cls, forward):
+    model = _model(qwen4, _config(qwen4, layer_types=["qwen_sparse_attention"] * 2))
     _patch_qsa_instances(model)
-    modules = [
-        m
-        for m in model.modules()
-        if isinstance(m, getattr(modeling_qwen4_exp, module_cls))
-    ]
+    modules = [m for m in model.modules() if isinstance(m, qwen4.text(module_cls))]
     assert len(modules) == 2
     for module in modules:
         assert isinstance(module.forward, types.MethodType)
@@ -328,10 +329,10 @@ class TestGatheredAttention:
 
     # budget 8 + ratio 4 - 1 = 11 keys per query < the 40-token cache below
     @pytest.mark.parametrize("attn_implementation", ["sdpa", "eager"])
-    def test_long_decode_matches_stock(self, attn_implementation):
-        config = _config(layer_types=["qwen_sparse_attention"] * 2)
-        stock = _model(config, attn_implementation)
-        patched = _model(config, attn_implementation)
+    def test_long_decode_matches_stock(self, qwen4, attn_implementation):
+        config = _config(qwen4, layer_types=["qwen_sparse_attention"] * 2)
+        stock = _model(qwen4, config, attn_implementation)
+        patched = _model(qwen4, config, attn_implementation)
         _patch_qsa_instances(patched)
 
         torch.manual_seed(3)
@@ -357,9 +358,9 @@ class TestGatheredAttention:
             patched.collected, stock.collected, rtol=0, atol=1e-5
         )
 
-    def test_decode_attends_to_the_gathered_width(self):
-        config = _config(layer_types=["qwen_sparse_attention"] * 2)
-        model = _model(config, "eager")
+    def test_decode_attends_to_the_gathered_width(self, qwen4):
+        config = _config(qwen4, layer_types=["qwen_sparse_attention"] * 2)
+        model = _model(qwen4, config, "eager")
         _patch_qsa_instances(model)
         widths = []
 
@@ -382,10 +383,11 @@ class TestGatheredAttention:
         assert widths == [11, 11]  # min(41 keys, 1 query * (8 + 4 - 1))
 
 
-def test_registered_for_qwen4_exp_model_types():
+@pytest.mark.parametrize("package", PACKAGES)
+def test_registered_for_qwen4_model_types(package):
     # tests/unit/conftest.py wipes the registry before each test
     register_adaptations()
-    for model_type in ("qwen4_exp", "qwen4_exp_text"):
+    for model_type in MODEL_TYPES[package]:
         info = YAMLConfigParser._get_adaptation_info(model_type, "ExportableQSA")
         assert info.mixin_cls is Qwen4ExpExportableQSAAdaptation
         assert info.required_for_export
@@ -404,20 +406,21 @@ def test_backend_exports_with_dynamo(backend):
     assert module.Qwen4Exp.use_dynamo_export() is True
 
 
-def test_adapted_model_class_exports_with_dynamo():
+@pytest.mark.parametrize("model_type", PACKAGES)
+def test_adapted_model_class_exports_with_dynamo(model_type):
     from GenAILab.qai_hub_lm.backends.torch.qwen4_exp import Qwen4Exp
 
     # tests/unit/conftest.py wipes the registry before each test
     register_adaptations()
-    YAMLConfigParser.model_lookup["qwen4_exp"] = Qwen4Exp
-    model_cls = YAMLConfigParser.get_model_class("qwen4_exp", ["ExportableQSA"])
+    YAMLConfigParser.model_lookup[model_type] = Qwen4Exp
+    model_cls = YAMLConfigParser.get_model_class(model_type, ["ExportableQSA"])
     assert issubclass(model_cls, Qwen4ExpExportableQSAAdaptation)
     assert issubclass(model_cls, Qwen4Exp)
     assert model_cls.use_dynamo_export() is True
 
 
 class TestWithExportableMoE:
-    """Qwen4-Exp is also MoE: ExportableMoE must unfuse its experts and compose
+    """Qwen4 is also MoE: ExportableMoE must unfuse its experts and compose
     with ExportableQSA. All-QSA layers keep this off the linear-attention path."""
 
     QSA_LAYERS = dict(layer_types=["qwen_sparse_attention"] * 2)
@@ -430,23 +433,23 @@ class TestWithExportableMoE:
         attention_mask[0, :4] = 0
         return input_ids, attention_mask
 
-    def _adapted(self, execution):
+    def _adapted(self, qwen4, execution):
         from GenAILab.qai_hub_lm.transforms.exportable_moe import replace_fused_experts
 
-        model = _model(_config(**self.QSA_LAYERS))
+        model = _model(qwen4, _config(qwen4, **self.QSA_LAYERS))
         replaced = replace_fused_experts(model, execution=execution)
         _patch_qsa_instances(model)
         return model, replaced
 
-    def test_every_experts_module_unfused(self):
-        _, replaced = self._adapted("sparse")
+    def test_every_experts_module_unfused(self, qwen4):
+        _, replaced = self._adapted(qwen4, "sparse")
         assert replaced == ["model.layers.0.mlp.experts", "model.layers.1.mlp.experts"]
 
     @pytest.mark.parametrize("execution", ["sparse", "dense", "predicated"])
-    def test_logits_match_stock(self, execution):
+    def test_logits_match_stock(self, qwen4, execution):
         input_ids, attention_mask = self._inputs()
-        stock = _model(_config(**self.QSA_LAYERS))
-        model, _ = self._adapted(execution)
+        stock = _model(qwen4, _config(qwen4, **self.QSA_LAYERS))
+        model, _ = self._adapted(qwen4, execution)
         with torch.no_grad():
             ref = stock(
                 input_ids=input_ids, attention_mask=attention_mask, use_cache=False
@@ -459,7 +462,7 @@ class TestWithExportableMoE:
             out.logits[real], ref.logits[real], rtol=0, atol=1e-6
         )
 
-    def test_dynamo_onnx_export_matches_torch(self):
+    def test_dynamo_onnx_export_matches_torch(self, qwen4):
         ort = pytest.importorskip("onnxruntime")
         from GenAILab.qai_hub_lm.transforms.exportable_moe import (
             forced_expert_activation,
@@ -475,7 +478,7 @@ class TestWithExportableMoE:
                     input_ids=input_ids, attention_mask=attention_mask, use_cache=False
                 ).logits
 
-        model, _ = self._adapted("predicated")
+        model, _ = self._adapted(qwen4, "predicated")
         wrapper = NoCache(model)
         input_ids, attention_mask = (t[:1] for t in self._inputs())
         with forced_expert_activation(model, phase="export"):
@@ -510,7 +513,7 @@ class TestThroughGenerator:
     VOCAB_IDS = (1, 21)  # 21 tokens = 2 full chunks of 8 + a partial one
 
     @staticmethod
-    def _wrapped(config):
+    def _wrapped(qwen4, config):
         from GenAILab.qai_hub_lm.models.base import LLM
         from GenAILab.qai_hub_lm.models.utils.exportable import (
             ONNXExportableModuleWithCache,
@@ -523,7 +526,7 @@ class TestThroughGenerator:
         )
         from GenAILab.qai_hub_lm.transforms.exportable_moe import replace_fused_experts
 
-        model = _model(config)
+        model = _model(qwen4, config)
         if "linear_attention" in config.layer_types:
             _patch_gated_delta_net_instances(model)
         # Dense for eval; predicated is what export bakes into the graph
@@ -534,13 +537,13 @@ class TestThroughGenerator:
         )
         return ONNXExportableModuleWithCache(model, input_names=names).eval()
 
-    def _generate(self, config, sequence_length):
+    def _generate(self, qwen4, config, sequence_length):
         from unittest.mock import MagicMock
 
         from GenAILab.qai_hub_lm.models.generator import Generator
 
         gen = Generator(
-            model=self._wrapped(config),
+            model=self._wrapped(qwen4, config),
             tokenizer=MagicMock(eos_token_id=1, pad_token_id=0),
             sequence_length=sequence_length,
             context_length=48,
@@ -548,7 +551,9 @@ class TestThroughGenerator:
         torch.manual_seed(7)
         input_ids = torch.randint(2, VOCAB, self.VOCAB_IDS)
         with torch.no_grad():
-            reference = _model(config)(input_ids=input_ids, use_cache=False).logits
+            reference = _model(qwen4, config)(
+                input_ids=input_ids, use_cache=False
+            ).logits
             out = gen(input_ids=input_ids[:, :15])
             logits, past = [out.logits], out.past_key_values
             for pos in range(15, input_ids.shape[1]):
@@ -558,25 +563,28 @@ class TestThroughGenerator:
         return torch.cat(logits, dim=1), reference
 
     @pytest.mark.parametrize("sequence_length", [8, 1])
-    def test_qsa_matches_stock(self, sequence_length):
+    def test_qsa_matches_stock(self, qwen4, sequence_length):
         got, reference = self._generate(
-            _config(layer_types=["qwen_sparse_attention"] * 2), sequence_length
+            qwen4,
+            _config(qwen4, layer_types=["qwen_sparse_attention"] * 2),
+            sequence_length,
         )
         torch.testing.assert_close(got, reference, rtol=0, atol=1e-6)
 
     @pytest.mark.parametrize("sequence_length", [8, 1])
-    def test_hybrid_matches_stock(self, sequence_length):
+    def test_hybrid_matches_stock(self, qwen4, sequence_length):
         config = _config(
+            qwen4,
             layer_types=["linear_attention", "qwen_sparse_attention"] * 2,
             num_hidden_layers=4,
         )
-        got, reference = self._generate(config, sequence_length)
+        got, reference = self._generate(qwen4, config, sequence_length)
         # ExportableLinearAttention's kernel is approximate: Qwen 3.5 behind
         # the same wrapper differs from stock by the same order
         torch.testing.assert_close(got, reference, rtol=0, atol=2e-3)
 
 
-def test_hybrid_backbone_dynamo_export_matches_torch(tmp_path):
+def test_hybrid_backbone_dynamo_export_matches_torch(tmp_path, qwen4):
     """GatedDeltaNet + QSA + predicated MoE, exported the way the backend does:
     behind the cache wrapper, through ``_dynamo_export`` with dynamic axes."""
     ort = pytest.importorskip("onnxruntime")
@@ -594,10 +602,11 @@ def test_hybrid_backbone_dynamo_export_matches_torch(tmp_path):
     from GenAILab.qai_hub_lm.transforms.exportable_moe import forced_expert_activation
 
     config = _config(
+        qwen4,
         layer_types=["linear_attention", "qwen_sparse_attention"] * 2,
         num_hidden_layers=4,
     )
-    wrapped = TestThroughGenerator._wrapped(config)
+    wrapped = TestThroughGenerator._wrapped(qwen4, config)
     descriptors = build_layer_cache_descriptors(wrapped.config)
     input_names = LLM.get_backbone_input_names(descriptors)
     torch.manual_seed(7)

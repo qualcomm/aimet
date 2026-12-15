@@ -59,6 +59,11 @@ from GenAILab.qai_hub_lm.models.utils.layer_cache import (
     build_layer_cache_descriptors,
     indexer_key_name,
 )
+from GenAILab.qai_hub_lm.transforms.qwen4_modeling import (
+    modeling_of,
+    qwen4_classes,
+    qwen4_modeling_modules,
+)
 
 #: First transformers release whose Qwen4-Exp indexer this module mirrors.
 MIN_TRANSFORMERS_VERSION = "5.27.0"
@@ -82,7 +87,7 @@ def exportable_qsa_indexer_forward(
     :param carried_states: Holds this layer's raw indexer keys, to which the
         current tokens' are appended; ``None`` for an uncached call
     """
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
+    apply_rotary_pos_emb = modeling_of(self).apply_rotary_pos_emb
 
     batch_size, seq_length, _ = hidden_states.shape
     ratio = self.compress_ratio
@@ -294,11 +299,10 @@ def exportable_qsa_attention_forward(
     :param kwargs: ``carried_states`` for the indexer; the rest go to the
         attention function
     """
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        ALL_ATTENTION_FUNCTIONS,
-        apply_rotary_pos_emb,
-        eager_attention_forward,
-    )
+    modeling = modeling_of(self)
+    ALL_ATTENTION_FUNCTIONS = modeling.ALL_ATTENTION_FUNCTIONS
+    apply_rotary_pos_emb = modeling.apply_rotary_pos_emb
+    eager_attention_forward = modeling.eager_attention_forward
 
     carried_states = kwargs.pop("carried_states", None)
     full_position_embeddings = position_embeddings
@@ -487,23 +491,37 @@ def _check_transformers_version() -> None:
 
 def _patch_qsa_instances(model: PreTrainedModel) -> None:
     _check_transformers_version()
-    from transformers.models.qwen4_exp import modeling_qwen4_exp
+    indexers = qwen4_classes("QSAIndexer")
+    attentions = qwen4_classes("Attention")
+    text_models = qwen4_classes("Model")
 
+    patched = 0
     for module in model.modules():
-        if isinstance(module, modeling_qwen4_exp.Qwen4ExpTextQSAIndexer):
+        if isinstance(module, indexers):
             module.forward = types.MethodType(exportable_qsa_indexer_forward, module)
-        elif isinstance(module, modeling_qwen4_exp.Qwen4ExpTextAttention):
+            patched += 1
+        elif isinstance(module, attentions):
             module.forward = types.MethodType(exportable_qsa_attention_forward, module)
-        elif isinstance(module, modeling_qwen4_exp.Qwen4ExpTextModel):
+        elif isinstance(module, text_models):
             if not getattr(module.forward, "_exportable_qsa", False):
                 module.forward = _with_cached_positions(module.forward)
-
-    if not getattr(
-        modeling_qwen4_exp.create_compression_mask, "_exportable_qsa", False
-    ):
-        modeling_qwen4_exp.create_compression_mask = _passthrough_4d_compression_mask(
-            modeling_qwen4_exp.create_compression_mask
+    has_qsa_layers = any(
+        d.indexer_head_dim is not None
+        for d in build_layer_cache_descriptors(model.config)
+    )
+    if has_qsa_layers and not patched:
+        raise RuntimeError(
+            "ExportableQSA found no Qwen4 QSA indexer to patch although the config "
+            "has QSA layers; the model is not built from a transformers Qwen4 "
+            "modeling package this adaptation knows."
         )
+
+    # Each modeling package imports its own copy of ``create_compression_mask``
+    for modeling in qwen4_modeling_modules():
+        if not getattr(modeling.create_compression_mask, "_exportable_qsa", False):
+            modeling.create_compression_mask = _passthrough_4d_compression_mask(
+                modeling.create_compression_mask
+            )
 
 
 class Qwen4ExpExportableQSAAdaptation:
@@ -516,7 +534,7 @@ class Qwen4ExpExportableQSAAdaptation:
         return model
 
 
-_QSA_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
+_QSA_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
 
 
 def register_adaptations() -> None:

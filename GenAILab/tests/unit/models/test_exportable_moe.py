@@ -40,6 +40,7 @@ from GenAILab.qai_hub_lm.transforms.exportable_moe import (  # noqa: E402
     replace_fused_experts,
     set_onnx_force_all,
 )
+from GenAILab.tests.unit.models.qwen4_packages import ALL_MODEL_TYPES  # noqa: E402
 
 E, TOPK, HIDDEN, INTER = 8, 2, 32, 16
 TOL = 1e-5
@@ -487,8 +488,7 @@ class TestRegistration:
             "qwen3_moe",
             "qwen3_5_moe",
             "qwen3_5_moe_text",
-            "qwen4_exp",
-            "qwen4_exp_text",
+            *ALL_MODEL_TYPES,
         ):
             info = YAMLConfigParser._get_adaptation_info(model_type, "ExportableMoE")
             assert info.mixin_cls is ExportableMoEAdaptation
@@ -522,7 +522,12 @@ class TestRegistration:
     def test_linear_attention_registered_for_moe_types(self):
         """Qwen3.5-MoE is half GatedDeltaNet; it needs both adaptations."""
         pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
-        for model_type in ("qwen3_5", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4_exp"):
+        for model_type in (
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen3_5_moe_text",
+            *ALL_MODEL_TYPES,
+        ):
             info = YAMLConfigParser._get_adaptation_info(
                 model_type, "ExportableLinearAttention"
             )

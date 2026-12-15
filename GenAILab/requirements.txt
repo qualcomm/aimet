@@ -12,3 +12,5 @@ click
 pydantic
 diffusers
 soundfile
+tiktoken
+xgrammar
