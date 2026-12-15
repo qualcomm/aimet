@@ -9,11 +9,12 @@ ops:
 
   - op_type: aten::_log_softmax
     type_constraints:
-      a8: {"*": uint8}
-      a16: {"*": uint16}
-    value_contraints:
-      fix:
-        - $ret[0]: {max: 0.0}
+      a8:
+        "*": uint8
+        $ret[0]: uint8[max=0.0]
+      a16:
+        "*": uint16
+        $ret[0]: uint16[max=0.0]
 
   - op_type: aten::_native_batch_norm_legit_no_training
     type_constraints:
@@ -53,11 +54,12 @@ ops:
 
   - op_type: aten::_softmax | aten::sigmoid
     type_constraints:
-      a8: {"*": uint8}
-      a16: {"*": uint16}
-    value_contraints:
-      fix:
-        - $ret[0]: {min: 0.0, max: 1.0}
+      a8:
+        "*": uint8
+        $ret[0]: uint8[min=0.0, max=1.0]
+      a16:
+        "*": uint16
+        $ret[0]: uint16[min=0.0, max=1.0]
 
   - op_type: >
       aten::alias
@@ -117,29 +119,22 @@ ops:
   - op_type: aten::asin
     type_constraints:
       a8:
-        self: uint8
-        $ret[0]: uint8
-      a16:
-        self: uint16
-        $ret[0]: uint16
-    value_contraints:
-      fix:
         # Slightly discount input range to offset quantization error.
         # qdq(±1.0) can slightly exceed ±1.0, which leads to NaN output.
-        - self: {min: -0.99, max: 0.99}
-        - $ret[0]: {min: -1.57, max: 1.57}  # [-π/2, π/2]
+        self: uint8[min=-0.99, max=0.99]
+        $ret[0]: uint8[min=-1.57, max=1.57]  # [-π/2, π/2]
+      a16:
+        self: uint16[min=-0.99, max=0.99]
+        $ret[0]: uint16[min=-1.57, max=1.57]  # [-π/2, π/2]
 
   - op_type: aten::atan
     type_constraints:
       a8:
         self: uint8
-        $ret[0]: uint8
+        $ret[0]: uint8[min=-1.57, max=1.57]  # [-π/2, π/2]
       a16:
         self: uint16
-        $ret[0]: uint16
-    value_contraints:
-      fix:
-        - $ret[0]: {min: -1.57, max: 1.57}  # [-π/2, π/2]
+        $ret[0]: uint16[min=-1.57, max=1.57]  # [-π/2, π/2]
 
   - op_type: aten::conv1d | aten::conv2d | aten::conv3d
     type_constraints:
@@ -225,11 +220,12 @@ ops:
 
   - op_type: aten::cos | aten::sin | aten::tanh
     type_constraints:
-      a8: {"*": uint8}
-      a16: {"*": uint16}
-    value_contraints:
-      fix:
-        - $ret[0]: {min: -1.0, max: 1.0}
+      a8:
+        "*": uint8
+        $ret[0]: uint8[min=-1.0, max=1.0]
+      a16:
+        "*": uint16
+        $ret[0]: uint16[min=-1.0, max=1.0]
 
   - op_type: aten::embedding
     type_constraints:
@@ -455,11 +451,13 @@ ops:
 
   - op_type: aten::relu
     type_constraints:
-      a8: {"*": uint8}
-      a16: {"*": uint16}
+      a8:
+        "*": uint8
+        $ret[0]: uint8[min=0.0]
+      a16:
+        "*": uint16
+        $ret[0]: uint16[min=0.0]
     value_contraints:
-      fix:
-        - $ret[0]: {min: 0.0}
       tie:
         - [self, "$ret[0]"]
 

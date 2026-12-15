@@ -142,15 +142,12 @@ type_constraints:
     self: uint8
     dim: null
     half_to_float: null
-    $ret[0]: uint8
+    $ret[0]: uint8[min=0.0, max=1.0]
   a16:
     self: uint16
     dim: null
     half_to_float: null
-    $ret[0]: uint16
-value_contraints:
-  fix:
-    - $ret[0]: {min: 0.0, max: 1.0}
+    $ret[0]: uint16[min=0.0, max=1.0]
 """)
     schemas = parse_aten_op(yaml_config)
     assert len(schemas) == 1
@@ -201,13 +198,11 @@ op_type: aten::relu
 type_constraints:
   a8:
     self: uint8
-    $ret[0]: uint8
+    $ret[0]: uint8[min=0.0]
   a16:
     self: uint16
-    $ret[0]: uint16
+    $ret[0]: uint16[min=0.0]
 value_contraints:
-  fix:
-    - $ret[0]: {min: 0.0}
   tie:
     - [self, "$ret[0]"]
 """)
@@ -421,6 +416,58 @@ value_contraints:
                 EqualRange(
                     arg1=Argument(name="self", qtype=qtype("uint16")),
                     arg2=Argument(name="$ret[0]", qtype=qtype("uint16")),
+                ),
+            ),
+        ),
+    }
+
+
+def test_wildcard_type_constraint_with_override():
+    # "*" supplies the default qtype for every tensor arg/output, but $ret[0] overrides
+    # that default with an explicit type string that also embeds a fixed value range.
+    yaml_config = yaml.safe_load("""
+op_type: aten::relu
+type_constraints:
+  a8:
+    "*": uint8
+    $ret[0]: uint8[min=0.0]
+  a16:
+    "*": uint16
+    $ret[0]: uint16[min=0.0]
+""")
+    schemas = parse_aten_op(yaml_config)
+    assert len(schemas) == 1
+    schemas = schemas.pop("aten::relu")
+    assert schemas == {
+        OpSchema(
+            signature=OpSignature(
+                domain="aten",
+                op_type="relu",
+                inputs=(Argument(name="self", qtype=qtype("uint8")),),
+                outputs=(Argument(name="$ret[0]", qtype=qtype("uint8")),),
+                tag="a8",
+            ),
+            value_constraints=(
+                FixedRange(
+                    arg=Argument(name="$ret[0]", qtype=qtype("uint8")),
+                    min=0.0,
+                    max=None,
+                ),
+            ),
+        ),
+        OpSchema(
+            signature=OpSignature(
+                domain="aten",
+                op_type="relu",
+                inputs=(Argument(name="self", qtype=qtype("uint16")),),
+                outputs=(Argument(name="$ret[0]", qtype=qtype("uint16")),),
+                tag="a16",
+            ),
+            value_constraints=(
+                FixedRange(
+                    arg=Argument(name="$ret[0]", qtype=qtype("uint16")),
+                    min=0.0,
+                    max=None,
                 ),
             ),
         ),

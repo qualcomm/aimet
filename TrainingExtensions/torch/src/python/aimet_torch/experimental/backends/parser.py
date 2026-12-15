@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import itertools
+import re
 import torch
 from torch._C import _jit_get_all_schemas
 
@@ -66,11 +67,67 @@ def _is_tensor_type(arg: torch.Argument) -> bool:
     return type_str in ("Tensor", "List[Tensor]", "Optional[Tensor]")
 
 
+_VALUE_CONSTRAINT_ATTRS = {"min": float, "max": float}
+_TYPE_CONSTRAINT_PATTERN = re.compile(r"^(?P<dtype>\w+)(?:\[(?P<attrs>.*)\])?$")
+_ATTR_PATTERN = re.compile(r"^(?P<key>\w+)\s*[:=]\s*(?P<value>.+)$")
+
+
+def parse_type_constraint(type_str: str) -> tuple[qtype, dict[str, float]]:
+    """
+    Parse a type constraint string that may embed a fixed value range, e.g.
+    "uint8[min=0.0, max=1.0]", into the underlying qtype ("uint8") and
+    the embedded bounds ({"min": 0.0, "max": 1.0}).
+
+    This is because the internal dataclass `qtype` is only meant to describe
+    the runtime data type of a tensor, and does not include any value range information.
+    The value range information is instead represented by the `FixedRange` dataclass
+
+    Args:
+        type_str (str): The type constraint string to parse, e.g. "uint8[min=0.0, max=1.0]".
+
+    Returns:
+        tuple[qtype, dict[str, float]]: A tuple containing the parsed qtype and
+        a dictionary of value constraints (min and/or max) if present.
+    """
+    match = _TYPE_CONSTRAINT_PATTERN.match(type_str.strip())
+    if match is None:
+        raise ValueError(f"Invalid type string: {type_str}")
+
+    if not match.group("attrs"):
+        return qtype.from_str(type_str), {}
+
+    qtype_attrs = []
+    bounds: dict[str, float] = {}
+    for pair in match.group("attrs").split(","):
+        pair = pair.strip()
+        attr_match = _ATTR_PATTERN.match(pair)
+        if attr_match is None:
+            raise ValueError(
+                f"Invalid attribute syntax {pair!r} in type string {type_str!r}"
+            )
+
+        key = attr_match.group("key")
+        if key in _VALUE_CONSTRAINT_ATTRS:
+            bounds[key] = _VALUE_CONSTRAINT_ATTRS[key](
+                attr_match.group("value").strip()
+            )
+        else:
+            qtype_attrs.append(pair)
+
+    dtype = match.group("dtype")
+    qtype_str = f"{dtype}[{', '.join(qtype_attrs)}]" if qtype_attrs else dtype
+    return qtype.from_str(qtype_str), bounds
+
+
 def _concretize_wildcard_type_constraint(
     aten_schema: torch.FunctionSchema,
     type_constraint: dict,
 ) -> dict:
-    """Replace wildcard argument names in the type constraint with the actual argument names from the ATen schema."""
+    """
+    Replace wildcard argument names in the type constraint with the actual argument
+    names from the ATen schema. Any other explicit keys alongside the wildcard are
+    treated as per-argument overrides of the wildcard-derived default.
+    """
     if "*" not in type_constraint:
         return type_constraint
 
@@ -83,6 +140,8 @@ def _concretize_wildcard_type_constraint(
         f"$ret[{i}]": wildcard_value if _is_tensor_type(ret) else None
         for i, ret in enumerate(aten_schema.returns)
     }
+    overrides = {k: v for k, v in type_constraint.items() if k != "*"}
+    concrete_type_constraint |= overrides
     return concrete_type_constraint
 
 
@@ -118,14 +177,6 @@ def _validate_against_aten_schema(
     aten_schema: torch.FunctionSchema,
     type_constraint: dict,
 ) -> None:
-    if "*" in type_constraint:
-        if len(type_constraint) > 1:
-            raise ValueError(
-                f"{_fullname(aten_schema)}: type constraint {type_constraint} contains a wildcard '*' "
-                "and must not contain any other argument names"
-            )
-        return
-
     expected_names = [
         *(arg.name for arg in aten_schema.arguments),
         *(f"$ret[{i}]" for i, _ in enumerate(aten_schema.returns)),
@@ -176,7 +227,6 @@ def parse_aten_op(op_entry: dict) -> dict[str, set[OpSchema]]:
     output_names = [f"$ret[{i}]" for i, _ in enumerate(torch_schema.returns)]
 
     value_constraints_config = op_entry.get("value_contraints") or {}
-    fix_constraints = value_constraints_config.get("fix") or []
     tie_constraints = value_constraints_config.get("tie") or []
 
     for tag, type_constraint in op_entry["type_constraints"].items():
@@ -186,32 +236,35 @@ def parse_aten_op(op_entry: dict) -> dict[str, set[OpSchema]]:
                 f"Allowed profiles are: {sorted(OpSignature.allowed_tags())}"
             )
 
-        _validate_against_aten_schema(torch_schema, type_constraint)
         type_constraint = _concretize_wildcard_type_constraint(
             torch_schema, type_constraint
         )
+        _validate_against_aten_schema(torch_schema, type_constraint)
 
-        args = {
-            arg_name: Argument(
+        args = {}
+        bounds_by_arg: dict[str, dict[str, float]] = {}
+        for arg_name in itertools.chain(input_names, output_names):
+            type_str = type_constraint.get(arg_name)
+            if type_str:
+                arg_qtype, bounds = parse_type_constraint(type_str)
+                if bounds:
+                    bounds_by_arg[arg_name] = bounds
+            else:
+                arg_qtype = None
+
+            args[arg_name] = Argument(
                 name=arg_name,
-                qtype=(
-                    qtype.from_str(type_str)
-                    if (type_str := type_constraint.get(arg_name))
-                    else None
-                ),
+                qtype=arg_qtype,
                 role=_tensor_roles.get((op_type_fullname, arg_name)),
             )
-            for arg_name in itertools.chain(input_names, output_names)
-        }
 
         value_constraints = tuple(
             FixedRange(
-                arg=args[fix_arg_name],
+                arg=args[arg_name],
                 min=bounds.get("min"),
                 max=bounds.get("max"),
             )
-            for fix_entry in fix_constraints
-            for fix_arg_name, bounds in fix_entry.items()
+            for arg_name, bounds in bounds_by_arg.items()
         ) + tuple(
             EqualRange(arg1=args[arg1_name], arg2=args[arg2_name])
             for tie_group in tie_constraints
