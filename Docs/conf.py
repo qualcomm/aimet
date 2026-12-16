@@ -126,7 +126,8 @@ extensions = [
     'sphinx.ext.napoleon',
     'sphinx_design',
     'sphinx_copybutton',
-    'sphinx_substitution_extensions'
+    'sphinx_substitution_extensions',
+    'recipe_results',
 ]
 
 # Add any paths that contain templates here, relative to this directory.

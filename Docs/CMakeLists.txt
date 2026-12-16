@@ -16,6 +16,9 @@ add_custom_target(doc
       COMMAND ${CMAKE_COMMAND} -E env
       "${AIMET_PYTHONPATH}"
       "SW_VERSION=${SW_VERSION}"
+      # The build runs on a copy of Docs/; the recipe-results directive reads
+      # the GenAI Lab configs from the source tree.
+      "AIMET_REPO_ROOT=${CMAKE_SOURCE_DIR}"
       sphinx-build -v -T -b html ${CMAKE_BINARY_DIR}/Docs_SOURCE ${DOCS_RELEASE_DIR}
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/make_publish_layout.py
       ${DOCS_RELEASE_DIR} ${DOCS_LATEST_DIR})
