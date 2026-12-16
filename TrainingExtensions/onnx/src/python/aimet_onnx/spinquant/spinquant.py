@@ -250,28 +250,20 @@ def _validate_topology(topology: LlmTopology) -> None:
             "being rotated."
         )
 
-    # The passes read only the attention/MLP fields, which a Mamba block leaves
-    # empty: rotating around them would silently skip its mixer projections.
-    mamba = [
-        i for i, block in enumerate(topology.blocks) if block.kind is BlockKind.MAMBA
-    ]
-    if mamba:
-        raise ValueError(
-            f"topology has Mamba blocks {mamba}, which SpinQuant does not support yet."
-        )
-
-    # The passes read only attention/MLP roles, which a hyper-connection block
-    # does not carry, and R1 would rotate a residual stream that is gated
-    # per channel (the hc_norm scale cannot be folded away either).
-    hyper_connection = [
-        i
+    # The passes read the fields of an attention + MLP block, which any other
+    # kind lacks: a Mamba block's mixer, the half of an attention-only or
+    # MLP-only block, or a hyper-connection block's attention/MLP roles. For the
+    # latter, R1 would also rotate a residual stream that is gated per channel
+    # (the hc_norm scale cannot be folded away either).
+    unsupported = {
+        i: block.kind.value
         for i, block in enumerate(topology.blocks)
-        if block.kind is BlockKind.HYPER_CONNECTION
-    ]
-    if hyper_connection:
+        if block.kind is not BlockKind.ATTENTION
+    }
+    if unsupported:
         raise ValueError(
-            f"topology has hyper-connection blocks {hyper_connection}, which "
-            "SpinQuant does not support yet."
+            f"SpinQuant supports only attention + MLP blocks; this topology has "
+            f"(block index: kind) {unsupported}."
         )
 
     if topology.hidden_size is None:

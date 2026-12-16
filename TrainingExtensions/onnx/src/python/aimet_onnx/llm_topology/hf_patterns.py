@@ -49,6 +49,8 @@ problem instead of guessing:
   blocks are ``blocks.<N>`` with ``attn.qkv`` / ``linear_fc1``).
 * Layer indices must be contiguous, and each field must match exactly one node
   per layer. Under dynamo, a module called twice has two nodes.
+* In a hybrid stack (several ``block_kinds``), each layer's projections must be
+  exactly those of one kind, which is the kind the layer is given.
 
 One quirk is allowed for rather than rejected: an HF VLM looks up token
 embeddings from its outer model (``get_input_embeddings()(input_ids)``), so
@@ -136,7 +138,7 @@ class HfModelPatterns:
     :param v_proj: Per-layer value projection. Unused when ``qkv_proj`` is set.
     :param o_proj: Per-layer attention output projection.
     :param gate_proj: Per-layer MLP gate projection. Unused when ``gate_up_proj``
-        is set.
+        is set; ``None`` for an ungated MLP (``down_proj(act(up_proj(x)))``).
     :param up_proj: Per-layer MLP up projection. Unused when ``gate_up_proj`` is
         set.
     :param down_proj: Per-layer MLP down projection.
@@ -150,11 +152,14 @@ class HfModelPatterns:
     :param embed_tokens: Token embedding.
     :param final_norm: Norm after the last decoder layer.
     :param lm_head: Vocabulary projection.
-    :param block_kind: What every decoder layer computes. For
-        :attr:`~.topology_types.BlockKind.MAMBA` the attention and MLP fields are
-        unused, and a layer is one ``input_norm`` (the block's only norm) feeding
-        ``mixer_in_proj``, with ``mixer_out_proj`` writing the residual;
-        ``post_attention_norm`` is unused.
+    :param block_kinds: What a decoder layer may compute; a hybrid stack lists
+        several, and each layer's kind is the one whose projections it has (see
+        :meth:`linears_of`). Every kind but
+        :attr:`~.topology_types.BlockKind.ATTENTION` has one norm,
+        ``input_norm``, and leaves ``post_attention_norm`` unused. A
+        :attr:`~.topology_types.BlockKind.MAMBA` layer's norm feeds
+        ``mixer_in_proj``, with ``mixer_out_proj`` writing the residual; the
+        attention and MLP fields do not apply to it.
     :param mixer_in_proj: Per-layer Mamba mixer input projection.
     :param mixer_out_proj: Per-layer Mamba mixer output projection.
     :param language_model: Attribute a VLM keeps its language backbone under
@@ -170,7 +175,7 @@ class HfModelPatterns:
     k_proj: str = "self_attn.k_proj"
     v_proj: str = "self_attn.v_proj"
     o_proj: str = "self_attn.o_proj"
-    gate_proj: str = "mlp.gate_proj"
+    gate_proj: Optional[str] = "mlp.gate_proj"
     up_proj: str = "mlp.up_proj"
     down_proj: str = "mlp.down_proj"
     qkv_proj: Optional[str] = None
@@ -183,7 +188,7 @@ class HfModelPatterns:
     final_norm: str = "norm"
     lm_head: str = "lm_head"
     language_model: str = "language_model"
-    block_kind: BlockKind = BlockKind.ATTENTION
+    block_kinds: Tuple[BlockKind, ...] = (BlockKind.ATTENTION,)
     mixer_in_proj: str = "mixer.in_proj"
     mixer_out_proj: str = "mixer.out_proj"
 
@@ -208,20 +213,18 @@ class HfModelPatterns:
                 "also overridden. Set one or the other."
             )
 
-    @property
-    def norms(self) -> Dict[str, str]:
-        """Per-layer norm paths, by :class:`BlockMatch` field."""
-        if self.block_kind is BlockKind.MAMBA:
-            return {"input_norm": self.input_norm}
-        return {
-            "input_norm": self.input_norm,
-            "post_attention_norm": self.post_attention_norm,
-        }
+    def norms_of(self, kind: BlockKind) -> Dict[str, str]:
+        """Norm paths of a ``kind`` layer, by :class:`BlockMatch` field."""
+        if kind is BlockKind.ATTENTION:
+            return {
+                "input_norm": self.input_norm,
+                "post_attention_norm": self.post_attention_norm,
+            }
+        return {"input_norm": self.input_norm}
 
-    @property
-    def linears(self) -> Dict[LinearRole, str]:
-        """Per-layer projection paths, by role."""
-        if self.block_kind is BlockKind.MAMBA:
+    def linears_of(self, kind: BlockKind) -> Dict[LinearRole, str]:
+        """Projection paths of a ``kind`` layer, by role."""
+        if kind is BlockKind.MAMBA:
             return {
                 LinearRole.MIXER_IN_PROJ: self.mixer_in_proj,
                 LinearRole.MIXER_OUT_PROJ: self.mixer_out_proj,
@@ -234,18 +237,37 @@ class HfModelPatterns:
                 LinearRole.K_PROJ: self.k_proj,
                 LinearRole.V_PROJ: self.v_proj,
             }
+        attention[LinearRole.O_PROJ] = self.o_proj
         if self.gate_up_proj is not None:
             mlp = {LinearRole.FUSED_GATE_UP: self.gate_up_proj}
+        elif self.gate_proj is None:
+            mlp = {LinearRole.UP_PROJ: self.up_proj}
         else:
             mlp = {
                 LinearRole.GATE_PROJ: self.gate_proj,
                 LinearRole.UP_PROJ: self.up_proj,
             }
+        mlp[LinearRole.DOWN_PROJ] = self.down_proj
         return {
-            **attention,
-            LinearRole.O_PROJ: self.o_proj,
-            **mlp,
-            LinearRole.DOWN_PROJ: self.down_proj,
+            BlockKind.ATTENTION: {**attention, **mlp},
+            BlockKind.ATTENTION_ONLY: attention,
+            BlockKind.MLP_ONLY: mlp,
+        }[kind]
+
+    @property
+    def norms(self) -> Dict[str, str]:
+        """Per-layer norm paths of every kind in :attr:`block_kinds`."""
+        return {
+            k: v for kind in self.block_kinds for k, v in self.norms_of(kind).items()
+        }
+
+    @property
+    def linears(self) -> Dict[LinearRole, str]:
+        """Per-layer projection paths of every kind in :attr:`block_kinds`, by role."""
+        return {
+            role: path
+            for kind in self.block_kinds
+            for role, path in self.linears_of(kind).items()
         }
 
 
@@ -254,13 +276,16 @@ class BlockMatch:
     """Named layers of one decoder layer, by node name.
 
     :param layer_id: Decoder layer index read off the module path.
+    :param kind: What the layer computes, from the projections it has.
     :param linears: Node(s) of each projection role, in topological order.
-    :param input_norm: The block's first norm: pre-attention, or a Mamba block's
-        only norm.
-    :param post_attention_norm: The pre-MLP norm node; ``None`` for a Mamba block.
+    :param input_norm: The block's first norm: pre-attention, or the only norm
+        of any other kind of block.
+    :param post_attention_norm: The pre-MLP norm node; ``None`` unless ``kind``
+        is :attr:`~.topology_types.BlockKind.ATTENTION`.
     """
 
     layer_id: int
+    kind: BlockKind
     linears: Dict[LinearRole, List[str]]
     input_norm: str
     post_attention_norm: Optional[str] = None
@@ -325,15 +350,39 @@ _PHI3_PATTERNS = HfModelPatterns(
 )
 
 _MAMBA2_PATTERNS = HfModelPatterns(
-    block_kind=BlockKind.MAMBA,
+    block_kinds=(BlockKind.MAMBA,),
     # Mamba2ForCausalLM keeps its stack under ``backbone`` and names the embedding
     # and final norm ``embeddings`` / ``norm_f``. Each layer's only decoder norm is
     # ``norm``; the mixer's own gated RMSNorm is internal to the scan, and the
     # depthwise ``conv1d`` is a weighted Conv that belongs to no topology field.
+    # Without a cache, HF's torch forward convolves with F.conv1d on
+    # ``conv1d.weight``, so with either exporter that Conv is named after the mixer itself.
+    # Ignoring ``mixer`` skips any weighted op named after the mixer itself; a
+    # projection lost that way leaves its layer a role short, and the structural
+    # cross-checks in analyze_llm_topology catch one added on the residual path.
     input_norm="norm",
     embed_tokens="embeddings",
     final_norm="norm_f",
-    ignored=("mixer.conv1d", "mixer.norm"),
+    ignored=("mixer.conv1d", "mixer.norm", "mixer"),
+)
+
+_NEMOTRON_H_PATTERNS = HfModelPatterns(
+    # Each NemotronH layer is one norm and one ``mixer``: a Mamba2 mixer, GQA
+    # attention, or an ungated ReLU^2 MLP. Embedding, final norm and the Mamba2
+    # mixer's own modules are named as in Mamba2. MoE layers (Nemotron-3-Nano) are
+    # not supported yet: they match no block kind and analysis raises.
+    block_kinds=(BlockKind.MAMBA, BlockKind.ATTENTION_ONLY, BlockKind.MLP_ONLY),
+    q_proj="mixer.q_proj",
+    k_proj="mixer.k_proj",
+    v_proj="mixer.v_proj",
+    o_proj="mixer.o_proj",
+    gate_proj=None,
+    up_proj="mixer.up_proj",
+    down_proj="mixer.down_proj",
+    input_norm=_MAMBA2_PATTERNS.input_norm,
+    embed_tokens=_MAMBA2_PATTERNS.embed_tokens,
+    final_norm=_MAMBA2_PATTERNS.final_norm,
+    ignored=_MAMBA2_PATTERNS.ignored,
 )
 
 #: Built-in patterns, keyed by HF ``PretrainedConfig.model_type``. For a VLM, key
@@ -347,6 +396,8 @@ _HF_MODEL_PATTERNS: Dict[str, HfModelPatterns] = {
     # Original mamba_ssm checkpoints (e.g. state-spaces/mamba2-*) must be
     # converted to this format first.
     "mamba2": _MAMBA2_PATTERNS,
+    # NVIDIA Nemotron-H / Nemotron Nano 2 (hybrid Mamba2, attention and MLP layers).
+    "nemotron_h": _NEMOTRON_H_PATTERNS,
     # Phi-3, Phi-3.5 and Phi-4 (incl. -mini) text models.
     "phi3": _PHI3_PATTERNS,
     # Qwen2 and Qwen2.5. The q/k/v bias is a separate Add, which is not matched.
@@ -538,7 +589,8 @@ def match_module_nodes(
 
     result = NamedLayerMatch(decoder_prefix=decoder_prefix)
     problems += _match_model_level(outside, patterns, result)
-    problems += _validate_layers(layers, patterns)
+    kinds, layer_problems = _validate_layers(layers, patterns)
+    problems += layer_problems
     if problems:
         raise NamedLayerMatchError(problems)
 
@@ -547,7 +599,10 @@ def match_module_nodes(
         result.blocks.append(
             BlockMatch(
                 layer_id=layer_id,
-                linears={role: fields[role] for role in patterns.linears},
+                kind=kinds[layer_id],
+                linears={
+                    role: fields[role] for role in patterns.linears_of(kinds[layer_id])
+                },
                 input_norm=fields["input_norm"][0],
                 post_attention_norm=fields.get("post_attention_norm", [None])[0],
             )
@@ -635,28 +690,53 @@ def _match_model_level(
 
 def _validate_layers(
     layers: Dict[int, Dict[object, List[str]]], patterns: HfModelPatterns
-) -> List[str]:
-    """Check that layer ids are contiguous and every field matched exactly one node.
+) -> Tuple[Dict[int, BlockKind], List[str]]:
+    """Check that layer ids are contiguous, that each layer's projections are
+    those of one block kind, and that each of its fields matched exactly one node.
 
-    :return: Problems found.
+    :return: Each layer's kind (layers of no kind left out), and problems found.
     """
     problems = []
     ids = sorted(layers)
     if ids != list(range(ids[0], ids[-1] + 1)):
         problems.append(f"decoder layer indices are not contiguous: {ids}.")
 
-    expected = {
-        **{role: role.value for role in patterns.linears},
-        **patterns.norms,
-    }
+    kinds = {}
     for layer_id in ids:
+        if len(patterns.block_kinds) == 1:
+            # Nothing to tell apart, so a missing or extra projection is reported
+            # field by field below.
+            (kind,) = patterns.block_kinds
+        else:
+            roles = {key for key in layers[layer_id] if isinstance(key, LinearRole)}
+            # Kinds' projections differ (see linears_of), so at most one matches.
+            kind = next(
+                (
+                    k
+                    for k in patterns.block_kinds
+                    if roles == set(patterns.linears_of(k))
+                ),
+                None,
+            )
+            if kind is None:
+                problems.append(
+                    f"layer {layer_id}: its projections "
+                    f"{sorted(r.value for r in roles)} are those of no block kind of "
+                    f"this model_type ({', '.join(k.value for k in patterns.block_kinds)})."
+                )
+                continue
+        kinds[layer_id] = kind
+        expected = {
+            **{role: role.value for role in patterns.linears_of(kind)},
+            **patterns.norms_of(kind),
+        }
         for key, label in expected.items():
             names = layers[layer_id].get(key, [])
             if len(names) != 1:
                 problems.append(
                     f"layer {layer_id}: expected exactly one {label}, matched {names}."
                 )
-    return problems
+    return kinds, problems
 
 
 def _leaf_names(patterns: HfModelPatterns, kind: ModuleKind) -> set:

@@ -9,6 +9,7 @@ from aimet_onnx.quantsim import (
 )
 from aimet_onnx.defs import QSpec, qtype
 from aimet_onnx.llm_topology import LlmTopology
+from aimet_onnx.llm_topology.topology_types import BlockKind
 from aimet_onnx.common.onnx._utils import _is_grid_preserving_op
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.qc_quantize_op import QcQuantizeOp
@@ -208,13 +209,20 @@ def _apply_int8_kv_cache_tying_and_lm_head(
     return sim
 
 
-def _collect_all_projections(topology: LlmTopology):
+def _collect_all_projections(topology: LlmTopology) -> list[str]:
+    """Weighted projections of every block: attention, MLP or Mamba mixer."""
     projections = []
     for block in topology.blocks:
-        projections.extend(block.qkv.linears)
-        projections.extend(block.o_proj)
-        projections.extend(block.gate_up.linears)
-        projections.extend(block.down_proj)
+        if block.kind is BlockKind.MAMBA:
+            projections.extend(block.mixer.linears)
+            projections.extend(block.mixer_out_proj)
+            continue
+        if block.kind is not BlockKind.MLP_ONLY:
+            projections.extend(block.qkv.linears)
+            projections.extend(block.o_proj)
+        if block.kind is not BlockKind.ATTENTION_ONLY:
+            projections.extend(block.gate_up.linears)
+            projections.extend(block.down_proj)
 
     return projections
 

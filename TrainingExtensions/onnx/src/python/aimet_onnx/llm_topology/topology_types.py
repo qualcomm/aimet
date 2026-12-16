@@ -80,6 +80,10 @@ class BlockKind(Enum):
     #: Attention and the MLP each read a gated mix of the streams through a grouped
     #: ``hc_norm`` and write back through a gated injection into every stream.
     HYPER_CONNECTION = "hyper_connection"
+    #: Attention alone behind one norm, as in a hybrid stack (NemotronH). No MLP.
+    ATTENTION_ONLY = "attention_only"
+    #: An MLP alone behind one norm, as in a hybrid stack (NemotronH). No attention.
+    MLP_ONLY = "mlp_only"
 
 
 @dataclass
@@ -202,9 +206,41 @@ class HyperConnectionBlockTopology(BlockTopology):
     num_streams: Optional[int] = None
 
 
+@dataclass
+class AttentionOnlyBlockTopology(BlockTopology):
+    """Attention projections and dynamic attention MatMuls, with no MLP.
+
+    Fields as in :class:`AttentionBlockTopology`; ``qkv`` reads through the
+    block's only norm.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.ATTENTION_ONLY
+    qkv: LinearGroup = field(default_factory=LinearGroup)
+    o_proj: List[str] = field(default_factory=list)
+    qk_matmul: List[str] = field(default_factory=list)
+    attn_v_matmul: List[str] = field(default_factory=list)
+
+
+@dataclass
+class MlpOnlyBlockTopology(BlockTopology):
+    """MLP projections, with no attention.
+
+    Fields as in :class:`AttentionBlockTopology`; ``gate_up`` reads through the
+    block's only norm, and holds just ``up_proj`` for an ungated MLP.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.MLP_ONLY
+    gate_up: LinearGroup = field(default_factory=LinearGroup)
+    down_proj: List[str] = field(default_factory=list)
+
+
 #: Every concrete block topology a :class:`LlmTopology` may hold.
 AnyBlockTopology = Union[
-    AttentionBlockTopology, MambaBlockTopology, HyperConnectionBlockTopology
+    AttentionBlockTopology,
+    MambaBlockTopology,
+    HyperConnectionBlockTopology,
+    AttentionOnlyBlockTopology,
+    MlpOnlyBlockTopology,
 ]
 
 
@@ -294,11 +330,13 @@ def split_by_role(
 __all__ = [
     "AnyBlockTopology",
     "AttentionBlockTopology",
+    "AttentionOnlyBlockTopology",
     "BlockKind",
     "BlockTopology",
     "HyperConnectionBlockTopology",
     "LinearGroup",
     "LlmTopology",
     "MambaBlockTopology",
+    "MlpOnlyBlockTopology",
     "split_by_role",
 ]

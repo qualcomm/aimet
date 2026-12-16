@@ -39,11 +39,13 @@ from aimet_onnx.llm_topology.layer_roles import LinearRole
 from aimet_onnx.llm_topology.norm_detection import ActiveNorm
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
+    AttentionOnlyBlockTopology,
     BlockKind,
     HyperConnectionBlockTopology,
     LinearGroup,
     LlmTopology,
     MambaBlockTopology,
+    MlpOnlyBlockTopology,
 )
 
 
@@ -202,6 +204,32 @@ class IrHyperConnectionBlockTopology(IrBlockTopology):
 
 
 @dataclass
+class IrAttentionOnlyBlockTopology(IrBlockTopology):
+    """Attention projections and dynamic attention MatMuls, with no MLP.
+
+    Fields as in :class:`IrAttentionBlockTopology`.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.ATTENTION_ONLY
+    qkv: IrLinearGroup = field(default_factory=IrLinearGroup)
+    o_proj: List[onnx_ir.Node] = field(default_factory=list)
+    qk_matmul: List[onnx_ir.Node] = field(default_factory=list)
+    attn_v_matmul: List[onnx_ir.Node] = field(default_factory=list)
+
+
+@dataclass
+class IrMlpOnlyBlockTopology(IrBlockTopology):
+    """MLP projections, with no attention.
+
+    Fields as in :class:`IrAttentionBlockTopology`.
+    """
+
+    kind: ClassVar[BlockKind] = BlockKind.MLP_ONLY
+    gate_up: IrLinearGroup = field(default_factory=IrLinearGroup)
+    down_proj: List[onnx_ir.Node] = field(default_factory=list)
+
+
+@dataclass
 class IrLlmTopology:
     """Topology of an ONNX decoder-stack model: blocks + backbone-level roles + dims.
 
@@ -236,6 +264,8 @@ class IrLlmTopology:
             IrAttentionBlockTopology,
             IrMambaBlockTopology,
             IrHyperConnectionBlockTopology,
+            IrAttentionOnlyBlockTopology,
+            IrMlpOnlyBlockTopology,
         ]
     ] = field(default_factory=list)
     past_key_input_names: List[str] = field(default_factory=list)
@@ -308,6 +338,22 @@ def resolve_topology(
                 attn_mix=_resolve_group(block.attn_mix, nodes),
                 mlp_mix=_resolve_group(block.mlp_mix, nodes),
                 num_streams=block.num_streams,
+                residual_input=residual_input,
+                residual_output=residual_output,
+            )
+        elif isinstance(block, AttentionOnlyBlockTopology):
+            resolved_block = IrAttentionOnlyBlockTopology(
+                qkv=_resolve_group(block.qkv, nodes),
+                o_proj=_resolve_nodes(block.o_proj, nodes),
+                qk_matmul=_resolve_nodes(block.qk_matmul, nodes),
+                attn_v_matmul=_resolve_nodes(block.attn_v_matmul, nodes),
+                residual_input=residual_input,
+                residual_output=residual_output,
+            )
+        elif isinstance(block, MlpOnlyBlockTopology):
+            resolved_block = IrMlpOnlyBlockTopology(
+                gate_up=_resolve_group(block.gate_up, nodes),
+                down_proj=_resolve_nodes(block.down_proj, nodes),
                 residual_input=residual_input,
                 residual_output=residual_output,
             )
@@ -406,11 +452,13 @@ def _resolve_value(
 __all__ = [
     "IrActiveNorm",
     "IrAttentionBlockTopology",
+    "IrAttentionOnlyBlockTopology",
     "IrBlockTopology",
     "IrHyperConnectionBlockTopology",
     "IrLinearGroup",
     "IrLlmTopology",
     "IrMambaBlockTopology",
+    "IrMlpOnlyBlockTopology",
     "resolve_active_norms",
     "resolve_topology",
 ]

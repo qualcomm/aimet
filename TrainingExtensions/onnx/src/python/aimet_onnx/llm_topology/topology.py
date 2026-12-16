@@ -72,10 +72,13 @@ from aimet_onnx.llm_topology.norm_detection import (
 )
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
+    AttentionOnlyBlockTopology,
+    BlockKind,
     HyperConnectionBlockTopology,
     LinearGroup,
     LlmTopology,
     MambaBlockTopology,
+    MlpOnlyBlockTopology,
 )
 
 _logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.LlmTopology)
@@ -441,6 +444,10 @@ def analyze_llm_topology(
       block's q/k/v (gate/up) must be exactly the weighted linears its input
       (post-attention) norm feeds, o_proj and down_proj must be the linears
       writing the residual stream, and the final norm must feed exactly lm_head.
+      A block of any other kind has one norm, which must feed exactly its input
+      projections (q/k/v, gate/up or the mixer's in_proj), while its output
+      projection (o_proj, down_proj or out_proj) must be the only linear writing
+      the residual stream.
 
     :param model: ONNX ModelProto to analyze. May be a float export or a
         ``QuantizationSimModel`` graph. Not mutated. A dynamo export must first
@@ -706,7 +713,8 @@ def _build_named_topology(
         return norm
 
     input_norms = [active_norm(block.input_norm) for block in match.blocks]
-    # None for a Mamba block, whose only norm is its input norm.
+    # None for every kind but attention + MLP: other blocks' only norm is their
+    # input norm.
     post_attention_norms = [
         active_norm(block.post_attention_norm) if block.post_attention_norm else None
         for block in match.blocks
@@ -731,8 +739,8 @@ def _build_named_topology(
         input_norm, post_attention_norm = input_norms[i], post_attention_norms[i]
         label = f"Block {i} (layer {block.layer_id})"
 
-        if post_attention_norm is None:
-            mamba_block, mamba_problems = _build_mamba_block(
+        if block.kind is not BlockKind.ATTENTION:
+            single_norm_block, block_problems = _SINGLE_NORM_BLOCK_BUILDERS[block.kind](
                 block,
                 label,
                 input_norm,
@@ -742,8 +750,8 @@ def _build_named_topology(
                 node_by_output,
                 topo_index,
             )
-            problems += mamba_problems
-            result.blocks.append(mamba_block)
+            problems += block_problems
+            result.blocks.append(single_norm_block)
             continue
 
         qkv = _named_group(block, _QKV_ROLES, topo_index, node_by_name)
@@ -906,6 +914,116 @@ def _build_mamba_block(
         ),
         problems,
     )
+
+
+def _build_attention_only_block(
+    block: BlockMatch,
+    label: str,
+    input_norm: ActiveNorm,
+    residual_input: str,
+    residual_output: str,
+    node_by_name: Dict[str, onnx_ir.Node],
+    node_by_output: Dict[str, onnx_ir.Node],
+    topo_index: Dict[onnx_ir.Node, int],
+) -> Tuple[AttentionOnlyBlockTopology, List[str]]:
+    """Build one :attr:`~.topology_types.BlockKind.ATTENTION_ONLY` block and cross-check it against the graph.
+
+    The attention half of an attention + MLP block: q/k/v read the residual
+    stream through the block's one norm and o_proj writes it back.
+
+    :return: The block, and every problem found.
+    """
+    qkv = _named_group(block, _QKV_ROLES, topo_index, node_by_name)
+    o_proj = block.linears[LinearRole.O_PROJ]
+    writers = _find_nearest_upstream_linears(
+        residual_output, input_norm.input_tensor, node_by_output, topo_index
+    )
+    problems = _compare(
+        f"{label}: q/k/v", qkv.linears, "norm consumers", input_norm.downstream_linears
+    )
+    problems += _compare(
+        f"{label}: o_proj",
+        o_proj,
+        "attention residual writers",
+        ir_analysis.node_names(writers),
+    )
+    qk_matmul, attn_v_matmul = _find_attention_matmuls(
+        [node_by_name[name] for name in qkv.linears],
+        [node_by_name[name] for name in o_proj],
+        topo_index,
+    )
+    if not qk_matmul or not attn_v_matmul:
+        _logger.debug(
+            "%s: dynamic attention MatMuls not found (qk=%s, attn_v=%s); "
+            "attention may be a fused op.",
+            label,
+            qk_matmul,
+            attn_v_matmul,
+        )
+    return (
+        AttentionOnlyBlockTopology(
+            qkv=qkv,
+            o_proj=list(o_proj),
+            qk_matmul=ir_analysis.node_names(qk_matmul),
+            attn_v_matmul=ir_analysis.node_names(attn_v_matmul),
+            residual_input=residual_input,
+            residual_output=residual_output,
+        ),
+        problems,
+    )
+
+
+def _build_mlp_only_block(
+    block: BlockMatch,
+    label: str,
+    input_norm: ActiveNorm,
+    residual_input: str,
+    residual_output: str,
+    node_by_name: Dict[str, onnx_ir.Node],
+    node_by_output: Dict[str, onnx_ir.Node],
+    topo_index: Dict[onnx_ir.Node, int],
+) -> Tuple[MlpOnlyBlockTopology, List[str]]:
+    """Build one :attr:`~.topology_types.BlockKind.MLP_ONLY` block and cross-check it against the graph.
+
+    The MLP half of an attention + MLP block: gate/up read the residual stream
+    through the block's one norm and down_proj writes it back.
+
+    :return: The block, and every problem found.
+    """
+    gate_up = _named_group(block, _GATE_UP_ROLES, topo_index, node_by_name)
+    down_proj = block.linears[LinearRole.DOWN_PROJ]
+    writers = _find_nearest_upstream_linears(
+        residual_output, input_norm.input_tensor, node_by_output, topo_index
+    )
+    problems = _compare(
+        f"{label}: gate/up",
+        gate_up.linears,
+        "norm consumers",
+        input_norm.downstream_linears,
+    )
+    problems += _compare(
+        f"{label}: down_proj",
+        down_proj,
+        "MLP residual writers",
+        ir_analysis.node_names(writers),
+    )
+    return (
+        MlpOnlyBlockTopology(
+            gate_up=gate_up,
+            down_proj=list(down_proj),
+            residual_input=residual_input,
+            residual_output=residual_output,
+        ),
+        problems,
+    )
+
+
+#: Builder of each block kind with one norm.
+_SINGLE_NORM_BLOCK_BUILDERS = {
+    BlockKind.MAMBA: _build_mamba_block,
+    BlockKind.ATTENTION_ONLY: _build_attention_only_block,
+    BlockKind.MLP_ONLY: _build_mlp_only_block,
+}
 
 
 #: Roles of the attention read group, and of the MLP read group. A block has
@@ -1113,7 +1231,7 @@ def _infer_hidden_size(ir_model: onnx_ir.Model, role_map: LlmTopology) -> int:
     # Conv 1x1 stores W [vocab, hidden, 1, 1] -> hidden = shape[1].
     candidates = list(role_map.lm_head)
     for block in role_map.blocks:
-        if isinstance(block, AttentionBlockTopology):
+        if isinstance(block, (AttentionBlockTopology, AttentionOnlyBlockTopology)):
             candidates.extend(block.qkv.linears)
         elif isinstance(block, MambaBlockTopology):
             candidates.extend(block.mixer.linears)
@@ -1122,6 +1240,8 @@ def _infer_hidden_size(ir_model: onnx_ir.Model, role_map: LlmTopology) -> int:
             # channels), so they would report the wrong size. embed_tokens or
             # lm_head give that of one stream.
             continue
+        elif isinstance(block, MlpOnlyBlockTopology):
+            candidates.extend(block.gate_up.linears)
         else:
             raise TypeError(f"Unsupported block topology: {type(block).__name__}")
     for linear_name in candidates:

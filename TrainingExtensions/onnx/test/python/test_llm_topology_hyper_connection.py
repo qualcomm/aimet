@@ -10,6 +10,7 @@ layer 1, a final mixer and lm_head, and no active norm anywhere.
 
 import copy
 import io
+import re
 
 import onnx
 import onnx_ir
@@ -222,13 +223,12 @@ class TestRejections:
             analyze_llm_topology(renamed, _MODEL_TYPE)
 
     def test_spinquant_and_adascale_reject_hyper_connection_blocks(self, topology):
-        with pytest.raises(
-            ValueError, match=r"hyper-connection blocks .* SpinQuant does not support"
-        ):
+        unsupported = re.escape(
+            str({i: "hyper_connection" for i in range(_NUM_LAYERS)})
+        )
+        with pytest.raises(ValueError, match=r"SpinQuant .*" + unsupported):
             spinquant_validate_topology(topology)
-        with pytest.raises(
-            ValueError, match=r"hyper-connection blocks .* AdaScale does not support"
-        ):
+        with pytest.raises(ValueError, match=r"AdaScale .*" + unsupported):
             adascale_block_boundaries(topology)
 
 

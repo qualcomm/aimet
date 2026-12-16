@@ -31,6 +31,9 @@ rest by name. The by-name analysis on top of the matches:
 * :class:`TestMamba2Patterns` / :class:`TestAnalyzeMamba2` — Mamba2, whose blocks
   are :attr:`~.topology_types.BlockKind.MAMBA` state-space mixers rather than
   attention + MLP.
+* :class:`TestNemotronHPatterns` / :class:`TestAnalyzeNemotronH` — NemotronH,
+  a hybrid stack whose layers are each one kind: Mamba2, attention only, or MLP
+  only.
 """
 
 import copy
@@ -78,13 +81,17 @@ from aimet_onnx.llm_topology.hf_patterns import (
 )
 from aimet_onnx.llm_topology.layer_roles import LinearRole
 from aimet_onnx.llm_topology.ir_adapter import (
+    IrAttentionOnlyBlockTopology,
     IrMambaBlockTopology,
+    IrMlpOnlyBlockTopology,
     resolve_topology,
 )
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
+    AttentionOnlyBlockTopology,
     BlockKind,
     MambaBlockTopology,
+    MlpOnlyBlockTopology,
 )
 from aimet_onnx.spinquant.spinquant import (
     _validate_topology as spinquant_validate_topology,
@@ -92,6 +99,7 @@ from aimet_onnx.spinquant.spinquant import (
 from aimet_onnx.adascale.adascale_optimizer import (
     _block_boundaries_from_topology as adascale_block_boundaries,
 )
+from aimet_onnx.llm_configurator.llm_configurator import _collect_all_projections
 
 from .models.transformer_blocks import qwen3_causal_lm
 
@@ -1536,6 +1544,20 @@ class TestMamba2Patterns:
                 get_hf_model_patterns("mamba2"),
             )
 
+    def test_missing_projection_is_reported_by_field(self):
+        """One block kind leaves nothing to tell apart, so a missing out_proj is
+        named, not reported as a layer of no kind."""
+        cfg = _config("Mamba2Config", **_TINY_MAMBA2_CONFIG)
+        nodes = _module_nodes(
+            _meta_model("AutoModelForCausalLM", cfg),
+            exclude=("backbone.layers.1.mixer.out_proj",),
+        )
+        with pytest.raises(
+            NamedLayerMatchError,
+            match=r"layer 1: expected exactly one mixer_out_proj, matched \[\]",
+        ):
+            match_module_nodes(nodes, get_hf_model_patterns("mamba2"))
+
     def test_registered_model_type_is_the_hf_config_model_type(self):
         assert _config("Mamba2Config").model_type == "mamba2"
 
@@ -1631,10 +1653,259 @@ class TestAnalyzeMamba2:
     def test_spinquant_and_adascale_reject_mamba_blocks(self, topology):
         """Their passes read only attention/MLP fields; a Mamba block must not pass silently."""
         with pytest.raises(
-            ValueError, match=r"Mamba blocks .* SpinQuant does not support"
+            ValueError, match=r"SpinQuant supports only attention \+ MLP blocks"
         ):
             spinquant_validate_topology(topology)
         with pytest.raises(
-            ValueError, match=r"Mamba blocks .* AdaScale does not support"
+            ValueError, match=r"AdaScale supports only attention \+ MLP blocks"
         ):
             adascale_block_boundaries(topology)
+
+
+#: Tiny NemotronH: one layer of each kind, Mamba2 first as in the real models.
+_TINY_NEMOTRON_H_CONFIG = dict(
+    hybrid_override_pattern="M-*",
+    hidden_size=64,
+    intermediate_size=96,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=16,
+    mamba_num_heads=8,
+    mamba_head_dim=8,
+    ssm_state_size=16,
+    n_groups=2,
+    chunk_size=8,
+    vocab_size=128,
+    tie_word_embeddings=False,
+)
+
+#: Projections of each tiny NemotronH layer, by role, relative to its ``mixer``.
+_NEMOTRON_H_LAYER_LINEARS = [
+    {
+        LinearRole.MIXER_IN_PROJ: "in_proj",
+        LinearRole.MIXER_OUT_PROJ: "out_proj",
+    },
+    {LinearRole.UP_PROJ: "up_proj", LinearRole.DOWN_PROJ: "down_proj"},
+    {
+        LinearRole.Q_PROJ: "q_proj",
+        LinearRole.K_PROJ: "k_proj",
+        LinearRole.V_PROJ: "v_proj",
+        LinearRole.O_PROJ: "o_proj",
+    },
+]
+_NEMOTRON_H_LAYER_KINDS = [
+    BlockKind.MAMBA,
+    BlockKind.MLP_ONLY,
+    BlockKind.ATTENTION_ONLY,
+]
+
+
+def _nemotron_h_config():
+    return _config("NemotronHConfig", **_TINY_NEMOTRON_H_CONFIG)
+
+
+@pytest.fixture(scope="module")
+def nemotron_h_onnx():
+    """``(torch model, dynamo export)`` of a tiny NemotronH.
+
+    Dynamo only: torchscript cannot export HF's Mamba2 scan (``aten::diff``).
+    """
+    if not _onnxscript_supports_mamba2_dynamo():
+        pytest.skip("dynamo export of Mamba2 needs onnxscript >= 0.7")
+    torch.manual_seed(0)
+    model = transformers.NemotronHForCausalLM(_nemotron_h_config()).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(("norm.weight", "norm_f.weight")):
+                param.copy_(torch.rand_like(param) + 0.5)
+    input_ids = torch.randint(0, model.config.vocab_size, (1, _SEQ))
+    onnx_model = _export_to_onnx(
+        _Mamba2LogitsWrapper(model),
+        (input_ids,),
+        input_names=["input_ids"],
+        opset_version=18,
+        dynamo=True,
+    )
+    return model, fix_node_names_pass(onnx_model)
+
+
+class TestNemotronHPatterns:
+    """The nemotron_h table against the real transformers module tree."""
+
+    @staticmethod
+    def _module_nodes():
+        return _module_nodes(_meta_model("AutoModelForCausalLM", _nemotron_h_config()))
+
+    def test_causal_lm_matches_each_layer_to_its_kind(self):
+        match = match_module_nodes(
+            self._module_nodes(), get_hf_model_patterns("nemotron_h")
+        )
+
+        assert match.decoder_prefix == "model"
+        assert [b.kind for b in match.blocks] == _NEMOTRON_H_LAYER_KINDS
+        for block, linears in zip(match.blocks, _NEMOTRON_H_LAYER_LINEARS):
+            layer = f"model.layers.{block.layer_id}"
+            assert block.input_norm == f"/{layer}.norm/Op"
+            assert block.post_attention_norm is None
+            assert block.linears == {
+                role: [f"/{layer}.mixer.{name}/Op"] for role, name in linears.items()
+            }
+        assert match.embed_tokens == "/model.embeddings/Op"
+        assert match.final_norm == "/model.norm_f/Op"
+        assert match.lm_head == "/lm_head/Op"
+
+    def test_layer_with_projections_of_no_kind_is_rejected(self):
+        """A q_proj in the MLP layer makes it neither MLP-only nor attention-only."""
+        stray = "model.layers.1.mixer.q_proj"
+        nodes = self._module_nodes() + [
+            ModuleNode(f"/{stray}/Op", stray, ModuleKind.LINEAR)
+        ]
+        with pytest.raises(
+            NamedLayerMatchError,
+            match=r"layer 1: its projections \['down_proj', 'q_proj', 'up_proj'\] "
+            r"are those of no block kind",
+        ):
+            match_module_nodes(nodes, get_hf_model_patterns("nemotron_h"))
+
+    @pytest.mark.parametrize("model_type", sorted(hf_patterns._HF_MODEL_PATTERNS))
+    def test_kinds_of_every_table_have_distinct_projections(self, model_type):
+        """A layer's kind is the one whose projections it has, so no two kinds of
+        one table may share them."""
+        patterns = get_hf_model_patterns(model_type)
+        role_sets = [frozenset(patterns.linears_of(k)) for k in patterns.block_kinds]
+        assert len(set(role_sets)) == len(role_sets)
+
+    def test_registered_model_type_is_the_hf_config_model_type(self):
+        assert _nemotron_h_config().model_type == "nemotron_h"
+
+
+@pytest.mark.skip_on_windows_amd64("torch.onnx export is not supported on Windows")
+class TestAnalyzeNemotronH:
+    """analyze_llm_topology on a tiny real NemotronH export."""
+
+    @pytest.fixture(scope="class")
+    def topology(self, nemotron_h_onnx):
+        _, onnx_model = nemotron_h_onnx
+        return analyze_llm_topology(onnx_model, "nemotron_h")
+
+    @staticmethod
+    def _proj(layer_id, name):
+        return _node_prefix(f"model.layers.{layer_id}.mixer.{name}") + "/MatMul"
+
+    def test_each_block_has_its_layers_kind_and_projections(self, topology):
+        mamba, mlp, attention = topology.blocks
+        assert [b.kind for b in topology.blocks] == _NEMOTRON_H_LAYER_KINDS
+
+        assert isinstance(mamba, MambaBlockTopology)
+        assert mamba.mixer.linears == [self._proj(0, "in_proj")]
+        assert mamba.mixer_out_proj == [self._proj(0, "out_proj")]
+
+        assert isinstance(mlp, MlpOnlyBlockTopology)
+        assert mlp.gate_up.linears == [self._proj(1, "up_proj")]
+        assert mlp.gate_up.role(LinearRole.UP_PROJ) == mlp.gate_up.linears
+        assert mlp.down_proj == [self._proj(1, "down_proj")]
+        assert not hasattr(mlp, "qkv")
+
+        assert isinstance(attention, AttentionOnlyBlockTopology)
+        assert attention.qkv.linears == [
+            self._proj(2, name) for name in ("q_proj", "k_proj", "v_proj")
+        ]
+        assert attention.o_proj == [self._proj(2, "o_proj")]
+        assert len(attention.qk_matmul) == len(attention.attn_v_matmul) == 1
+        assert not hasattr(attention, "gate_up")
+
+    def test_model_level_roles_and_dims(self, nemotron_h_onnx, topology):
+        model, _ = nemotron_h_onnx
+        assert topology.embed_tokens == [_node_prefix("model.embeddings") + "/Gather"]
+        assert topology.lm_head == [_node_prefix("lm_head") + "/MatMul"]
+        assert topology.hidden_size == model.config.hidden_size
+        assert topology.head_dim is None  # no KV cache
+
+    def test_active_norms_are_each_blocks_norm_then_norm_f(self, topology):
+        expected = [f"model.layers.{i}.norm" for i in range(3)] + ["model.norm_f"]
+        assert [n.norm for n in topology.active_norms] == [
+            _norm_node(path) for path in expected
+        ]
+        mamba, mlp, attention = topology.blocks
+        assert [n.downstream_linears for n in topology.active_norms] == [
+            mamba.mixer.linears,
+            mlp.gate_up.linears,
+            attention.qkv.linears,
+            topology.lm_head,
+        ]
+
+    def test_residual_stream_chains_through_the_blocks(self, topology):
+        norm_inputs = [n.input_tensor for n in topology.active_norms]
+        assert [b.residual_input for b in topology.blocks] == norm_inputs[:-1]
+        assert [b.residual_output for b in topology.blocks] == norm_inputs[1:]
+
+    def test_ir_resolution_keeps_each_kind(self, nemotron_h_onnx, topology):
+        _, onnx_model = nemotron_h_onnx
+        mamba, mlp, attention = resolve_topology(
+            topology, onnx_ir.from_proto(onnx_model)
+        ).blocks
+        _, mlp_names, attention_names = topology.blocks
+        assert isinstance(mamba, IrMambaBlockTopology)
+        assert isinstance(mlp, IrMlpOnlyBlockTopology)
+        assert [n.name for n in mlp.gate_up.nodes] == mlp_names.gate_up.linears
+        assert [n.name for n in mlp.down_proj] == mlp_names.down_proj
+        assert isinstance(attention, IrAttentionOnlyBlockTopology)
+        assert [n.name for n in attention.qkv.nodes] == attention_names.qkv.linears
+        assert [n.name for n in attention.o_proj] == attention_names.o_proj
+        assert [n.name for n in attention.qk_matmul] == attention_names.qk_matmul
+        assert [
+            n.name for n in attention.attn_v_matmul
+        ] == attention_names.attn_v_matmul
+
+    @pytest.mark.parametrize(
+        "layer_id, first, second, error",
+        [
+            (
+                1,
+                "up_proj",
+                "down_proj",
+                r"Block 1 .*: gate/up by name .* != norm consumers",
+            ),
+            (2, "q_proj", "o_proj", r"Block 2 .*: q/k/v by name .* != norm consumers"),
+        ],
+    )
+    def test_swapped_projections_are_rejected(
+        self, nemotron_h_onnx, layer_id, first, second, error
+    ):
+        """Names swapped within a block: only the cross-checks catch it."""
+        _, onnx_model = nemotron_h_onnx
+        swapped = _swap_node_names(
+            onnx_model, self._proj(layer_id, first), self._proj(layer_id, second)
+        )
+        with pytest.raises(ValueError, match=error):
+            analyze_llm_topology(swapped, "nemotron_h")
+
+    def test_residual_writers_swapped_across_blocks_are_rejected(self, nemotron_h_onnx):
+        """The MLP block's down_proj and the attention block's o_proj keep their
+        norm consumers, so only the residual-writer checks see the swap."""
+        _, onnx_model = nemotron_h_onnx
+        swapped = _swap_node_names(
+            onnx_model, self._proj(1, "down_proj"), self._proj(2, "o_proj")
+        )
+        error = r"Block 1 .*: down_proj by name .* != MLP residual writers"
+        with pytest.raises(ValueError, match=error):
+            analyze_llm_topology(swapped, "nemotron_h")
+
+    def test_spinquant_and_adascale_reject_hybrid_blocks(self, topology):
+        """Each names every block it cannot handle, by kind."""
+        unsupported = r"\{0: 'mamba', 1: 'mlp_only', 2: 'attention_only'\}"
+        with pytest.raises(ValueError, match=r"SpinQuant .*" + unsupported):
+            spinquant_validate_topology(topology)
+        with pytest.raises(ValueError, match=r"AdaScale .*" + unsupported):
+            adascale_block_boundaries(topology)
+
+    def test_projections_of_every_kind_are_collected(self, topology):
+        mamba, mlp, attention = topology.blocks
+        assert _collect_all_projections(topology) == [
+            *mamba.mixer.linears,
+            *mamba.mixer_out_proj,
+            *mlp.gate_up.linears,
+            *mlp.down_proj,
+            *attention.qkv.linears,
+            *attention.o_proj,
+        ]
