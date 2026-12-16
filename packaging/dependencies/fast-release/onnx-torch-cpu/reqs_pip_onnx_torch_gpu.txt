@@ -24,7 +24,8 @@ safetensors==0.5.3
 scikit-learn
 scipy
 tensorboard
-torch
+# 2.16 removes torch.jit.trace
+torch<2.16
 # torchvision 0.29.2 has no cu126 build; its PyPI wheel needs CUDA 13
 torchvision<0.29.2
 tqdm

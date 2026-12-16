@@ -19,6 +19,7 @@ safetensors
 scikit-learn
 scipy
 tensorboard
-torch
+# 2.16 removes torch.jit.trace
+torch<2.16
 torchvision
 tqdm
