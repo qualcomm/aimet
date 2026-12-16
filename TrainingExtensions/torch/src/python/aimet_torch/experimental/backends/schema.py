@@ -51,16 +51,41 @@ class FixedRange(_FixedRange):
                 # Skip applying constraints
                 return
 
-            if not isinstance(qdq_module, QuantizeDequantize):
+            if not isinstance(
+                qdq_module, (QuantizeDequantize, QuantizeDequantizePlaceholder)
+            ):
                 raise RuntimeError(
-                    f"Expected QuantizeDequantize, got {type(qdq_module)}"
+                    "Expected QuantizeDequantize or QuantizeDequantizePlaceholder, "
+                    f"got {type(qdq_module)}"
                 )
 
-            qdq_module.set_range(self.min, self.max)
-            qdq_module.allow_overwrite(
-                min=self.min is None,
-                max=self.max is None,
-            )
+            if self.min is not None or self.max is not None:
+                if isinstance(qdq_module, QuantizeDequantizePlaceholder):
+                    raise RuntimeError(
+                        "QuantizeDequantizePlaceholder doesn't support fixing min/max range."
+                    )
+                else:
+                    qdq_module.set_range(self.min, self.max)
+                    qdq_module.allow_overwrite(
+                        min=self.min is None,
+                        max=self.max is None,
+                    )
+
+            if self.zero_point is not None:
+                symmetric_zero_point = round((qdq_module.qmin + qdq_module.qmax) / 2)
+
+                if self.zero_point == symmetric_zero_point:
+                    qdq_module.symmetric = True
+                else:
+                    # In theory, we could switch `qdq_module` into a scale-offset quantizer
+                    # and fix offset to -zero_point, but we don't do it for the following reasons:
+                    # 1. Scale-offset quantizer is not an officially documented feature
+                    # 2. Fixing zero_point is practically only useful for symmetric quantization
+                    raise ValueError(
+                        f"Cannot fix zero_point={self.zero_point} for {self.arg.name}: "
+                        f"only zero_point={symmetric_zero_point} is supported for "
+                        f"qmin={qdq_module.qmin}, qmax={qdq_module.qmax}"
+                    )
 
 
 @dataclass(frozen=True)
@@ -117,12 +142,10 @@ class qtype(_qtype):
             bitwidth = int(self.dtype[3:])
             qmin = -(2 ** (bitwidth - 1))
             qmax = 2 ** (bitwidth - 1) - 1
-            symmetric = True
         elif self.dtype.startswith("uint"):
             bitwidth = int(self.dtype[4:])
             qmin = 0
             qmax = 2**bitwidth - 1
-            symmetric = False
         else:
             raise NotImplementedError
 
@@ -138,7 +161,8 @@ class qtype(_qtype):
             shape=shape,
             qmin=qmin,
             qmax=qmax,
-            symmetric=symmetric,
+            # Symmetry will be overwritten later by FixedRange constraint
+            symmetric=False,
         )
 
 

@@ -20,8 +20,8 @@ ops:
     type_constraints:
       w8a8:
         input: uint8
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         running_mean: null
         running_var: null
         momentum: null
@@ -31,8 +31,8 @@ ops:
         $ret[2]: null  # ret[2] is always an empty tensor
       w8a16:
         input: uint16
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         running_mean: null
         running_var: null
         momentum: null
@@ -42,8 +42,8 @@ ops:
         $ret[2]: null  # ret[2] is always an empty tensor
       w16a16:
         input: uint16
-        weight: int16[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         running_mean: null
         running_var: null
         momentum: null
@@ -140,8 +140,8 @@ ops:
     type_constraints:
       w4a16:
         input: uint16
-        weight: int4[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int4[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         dilation: null
@@ -149,8 +149,8 @@ ops:
         $ret[0]: uint16
       w8a8:
         input: uint8
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         dilation: null
@@ -158,8 +158,8 @@ ops:
         $ret[0]: uint8
       w8a16:
         input: uint16
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         dilation: null
@@ -167,8 +167,8 @@ ops:
         $ret[0]: uint16
       w16a16:
         input: uint16
-        weight: int16[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         dilation: null
@@ -179,8 +179,8 @@ ops:
     type_constraints:
       w4a16:
         input: uint16
-        weight: int4[channel_axis=1]
-        bias: int32[channel_axis=0]
+        weight: int4[channel_axis=1, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         output_padding: null
@@ -189,8 +189,8 @@ ops:
         $ret[0]: uint16
       w8a8:
         input: uint8
-        weight: int8[channel_axis=1]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=1, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         output_padding: null
@@ -199,8 +199,8 @@ ops:
         $ret[0]: uint8
       w8a16:
         input: uint16
-        weight: int8[channel_axis=1]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=1, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         output_padding: null
@@ -209,8 +209,8 @@ ops:
         $ret[0]: uint16
       w16a16:
         input: uint16
-        weight: int16[channel_axis=1]
-        bias: int32[channel_axis=0]
+        weight: int16[channel_axis=1, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
         output_padding: null
@@ -338,7 +338,7 @@ ops:
       w8a8:
         input: uint8
         weight: uint8
-        bias: int32
+        bias: int32[zero_point=0]
         running_mean: null
         running_var: null
         use_input_stats: null
@@ -349,7 +349,7 @@ ops:
       w8a16:
         input: uint16
         weight: uint8
-        bias: int32
+        bias: int32[zero_point=0]
         running_mean: null
         running_var: null
         use_input_stats: null
@@ -360,7 +360,7 @@ ops:
       w16a16:
         input: uint16
         weight: uint16
-        bias: int32
+        bias: int32[zero_point=0]
         running_mean: null
         running_var: null
         use_input_stats: null
@@ -373,23 +373,23 @@ ops:
     type_constraints:
       w4a16:
         input: uint16
-        weight: int4[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int4[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         $ret[0]: uint16
       w8a8:
         input: uint8
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         $ret[0]: uint8
       w8a16:
         input: uint16
-        weight: int8[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int8[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         $ret[0]: uint16
       w16a16:
         input: uint16
-        weight: int16[channel_axis=0]
-        bias: int32[channel_axis=0]
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
         $ret[0]: uint16
 
   - op_type: aten::masked_scatter
@@ -412,11 +412,11 @@ ops:
     type_constraints:
       a8xa8:
         self: uint8
-        mat2: int8
+        mat2: int8[zero_point=0]
         $ret[0]: uint8
       a16xa8:
         self: uint16
-        mat2: int8
+        mat2: int8[zero_point=0]
         $ret[0]: uint16
 
   - op_type: aten::native_layer_norm
@@ -425,7 +425,7 @@ ops:
         input: uint8
         normalized_shape: null
         weight: uint8
-        bias: int32
+        bias: int32[zero_point=0]
         eps: null
         $ret[0]: uint8
         $ret[1]: null  # ret[1] is intermediate statistics
@@ -434,7 +434,7 @@ ops:
         input: uint16
         normalized_shape: null
         weight: uint8
-        bias: int32
+        bias: int32[zero_point=0]
         eps: null
         $ret[0]: uint16
         $ret[1]: null  # ret[1] is intermediate statistics

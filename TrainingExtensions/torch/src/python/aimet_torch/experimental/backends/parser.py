@@ -67,16 +67,17 @@ def _is_tensor_type(arg: torch.Argument) -> bool:
     return type_str in ("Tensor", "List[Tensor]", "Optional[Tensor]")
 
 
-_VALUE_CONSTRAINT_ATTRS = {"min": float, "max": float}
+_VALUE_CONSTRAINT_ATTRS = {"min": float, "max": float, "zero_point": int}
 _TYPE_CONSTRAINT_PATTERN = re.compile(r"^(?P<dtype>\w+)(?:\[(?P<attrs>.*)\])?$")
 _ATTR_PATTERN = re.compile(r"^(?P<key>\w+)\s*[:=]\s*(?P<value>.+)$")
 
 
-def parse_type_constraint(type_str: str) -> tuple[qtype, dict[str, float]]:
+def parse_type_constraint(type_str: str) -> tuple[qtype, dict[str, float | int]]:
     """
-    Parse a type constraint string that may embed a fixed value range, e.g.
-    "uint8[min=0.0, max=1.0]", into the underlying qtype ("uint8") and
-    the embedded bounds ({"min": 0.0, "max": 1.0}).
+    Parse a type constraint string that may embed a fixed value range and/or a fixed
+    zero_point, e.g. "uint8[min=0.0, max=1.0]" or "int8[zero_point=0]", into the
+    underlying qtype ("uint8"/"int8") and the embedded bounds
+    ({"min": 0.0, "max": 1.0} or {"zero_point": 0}).
 
     This is because the internal dataclass `qtype` is only meant to describe
     the runtime data type of a tensor, and does not include any value range information.
@@ -86,8 +87,8 @@ def parse_type_constraint(type_str: str) -> tuple[qtype, dict[str, float]]:
         type_str (str): The type constraint string to parse, e.g. "uint8[min=0.0, max=1.0]".
 
     Returns:
-        tuple[qtype, dict[str, float]]: A tuple containing the parsed qtype and
-        a dictionary of value constraints (min and/or max) if present.
+        tuple[qtype, dict[str, float | int]]: A tuple containing the parsed qtype and
+        a dictionary of value constraints (min, max, and/or zero_point) if present.
     """
     match = _TYPE_CONSTRAINT_PATTERN.match(type_str.strip())
     if match is None:
@@ -97,7 +98,7 @@ def parse_type_constraint(type_str: str) -> tuple[qtype, dict[str, float]]:
         return qtype.from_str(type_str), {}
 
     qtype_attrs = []
-    bounds: dict[str, float] = {}
+    bounds: dict[str, float | int] = {}
     for pair in match.group("attrs").split(","):
         pair = pair.strip()
         attr_match = _ATTR_PATTERN.match(pair)
@@ -242,7 +243,7 @@ def parse_aten_op(op_entry: dict) -> dict[str, set[OpSchema]]:
         _validate_against_aten_schema(torch_schema, type_constraint)
 
         args = {}
-        bounds_by_arg: dict[str, dict[str, float]] = {}
+        bounds_by_arg: dict[str, dict[str, float | int]] = {}
         for arg_name in itertools.chain(input_names, output_names):
             type_str = type_constraint.get(arg_name)
             if type_str:
@@ -263,6 +264,7 @@ def parse_aten_op(op_entry: dict) -> dict[str, set[OpSchema]]:
                 arg=args[arg_name],
                 min=bounds.get("min"),
                 max=bounds.get("max"),
+                zero_point=bounds.get("zero_point"),
             )
             for arg_name, bounds in bounds_by_arg.items()
         ) + tuple(

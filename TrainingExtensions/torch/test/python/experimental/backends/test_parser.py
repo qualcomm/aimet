@@ -21,8 +21,8 @@ op_type: aten::conv1d | aten::conv2d | aten::conv3d
 type_constraints:
   w8a8:
     input: uint8
-    weight: int8[channel_axis=0]
-    bias: int32[channel_axis=0]
+    weight: int8[channel_axis=0, zero_point=0]
+    bias: int32[channel_axis=0, zero_point=0]
     stride: null
     padding: null
     dilation: null
@@ -30,8 +30,8 @@ type_constraints:
     $ret[0]: uint8
   w8a16:
     input: uint16
-    weight: int8[channel_axis=0]
-    bias: int32[channel_axis=0]
+    weight: int8[channel_axis=0, zero_point=0]
+    bias: int32[channel_axis=0, zero_point=0]
     stride: null
     padding: null
     dilation: null
@@ -39,8 +39,8 @@ type_constraints:
     $ret[0]: uint16
   w16a16:
     input: uint16
-    weight: int16[channel_axis=0]
-    bias: int32[channel_axis=0]
+    weight: int16[channel_axis=0, zero_point=0]
+    bias: int32[channel_axis=0, zero_point=0]
     stride: null
     padding: null
     dilation: null
@@ -77,7 +77,24 @@ type_constraints:
                     outputs=(Argument(name="$ret[0]", qtype=qtype("uint8")),),
                     tag="w8a8",
                 ),
-                value_constraints=(),
+                value_constraints=(
+                    FixedRange(
+                        arg=Argument(
+                            name="weight",
+                            qtype=qtype("int8", channel_axis=0),
+                            role="weight",
+                        ),
+                        zero_point=0,
+                    ),
+                    FixedRange(
+                        arg=Argument(
+                            name="bias",
+                            qtype=qtype("int32", channel_axis=0),
+                            role="bias",
+                        ),
+                        zero_point=0,
+                    ),
+                ),
             ),
             # W8A16 per-channel
             OpSchema(
@@ -104,7 +121,24 @@ type_constraints:
                     outputs=(Argument(name="$ret[0]", qtype=qtype("uint16")),),
                     tag="w8a16",
                 ),
-                value_constraints=(),
+                value_constraints=(
+                    FixedRange(
+                        arg=Argument(
+                            name="weight",
+                            qtype=qtype("int8", channel_axis=0),
+                            role="weight",
+                        ),
+                        zero_point=0,
+                    ),
+                    FixedRange(
+                        arg=Argument(
+                            name="bias",
+                            qtype=qtype("int32", channel_axis=0),
+                            role="bias",
+                        ),
+                        zero_point=0,
+                    ),
+                ),
             ),
             # W16A16 per-channel
             OpSchema(
@@ -131,7 +165,24 @@ type_constraints:
                     outputs=(Argument(name="$ret[0]", qtype=qtype("uint16")),),
                     tag="w16a16",
                 ),
-                value_constraints=(),
+                value_constraints=(
+                    FixedRange(
+                        arg=Argument(
+                            name="weight",
+                            qtype=qtype("int16", channel_axis=0),
+                            role="weight",
+                        ),
+                        zero_point=0,
+                    ),
+                    FixedRange(
+                        arg=Argument(
+                            name="bias",
+                            qtype=qtype("int32", channel_axis=0),
+                            role="bias",
+                        ),
+                        zero_point=0,
+                    ),
+                ),
             ),
         }
 

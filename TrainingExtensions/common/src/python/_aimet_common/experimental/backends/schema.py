@@ -103,12 +103,22 @@ class Argument:
 @dataclass(frozen=True)
 class FixedRange:
     arg: Argument
-    min: float | None
-    max: float | None
+    min: float | None = None
+    max: float | None = None
+    zero_point: int | None = None
 
     def __post_init__(self):
-        if self.min is None and self.max is None:
-            raise ValueError("At least one of min or max must be specified")
+        if self.min is None and self.max is None and self.zero_point is None:
+            raise ValueError(
+                "At least one of min, max, or zero_point must be specified"
+            )
+
+        if (
+            self.min is not None
+            and self.max is not None
+            and self.zero_point is not None
+        ):
+            raise ValueError("At most two of min, max, and zero_point can be specified")
 
         if self.min is not None and self.max is not None and self.min > self.max:
             raise ValueError(f"min {self.min} cannot be greater than max {self.max}")
