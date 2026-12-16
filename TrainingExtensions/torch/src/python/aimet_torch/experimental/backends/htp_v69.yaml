@@ -4,11 +4,13 @@ ops:
   # Wildcard for all op_types that are not explicitly listed below
   - op_type: "*"
     type_constraints:
+      fp: {"*": null}
       a8: {"*": uint8}
       a16: {"*": uint16}
 
   - op_type: aten::_log_softmax
     type_constraints:
+      fp: {"*": null}
       a8:
         "*": uint8
         $ret[0]: uint8[max=0.0]
@@ -18,6 +20,7 @@ ops:
 
   - op_type: aten::_native_batch_norm_legit_no_training
     type_constraints:
+      fp: {"*": null}
       w8a8:
         input: uint8
         weight: int8[channel_axis=0, zero_point=0]
@@ -54,6 +57,7 @@ ops:
 
   - op_type: aten::_softmax | aten::sigmoid
     type_constraints:
+      fp: {"*": null}
       a8:
         "*": uint8
         $ret[0]: uint8[min=0.0, max=1.0]
@@ -101,6 +105,7 @@ ops:
       | aten::upsample_nearest2d.vec
       | aten::view
     type_constraints:
+      fp: {"*": null}
       a8: {"*": uint8}
       a16: {"*": uint16}
     value_contraints:
@@ -109,6 +114,7 @@ ops:
 
   - op_type: aten::any
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         $ret[0]: null
@@ -118,6 +124,7 @@ ops:
 
   - op_type: aten::asin
     type_constraints:
+      fp: {"*": null}
       a8:
         # Slightly discount input range to offset quantization error.
         # qdq(±1.0) can slightly exceed ±1.0, which leads to NaN output.
@@ -129,6 +136,7 @@ ops:
 
   - op_type: aten::atan
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         $ret[0]: uint8[min=-1.57, max=1.57]  # [-π/2, π/2]
@@ -138,6 +146,7 @@ ops:
 
   - op_type: aten::conv1d | aten::conv2d | aten::conv3d
     type_constraints:
+      fp: {"*": null}
       w4a16:
         input: uint16
         weight: int4[channel_axis=0, zero_point=0]
@@ -177,6 +186,7 @@ ops:
 
   - op_type: aten::conv_transpose1d | aten::conv_transpose2d.input | aten::conv_transpose3d.input
     type_constraints:
+      fp: {"*": null}
       w4a16:
         input: uint16
         weight: int4[channel_axis=1, zero_point=0]
@@ -220,6 +230,7 @@ ops:
 
   - op_type: aten::cos | aten::sin | aten::tanh
     type_constraints:
+      fp: {"*": null}
       a8:
         "*": uint8
         $ret[0]: uint8[min=-1.0, max=1.0]
@@ -229,6 +240,7 @@ ops:
 
   - op_type: aten::embedding
     type_constraints:
+      fp: {"*": null}
       a8:
         weight: uint8
         indices: null
@@ -255,6 +267,7 @@ ops:
       | aten::lt.Tensor
       | aten::ne.Tensor
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         other: uint8
@@ -269,6 +282,7 @@ ops:
 
   - op_type: aten::gather
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         dim: null
@@ -287,6 +301,7 @@ ops:
 
   - op_type: aten::index.Tensor
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         indices: null
@@ -301,6 +316,7 @@ ops:
 
   - op_type: aten::index_put
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         indices: null
@@ -319,6 +335,7 @@ ops:
 
   - op_type: aten::index_select
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         dim: null
@@ -335,6 +352,7 @@ ops:
 
   - op_type: aten::instance_norm
     type_constraints:
+      fp: {"*": null}
       w8a8:
         input: uint8
         weight: uint8
@@ -371,6 +389,7 @@ ops:
 
   - op_type: aten::linear
     type_constraints:
+      fp: {"*": null}
       w4a16:
         input: uint16
         weight: int4[channel_axis=0, zero_point=0]
@@ -394,6 +413,7 @@ ops:
 
   - op_type: aten::masked_scatter
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         mask: null
@@ -410,6 +430,7 @@ ops:
 
   - op_type: aten::mm | aten::bmm
     type_constraints:
+      fp: {"*": null}
       a8xa8:
         self: uint8
         mat2: int8[zero_point=0]
@@ -421,6 +442,7 @@ ops:
 
   - op_type: aten::native_layer_norm
     type_constraints:
+      fp: {"*": null}
       w8a8:
         input: uint8
         normalized_shape: null
@@ -451,6 +473,7 @@ ops:
 
   - op_type: aten::relu
     type_constraints:
+      fp: {"*": null}
       a8:
         "*": uint8
         $ret[0]: uint8[min=0.0]
@@ -463,6 +486,7 @@ ops:
 
   - op_type: aten::rms_norm
     type_constraints:
+      fp: {"*": null}
       w8a8:
         input: uint8
         normalized_shape: null
@@ -484,6 +508,7 @@ ops:
 
   - op_type: aten::scatter_add
     type_constraints:
+      fp: {"*": null}
       a8:
         self: uint8
         dim: null
@@ -502,6 +527,7 @@ ops:
 
   - op_type: aten::where.self
     type_constraints:
+      fp: {"*": null}
       a8:
         condition: null
         self: uint8

@@ -182,7 +182,17 @@ class OpSignature(_OpSignature):
     @classmethod
     @lru_cache(None)
     def allowed_tags(cls):
-        return {"w4a16", "w8a8", "w8a16", "w16a16", "a8", "a16", "a8xa8", "a16xa8"}
+        return {
+            "fp",
+            "w4a16",
+            "w8a8",
+            "w8a16",
+            "w16a16",
+            "a8",
+            "a16",
+            "a8xa8",
+            "a16xa8",
+        }
 
 
 _affine_operators = {

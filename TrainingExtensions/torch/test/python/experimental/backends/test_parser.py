@@ -525,6 +525,31 @@ type_constraints:
     }
 
 
+def test_fp_type_constraint():
+    # "fp" profile marks every tensor arg/output as unquantized (qtype=None),
+    # leaving the op in full floating point.
+    yaml_config = yaml.safe_load("""
+op_type: aten::relu
+type_constraints:
+  fp: {"*": null}
+""")
+    schemas = parse_aten_op(yaml_config)
+    assert len(schemas) == 1
+    schemas = schemas.pop("aten::relu")
+    assert schemas == {
+        OpSchema(
+            signature=OpSignature(
+                domain="aten",
+                op_type="relu",
+                inputs=(Argument(name="self", qtype=None),),
+                outputs=(Argument(name="$ret[0]", qtype=None),),
+                tag="fp",
+            ),
+            value_constraints=(),
+        ),
+    }
+
+
 def test_aten_op_invalid_tag():
     yaml_config = yaml.safe_load("""
 op_type: aten::relu
