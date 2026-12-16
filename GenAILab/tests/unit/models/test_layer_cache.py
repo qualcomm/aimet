@@ -542,3 +542,45 @@ class TestCarriedStates:
     def test_to_legacy_cache_groups_by_layer(self):
         carried = CarriedStates.from_flat_list(self._flat(7), self._descs())
         assert [len(layer) for layer in carried.to_legacy_cache()] == [2, 3, 1]
+
+
+class TestNemotronHStates:
+    """NemotronH: Mamba2 layers carry conv + SSM state, MLP layers carry nothing."""
+
+    @staticmethod
+    def _cfg():
+        @dataclass
+        class Cfg:
+            num_hidden_layers: int = 3
+            num_attention_heads: int = 4
+            num_key_value_heads: int = 2
+            hidden_size: int = 64
+            head_dim: int = 16
+            layer_types: tuple = ("linear_attention", "mlp", "full_attention")
+            mamba_num_heads: int = 8
+            mamba_head_dim: int = 4
+            ssm_state_size: int = 16
+            n_groups: int = 2
+            conv_kernel: int = 4
+
+        return Cfg()
+
+    def test_mamba2_state_shapes(self):
+        mamba, _, _ = build_layer_cache_descriptors(self._cfg())
+        assert mamba.attention_type == AttentionType.LINEAR
+        # conv over x (8 heads x 4) and B, C (2 groups x 16 each)
+        assert mamba.dummy_state_shapes(1, 32, 8) == (
+            (1, 8 * 4 + 2 * 2 * 16, 4),
+            (1, 8, 4, 16),
+        )
+
+    def test_mlp_layer_carries_no_state(self):
+        descs = build_layer_cache_descriptors(self._cfg())
+        assert descs[1].attention_type is None
+        assert descs[1].clip_length(100) is None
+        assert cache_state_names(descs, "in") == [
+            "conv_state_0_in",
+            "recurrent_state_0_in",
+            "past_key_2_in",
+            "past_value_2_in",
+        ]

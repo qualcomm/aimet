@@ -103,6 +103,8 @@ class LLM(ABC, Generic[QuantizationSimModel]):
     #: The adaptations this class was built with, kwargs included, as
     #: ``[[name, sorted kwargs], ...]``; set by ``YAMLConfigParser.get_model_class``.
     adaptation_identity: list = []
+    #: Load the checkpoint's own modeling code when it ships one (``auto_map``)
+    trust_remote_code = True
 
     @classmethod
     def instantiate_model(
@@ -110,7 +112,9 @@ class LLM(ABC, Generic[QuantizationSimModel]):
     ) -> PreTrainedModel:
         """Instantiate model"""
         llm_config = AutoConfig.from_pretrained(
-            model_id, trust_remote_code=True, attn_implementation="eager"
+            model_id,
+            trust_remote_code=cls.trust_remote_code,
+            attn_implementation="eager",
         )
 
         if small_model:

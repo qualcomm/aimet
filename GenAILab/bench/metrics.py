@@ -2042,14 +2042,31 @@ class Grace(TextEvaluationMetric):
     def _format_prompt(tokenizer: PreTrainedTokenizer, prompt: str) -> str:
         """Apply the model's chat template to a raw user prompt.
 
-        A bare user turn, no system prompt. Thinking is disabled to match the
-        on-device Genie path and the FP baselines: a thinking model otherwise
-        spends its whole token budget on a reasoning trace, so the graded
-        response is the trace rather than an answer. Non-thinking templates
-        ignore the unused variable.
+        A bare user turn, no system prompt -- except for templates that switch
+        thinking only on a ``/no_think`` tag in a message (e.g. Nemotron-H),
+        which get the tag as the system turn; Nemotron-H strips it, so its
+        system turn renders empty. Thinking is disabled to match the on-device
+        Genie path and the FP baselines: a thinking model otherwise spends its
+        whole token budget on a reasoning trace, so the graded response is the
+        trace rather than an answer. Non-thinking templates ignore the unused
+        variable.
         """
+        from transformers.utils.chat_template_utils import _get_template_variables
+
+        messages = [{"role": "user", "content": prompt}]
+        template = getattr(tokenizer, "chat_template", None)
+        if isinstance(template, dict):
+            template = template.get("default", next(iter(template.values()), None))
+        # Parsed, not substring-matched: Nemotron-H's template spells
+        # ``enable_thinking`` only as a namespace attribute it never reads
+        if (
+            isinstance(template, str)
+            and "/no_think" in template
+            and "enable_thinking" not in _get_template_variables(template)
+        ):
+            messages.insert(0, {"role": "system", "content": "/no_think"})
         formatted = tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
+            messages,
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=False,

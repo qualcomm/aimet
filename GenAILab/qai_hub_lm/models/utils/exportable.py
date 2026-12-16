@@ -148,6 +148,8 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
             return kv_cache
 
         for desc in descriptors:
+            if desc.attention_type is None:
+                continue
             layer_states = [states[state.name] for state in desc.states]
             if desc.attention_type == AttentionType.LINEAR:
                 conv_state, recurrent_state = layer_states[:2]
@@ -308,6 +310,8 @@ class ONNXExportableModuleWithCache(torch.nn.Module):
             return tensor
 
         for desc in descriptors:
+            if desc.attention_type is None:
+                continue
             cache_layer = new_past_key_values.layers[desc.layer_idx]
             if desc.attention_type == AttentionType.LINEAR:
                 # Linear attention: extract conv_state and recurrent_state.

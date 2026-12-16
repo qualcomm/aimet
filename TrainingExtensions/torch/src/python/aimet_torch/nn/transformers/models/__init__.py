@@ -46,3 +46,8 @@ try:
     from .gemma4 import *
 except ImportError:
     pass
+
+try:
+    from .nemotron_h import *
+except ImportError:
+    pass

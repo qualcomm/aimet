@@ -69,7 +69,7 @@ def apply_spinquant_pre_sim(model, spinquant_config: dict | None) -> None:
     # requires them untied.
     decoder_model = _resolve_decoder_backbone(model)
     lm_head = model.lm_head
-    if decoder_model.embed_tokens.weight is lm_head.weight:
+    if decoder_model.get_input_embeddings().weight is lm_head.weight:
         old_weight = lm_head.weight
         lm_head.weight = torch.nn.Parameter(
             old_weight.data.clone().detach().to(old_weight.device),

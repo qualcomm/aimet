@@ -30,6 +30,10 @@ _HF_LAYER_TYPE_MAP: dict[str, AttentionType] = {
     "indexed_attention": AttentionType.FULL,
 }
 
+#: HuggingFace ``layer_types`` of layers without attention, such as NemotronH's
+#: MLP blocks. They carry no state.
+_NO_ATTENTION_LAYER_TYPES = frozenset({"mlp"})
+
 #: Qwen4-Exp QSA layer type names. transformers >= 5.22 calls them
 #: ``indexed_attention`` and its config rewrites any other name to that.
 _QSA_LAYER_TYPES = frozenset({"qwen_sparse_attention", "indexed_attention"})
@@ -93,7 +97,8 @@ class LayerCacheDescriptor:
     """Describes the cache/state requirements of a single decoder layer."""
 
     layer_idx: int
-    attention_type: AttentionType
+    #: ``None`` for layers without attention, which carry no state.
+    attention_type: AttentionType | None
     num_kv_heads: int
     head_dim: int
     sliding_window_size: int | None = None
@@ -156,6 +161,8 @@ class LayerCacheDescriptor:
                     ),
                 )
             return states
+        if self.attention_type is None:
+            return ()
         raise ValueError(f"Unknown attention type: {self.attention_type}")
 
     def dummy_state_shapes(
@@ -174,13 +181,14 @@ class LayerCacheDescriptor:
     def clip_length(self, max_length: int) -> int | None:
         """Maximum number of KV entries to retain between generation steps.
 
-        Returns *None* for linear attention (state is replaced, not clipped).
+        Returns *None* for linear attention (state is replaced, not clipped) and
+        layers without attention.
         """
         if self.attention_type == AttentionType.FULL:
             return max_length
         if self.attention_type == AttentionType.SLIDING_WINDOW:
             return max_length
-        if self.attention_type == AttentionType.LINEAR:
+        if self.attention_type in (AttentionType.LINEAR, None):
             return None
         raise ValueError(f"Unknown attention type: {self.attention_type}")
 
@@ -253,12 +261,27 @@ def build_layer_cache_descriptors(
     else:
         conv_dim = None
 
+    # Mamba2 (e.g. NemotronH): the conv runs over x, B and C, and the SSM state
+    # is (heads, head_dim, state_size), carried in the linear-attention fields.
+    mamba_num_heads = getattr(config, "mamba_num_heads", None)
+    if mamba_num_heads is not None:
+        linear_num_v_heads = mamba_num_heads
+        linear_head_k_dim = config.mamba_head_dim
+        linear_head_v_dim = config.ssm_state_size
+        linear_conv_kernel_dim = config.conv_kernel
+        conv_dim = (
+            mamba_num_heads * config.mamba_head_dim
+            + 2 * config.n_groups * config.ssm_state_size
+        )
+
     descriptors: list[LayerCacheDescriptor] = []
     for i in range(num_layers):
         hf_layer_type = layer_types[i] if layer_types else None
         mapped = _HF_LAYER_TYPE_MAP.get(hf_layer_type) if hf_layer_type else None
 
-        if mapped is not None:
+        if hf_layer_type in _NO_ATTENTION_LAYER_TYPES:
+            attention_type = None
+        elif mapped is not None:
             attention_type = mapped
         elif _is_sliding_window_layer(config, i):
             attention_type = AttentionType.SLIDING_WINDOW

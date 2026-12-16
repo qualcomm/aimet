@@ -406,7 +406,8 @@ class TestGraceMetric:
         assert json.loads(json.dumps(payload)) == payload
 
     def test_format_prompt_is_a_bare_user_turn(self):
-        """No system prompt, thinking disabled -- unlike Interactive."""
+        """No system prompt (no ``/no_think`` template), thinking disabled --
+        unlike Interactive."""
         grace = self._grace()
         captured = {}
 
@@ -425,6 +426,51 @@ class TestGraceMetric:
             "add_generation_prompt": True,
             "enable_thinking": False,
         }
+
+    #: Nemotron-H's thinking switch, reduced: a ``namespace`` field set from the
+    #: message text, never a top-level ``enable_thinking``; the tag is stripped
+    NO_THINK_TAG_TEMPLATE = (
+        "{%- set ns = namespace(enable_thinking=true) -%}"
+        "{%- for m in messages -%}{%- if '/no_think' in m['content'] -%}"
+        "{%- set ns.enable_thinking = false -%}{%- endif -%}{%- endfor -%}"
+        "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'].replace('/no_think', '') }}|"
+        "{%- endfor -%}"
+        "{{ '<think></think>' if ns.enable_thinking is false else '<think>' }}"
+    )
+    ENABLE_THINKING_TEMPLATE = (
+        "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}|{%- endfor -%}"
+        "{{ '<think></think>' if enable_thinking is false else '<think>' }}"
+    )
+    #: Honours both switches; the kwarg suffices, so no tag is added
+    BOTH_SWITCHES_TEMPLATE = (
+        "{%- for m in messages -%}{{ m['role'] }}:{{ m['content'] }}|{%- endfor -%}"
+        "{{ '<think></think>' if enable_thinking is false"
+        " or '/no_think' in messages[0]['content'] else '<think>' }}"
+    )
+
+    @pytest.mark.parametrize(
+        "template, expected",
+        [
+            (NO_THINK_TAG_TEMPLATE, "system:|user:What is gravity?|<think></think>"),
+            (ENABLE_THINKING_TEMPLATE, "user:What is gravity?|<think></think>"),
+            (BOTH_SWITCHES_TEMPLATE, "user:What is gravity?|<think></think>"),
+            (
+                {"default": NO_THINK_TAG_TEMPLATE},
+                "system:|user:What is gravity?|<think></think>",
+            ),
+        ],
+    )
+    def test_format_prompt_disables_thinking(self, template, expected):
+        """Thinking is off whether the template reads ``enable_thinking`` or a
+        ``/no_think`` tag; the tag is only added for the latter."""
+        from transformers import PreTrainedTokenizerFast
+        from tokenizers import Tokenizer, models
+
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(models.WordLevel({"a": 0}, unk_token="a"))
+        )
+        tokenizer.chat_template = template
+        assert self._grace()._format_prompt(tokenizer, "What is gravity?") == expected
 
 
 class TestGraceEvaluate:

@@ -146,6 +146,22 @@ class TestConvWithState:
                 assert _max_err(out[row : row + 1, :, real_slots], ref) < 1e-5
                 assert _max_err(new_state[row : row + 1], seq[:, :, -K:]) < 1e-5
 
+    def test_bfloat16_mask_counts_past_256_tokens(self):
+        """bfloat16 cannot count 1023 real tokens; the state must still be theirs."""
+        from GenAILab.qai_hub_lm.transforms.exportable_linear_attention import (
+            _conv_with_state,
+        )
+
+        C, K, S, n_real = self.C, self.K, 2048, 1023
+        conv = torch.nn.Conv1d(C, C, K, groups=C, padding=K - 1, bias=False)
+        state, x = torch.randn(1, C, K), torch.randn(1, C, S)
+        mask = torch.zeros(1, S, dtype=torch.bfloat16)
+        mask[:, S - n_real :] = 1
+
+        with torch.no_grad():
+            _, new_state = _conv_with_state(x, state, mask, conv)
+        assert torch.equal(new_state, x[:, :, -K:])
+
 
 class TestSolveTriangular:
     def test_inverts_unit_lower_triangular(self):

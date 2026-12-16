@@ -24,6 +24,15 @@ except ImportError:
 
 from GenAILab.qai_hub_lm.backends.torch.qwen4_exp import Qwen4Exp  # noqa: F401
 
+# NemotronH (hybrid Mamba2 / MLP / attention)
+try:
+    from GenAILab.qai_hub_lm.backends.torch.nemotron_h import NemotronH  # noqa: F401
+except ImportError:
+    warnings.warn(
+        "NemotronH is not available. Please upgrade to a later version of "
+        "transformers (which provides transformers.models.nemotron_h) to use this model."
+    )
+
 # Gemma4 Torch backend (packed-QAT checkpoint support)
 try:
     from GenAILab.qai_hub_lm.backends.torch.gemma4 import Gemma4_Torch

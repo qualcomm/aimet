@@ -374,7 +374,9 @@ def _conv_with_state(mixed_qkv, conv_state, mask2d, conv):
     K = conv_state.shape[-1]
     batch_size, channels, seq_len = mixed_qkv.shape
     first_valid = (mask2d.cumsum(dim=-1) == 0).to(torch.int64).sum(dim=-1)  # (B,)
-    last_valid = first_valid + mask2d.sum(dim=-1).to(torch.int64) - 1  # (B,)
+    # Counted in int64 like first_valid: a bfloat16 sum rounds counts past 256,
+    # and the gathers below then index out of range
+    last_valid = first_valid + mask2d.to(torch.int64).sum(dim=-1) - 1  # (B,)
 
     joined = torch.cat([conv_state.to(mixed_qkv.dtype), mixed_qkv], dim=-1)
     positions = torch.arange(K + seq_len, device=joined.device).unsqueeze(0)

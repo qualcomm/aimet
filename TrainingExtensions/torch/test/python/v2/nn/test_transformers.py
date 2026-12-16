@@ -20,6 +20,8 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeTextConfig,
 )
 from transformers.models.internvl import modeling_internvl
+from transformers.models.nemotron_h import modeling_nemotron_h
+from transformers.activations import ReLUSquaredActivation
 import aimet_torch
 
 
@@ -70,6 +72,7 @@ def _make_fused_experts(experts_cls, config_cls):
         modeling_mistral.MistralRMSNorm,
         modeling_qwen3_5.Qwen3_5RMSNorm,
         modeling_internvl.InternVLVisionRMSNorm,
+        modeling_nemotron_h.NemotronHRMSNorm,
     ],
 )
 def test_rmsnorm_quantsim_config(rmsnorm_cls):
@@ -88,6 +91,15 @@ def test_rmsnorm_quantsim_config(rmsnorm_cls):
     "gated_rmsnorm_cls",
     [
         modeling_qwen3_5.Qwen3_5RMSNormGated,
+        pytest.param(
+            lambda hidden_size: modeling_nemotron_h.NemotronHRMSNormGated(
+                hidden_size, group_size=25
+            ),
+            marks=pytest.mark.skipif(
+                not hasattr(modeling_nemotron_h, "NemotronHRMSNormGated"),
+                reason="NemotronH uses Zamba2RMSNormGated in this transformers version",
+            ),
+        ),
     ],
 )
 def test_gated_rmsnorm_quantsim_config(gated_rmsnorm_cls):
@@ -110,6 +122,34 @@ def test_gated_rmsnorm_quantsim_config(gated_rmsnorm_cls):
     y = torch.randn(1, 100)
     sim = aimet_torch.QuantizationSimModel(model, (x, y), config_file="htp_v81")
     assert not sim.model.norm.param_quantizers["weight"].symmetric
+
+
+@pytest.mark.skipif(
+    not hasattr(modeling_nemotron_h, "NemotronHRMSNormGated"),
+    reason="NemotronH uses Zamba2RMSNormGated in this transformers version",
+)
+def test_nemotron_h_gated_rmsnorm_matches_original():
+    """
+    When: Quantize NemotronH's gated grouped RMSNorm without quantizers
+    Then: It matches the original module
+    """
+    norm = modeling_nemotron_h.NemotronHRMSNormGated(100, group_size=25)
+    x, y = torch.randn(1, 10, 100), torch.randn(1, 10, 100)
+    qnorm = aimet_torch.nn.QuantizationMixin.from_module(norm)
+    assert torch.equal(qnorm(x, y), norm(x, y))
+
+
+def test_relu_squared_quantsim():
+    """
+    When: Create quantsim with ReLUSquaredActivation
+    Then: Its output is quantized, and it matches the original module without quantizers
+    """
+    act = ReLUSquaredActivation()
+    x = torch.randn(1, 10, 100)
+    assert torch.equal(aimet_torch.nn.QuantizationMixin.from_module(act)(x), act(x))
+
+    sim = aimet_torch.QuantizationSimModel(torch.nn.Sequential(act), x)
+    assert sim.model[0].output_quantizers[0] is not None
 
 
 @pytest.mark.skipif(
