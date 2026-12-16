@@ -4,8 +4,17 @@ Source and build tooling for the ingest Lambda function — the pipeline step
 that turns an uploaded export into database rows plus a long-term artifact
 copy.
 
-- **Trigger:** `s3:ObjectCreated:*` on the staging bucket (a `profiling_data.csv`
-  upload under `<run_id>/<variant>/`)
+- **Trigger:** `s3:ObjectCreated:*` on the staging bucket, for a
+  `profiling_data.csv` upload. The trigger's filter must match nested keys,
+  e.g. a suffix filter on `profiling_data.csv`.
+- **Staging layout:** each upload set has its own folder, the one its
+  `profiling_data.csv` is in:
+  - `<run_id>/<variant>/` for one job per variant;
+  - `<run_id>/<variant>/<item>/` when a run has several jobs for a variant;
+  - `<run_id>/onnx/secondary/` for the torch job's secondary ONNX evaluation.
+
+  The function reads, moves and deletes only that folder's own objects, never a
+  subfolder's, and takes the variant from the folder's `run_metadata.json`.
 - **Runtime:** python3.14, handler `lambda_ingest.handler`
 - **What it does:** moves each model's two zips from staging, date-partitioned
   under `exports/` (multipart for >5 GB):
@@ -15,7 +24,7 @@ copy.
     bucket
 
   It writes their URLs into the `export` and `report` columns, inserts rows
-  into the Postgres analytics DB, then cleans up staging.
+  into the Postgres analytics DB, then cleans up that staging folder.
 - **Config:** env vars `STAGING_BUCKET`, `ARTIFACTS_BUCKET`
   (`genai-laboratory-artifacts`), `RESULTS_BUCKET`, `DB_HOST`, `DB_NAME`,
   `DB_USER` (set on the function). The DB password is read from Secrets Manager

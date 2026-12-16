@@ -48,6 +48,10 @@ inputs:
     description: "'all', or a comma-separated list of model names to run (regression run modes only)"
     required: false
     default: 'all'
+  item-id:
+    description: "Set when one run has several jobs for this variant: names this job's results artifact and S3 staging folder so they don't collide (letters, digits, '.', '_', '-')"
+    required: false
+    default: ''
   run-args:
     description: 'Space-separated runner flags for the primary run; each must be in ONLINE_RUN_FLAGS (GenAILab/bench/runner.py)'
     required: false
@@ -77,7 +81,13 @@ runs:
         # Through env: models is free text from the dispatch form.
         RUN_MODE: ${{ inputs.run-mode }}
         MODELS: ${{ inputs.models }}
+        ITEM_ID: ${{ inputs.item-id }}
       run: |
+        if [[ ! "$ITEM_ID" =~ ^[A-Za-z0-9._-]*$ || "$ITEM_ID" == "secondary" ]]; then
+          # "secondary" is the staging folder of the torch job's secondary ONNX results
+          echo "Error: item-id '$ITEM_ID' may only use letters, digits, '.', '_' and '-', and can't be 'secondary'."
+          exit 1
+        fi
         case "$RUN_MODE" in
           regression_nightly|regression_weekly|acceptance|ad_hoc) ;;
           *) echo "Error: unknown run mode '$RUN_MODE'."; exit 1 ;;
@@ -336,7 +346,7 @@ runs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: test-data-${{ inputs.variant }}-${{ github.run_id }}
+        name: test-data-${{ inputs.variant }}${{ inputs.item-id != '' && format('-{0}', inputs.item-id) || '' }}-${{ github.run_id }}
         path: GenAILab/artifacts/results/
         retention-days: 30
 
@@ -405,31 +415,35 @@ runs:
       env:
         INPUT_AWS_BUCKET_NAME: ${{ inputs.aws-bucket-name }}
         INPUT_VARIANT: ${{ inputs.variant }}
+        ITEM_ID: ${{ inputs.item-id }}
       run: |
         BUCKET_PREFIX="s3://${INPUT_AWS_BUCKET_NAME}/${GITHUB_RUN_ID}"
+        # Each upload set gets its own staging folder; the ingest Lambda only
+        # reads, moves and deletes a folder's own objects. The torch job's
+        # secondary ONNX results go under onnx/secondary/, so they never share
+        # a folder with the ONNX job's.
+        PRIMARY="$BUCKET_PREFIX/${INPUT_VARIANT}${ITEM_ID:+/$ITEM_ID}/"
+        SECONDARY="$BUCKET_PREFIX/onnx/secondary${ITEM_ID:+/$ITEM_ID}/"
         # The ingest Lambda moves each <export>.zip to the artifacts bucket and
         # each <export>_results.zip to the results bucket.
-        aws s3 cp GenAILab/artifacts/exports/ "$BUCKET_PREFIX/${INPUT_VARIANT}/" \
+        aws s3 cp GenAILab/artifacts/exports/ "$PRIMARY" \
           --recursive --exclude "*" --include "*.zip" --no-progress
-        aws s3 cp GenAILab/artifacts/results/ "$BUCKET_PREFIX/${INPUT_VARIANT}/" \
+        aws s3 cp GenAILab/artifacts/results/ "$PRIMARY" \
           --recursive --exclude "*" --include "run_metadata.json" --no-progress
-        # Secondary ONNX results/exports under onnx/ prefix
         if [ -d GenAILab/artifacts/secondary_exports ]; then
-          aws s3 cp GenAILab/artifacts/secondary_exports/ "$BUCKET_PREFIX/onnx/" \
+          aws s3 cp GenAILab/artifacts/secondary_exports/ "$SECONDARY" \
             --recursive --exclude "*" --include "*.zip" --no-progress
         fi
         if [ -d GenAILab/artifacts/secondary_results ]; then
-          aws s3 cp GenAILab/artifacts/secondary_results/ "$BUCKET_PREFIX/onnx/" \
+          aws s3 cp GenAILab/artifacts/secondary_results/ "$SECONDARY" \
             --recursive --exclude "*" --include "run_metadata.json" --no-progress
         fi
 
-        # The run's CSV triggers the ingest Lambda, which only moves what is
+        # A set's CSV triggers the ingest Lambda, which only moves what is
         # already in staging, so it goes up last.
         if [ -f GenAILab/artifacts/results/profiling_data.csv ]; then
-          aws s3 cp GenAILab/artifacts/results/profiling_data.csv \
-            "$BUCKET_PREFIX/${INPUT_VARIANT}/" --no-progress
+          aws s3 cp GenAILab/artifacts/results/profiling_data.csv "$PRIMARY" --no-progress
         fi
         if [ -f GenAILab/artifacts/secondary_results/profiling_data.csv ]; then
-          aws s3 cp GenAILab/artifacts/secondary_results/profiling_data.csv \
-            "$BUCKET_PREFIX/onnx/" --no-progress
+          aws s3 cp GenAILab/artifacts/secondary_results/profiling_data.csv "$SECONDARY" --no-progress
         fi

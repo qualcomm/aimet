@@ -12,11 +12,16 @@ Triggered by a CSV upload to the staging bucket. This function:
    zip and sets report to the URL of its results zip
 3. Inserts the rows into the RDS PostgreSQL database
 
-S3 layout (uploaded by GitHub Actions):
-    <run_id>/<variant>/profiling_data.csv
-    <run_id>/<variant>/run_metadata.json
-    <run_id>/<variant>/<export_dir>.zip
-    <run_id>/<variant>/<export_dir>_results.zip
+S3 layout (uploaded by GitHub Actions). Each upload set lives in its own
+staging folder, which is the folder its profiling_data.csv is in:
+    <folder>/profiling_data.csv
+    <folder>/run_metadata.json
+    <folder>/<export_dir>.zip
+    <folder>/<export_dir>_results.zip
+where <folder> is <run_id>/<variant>, <run_id>/<variant>/<item> when one run
+uploads several sets for a variant, or <run_id>/onnx/secondary for the torch
+job's secondary ONNX evaluation. Only a folder's own objects are read, moved
+and deleted, never those in a subfolder, so sets never touch each other.
 
 Environment variables:
     STAGING_BUCKET:   S3 bucket where GitHub Actions uploads results
@@ -67,24 +72,25 @@ def handler(event, context):
     csv_key = urllib.parse.unquote_plus(record["s3"]["object"]["key"])
     logger.info("Triggered by %s/%s", bucket, csv_key)
 
-    # csv_key looks like: <run_id>/<variant>/profiling_data.csv
+    # csv_key looks like <run_id>/<variant>[/<item>]/profiling_data.csv
     parts = csv_key.split("/")
     run_id = parts[0]
-    variant = parts[1]
-    variant_prefix = f"{run_id}/{variant}/"
+    staging_prefix = csv_key.rsplit("/", 1)[0] + "/"
 
     # 1. Read run metadata if available
-    run_metadata = _read_run_metadata(bucket, f"{variant_prefix}run_metadata.json")
+    run_metadata = _read_run_metadata(bucket, f"{staging_prefix}run_metadata.json")
     logger.info("Run metadata: %s", run_metadata)
+    # The metadata names the variant; older uploads only carry it in the key
+    variant = run_metadata.get("variant") or parts[1]
 
     # 2. Move artifact zips from staging to the artifacts bucket
-    export_url_map = _move_artifacts(variant_prefix, run_id)
+    export_url_map = _move_artifacts(staging_prefix, run_id)
     logger.info(
         "Moved %d artifacts: %s", len(export_url_map), list(export_url_map.keys())
     )
 
     # 3. Move results zips from staging to the results bucket
-    results_url_map = _move_results(variant_prefix, run_id)
+    results_url_map = _move_results(staging_prefix, run_id)
     logger.info(
         "Moved %d results: %s", len(results_url_map), list(results_url_map.keys())
     )
@@ -116,8 +122,8 @@ def handler(event, context):
     logger.info("Insert complete")
 
     # 5. Clean up staging
-    _delete_staging_objects(run_id, variant)
-    logger.info("Staging cleanup complete for %s/%s", run_id, variant)
+    _delete_staging_objects(staging_prefix)
+    logger.info("Staging cleanup complete for %s", staging_prefix)
 
     return {
         "statusCode": 200,
@@ -204,7 +210,14 @@ def _copy_s3_object(source_bucket, source_key, dest_bucket, dest_key, size):
         raise
 
 
-def _move_artifacts(variant_prefix, run_id):
+def _staging_objects(prefix):
+    """Yield the staging objects directly in ``prefix``, not in its subfolders."""
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=STAGING_BUCKET, Prefix=prefix, Delimiter="/"):
+        yield from page.get("Contents", [])
+
+
+def _move_artifacts(staging_prefix, run_id):
     """Move artifact zips from staging to long-term bucket. Returns {filename: public_url}.
 
     Copies are performed in parallel using a thread pool so that multiple
@@ -215,18 +228,14 @@ def _move_artifacts(variant_prefix, run_id):
     url_map = {}
     copy_jobs = []
 
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=STAGING_BUCKET, Prefix=variant_prefix):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if not key.endswith(".zip") or key.endswith(_RESULTS_SUFFIX):
-                continue
-            filename = key.split("/")[-1]
-            dest_key = _date_partitioned_key(filename, run_id)
-            url_map[filename] = (
-                f"https://{ARTIFACTS_BUCKET}.s3.amazonaws.com/{dest_key}"
-            )
-            copy_jobs.append((key, dest_key, obj["Size"]))
+    for obj in _staging_objects(staging_prefix):
+        key = obj["Key"]
+        if not key.endswith(".zip") or key.endswith(_RESULTS_SUFFIX):
+            continue
+        filename = key.split("/")[-1]
+        dest_key = _date_partitioned_key(filename, run_id)
+        url_map[filename] = f"https://{ARTIFACTS_BUCKET}.s3.amazonaws.com/{dest_key}"
+        copy_jobs.append((key, dest_key, obj["Size"]))
 
     def _do_copy(args):
         src_key, dst_key, size = args
@@ -240,7 +249,7 @@ def _move_artifacts(variant_prefix, run_id):
     return url_map
 
 
-def _move_results(variant_prefix, run_id):
+def _move_results(staging_prefix, run_id):
     """Move results zips from staging to the results bucket.
 
     Returns {filename: public_url}.
@@ -254,16 +263,14 @@ def _move_results(variant_prefix, run_id):
     """
     url_map = {}
 
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=STAGING_BUCKET, Prefix=variant_prefix):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if not key.endswith(_RESULTS_SUFFIX):
-                continue
-            filename = key.split("/")[-1]
-            dest_key = _date_partitioned_key(filename, run_id, suffix=_RESULTS_SUFFIX)
-            _copy_s3_object(STAGING_BUCKET, key, RESULTS_BUCKET, dest_key, obj["Size"])
-            url_map[filename] = f"https://{RESULTS_BUCKET}.s3.amazonaws.com/{dest_key}"
+    for obj in _staging_objects(staging_prefix):
+        key = obj["Key"]
+        if not key.endswith(_RESULTS_SUFFIX):
+            continue
+        filename = key.split("/")[-1]
+        dest_key = _date_partitioned_key(filename, run_id, suffix=_RESULTS_SUFFIX)
+        _copy_s3_object(STAGING_BUCKET, key, RESULTS_BUCKET, dest_key, obj["Size"])
+        url_map[filename] = f"https://{RESULTS_BUCKET}.s3.amazonaws.com/{dest_key}"
 
     return url_map
 
@@ -313,11 +320,11 @@ def _insert_rows(rows):
         conn.close()
 
 
-def _delete_staging_objects(run_id, variant):
-    """Delete all objects under the run_id/variant prefix in the staging bucket."""
-    prefix = f"{run_id}/{variant}/"
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=STAGING_BUCKET, Prefix=prefix):
-        objects = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
-        if objects:
-            s3.delete_objects(Bucket=STAGING_BUCKET, Delete={"Objects": objects})
+def _delete_staging_objects(staging_prefix):
+    """Delete the staging objects directly in staging_prefix, not in its subfolders."""
+    objects = [{"Key": obj["Key"]} for obj in _staging_objects(staging_prefix)]
+    # delete_objects takes at most 1000 keys per call
+    for start in range(0, len(objects), 1000):
+        s3.delete_objects(
+            Bucket=STAGING_BUCKET, Delete={"Objects": objects[start : start + 1000]}
+        )
