@@ -218,7 +218,7 @@ class QuantizationSimModel(_QuantizationSimModelBase):  # pylint: disable=missin
             the computational graph of the model. All input tensors are expected to be
             already placed on the appropriate devices to run forward pass of the model.
         quant_scheme (QuantScheme, optional): Quantization scheme that indicates
-            how to observe and calibrate the quantization encodings (Default: `QuantScheme.post_training_tf_enhanced`)
+            how to observe and calibrate the quantization encodings (Default: `QuantScheme.min_max`)
         default_output_bw (int, optional): Default bitwidth (4-31) to use for quantizing all layer inputs and outputs
             unless otherwise specified in the config file. (Default: 8)
         default_param_bw (int, optional): Default bitwidth (4-31) to use for quantizing all layer parameters
