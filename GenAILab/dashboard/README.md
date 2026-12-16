@@ -29,6 +29,7 @@ public **Application Load Balancer**.
 | `queries/aggregated_results/` | Cross-run scatter/table + precision tags |
 | `queries/llm_results/` | LLM torch / onnx / cross-framework accuracy tables |
 | `queries/vlm_results/` | VLM torch / onnx / cross-framework accuracy tables |
+| [`queries/regression/`](./queries/regression/) | Regression board: runtime and memory of every regression config against its baseline (snippets, questions, build steps) |
 | [`lambda/ingest/`](./lambda/ingest/) | Ingest Lambda source + build script |
 | [`lambda/cleanup/`](./lambda/cleanup/) | Cleanup Lambda (expires old exports) source + build script |
 | [`diagrams/`](./diagrams/) | SVG source for the diagram embedded above |
