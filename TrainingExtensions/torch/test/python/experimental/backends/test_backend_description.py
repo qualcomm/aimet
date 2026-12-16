@@ -492,3 +492,48 @@ def test_skip_already_quantized_input():
     assert _is_torch_ao_q_node(output_q)
     _, output_scale, *_ = output_q.args
     assert output_scale == expected_out_scale
+
+
+def test_htp_v69_w8a16_layernorm_fallback(subtests):
+    """
+    When: Configure layernorm with htp_v69 + w4a16, w8a16, or w16a16 profile
+    Then: Layernorm should fallback to w8a16 kernel,
+          since htp_v69 does not support w16a16 layernorm
+    """
+    module = torch.nn.LayerNorm(10).eval()
+    example_inputs = (torch.randn(1, 3, 10),)
+
+    ep_orig = torch.export.export(module, example_inputs)
+
+    for i, profile in enumerate(["w4a16", "w8a16", "w16a16"]):
+        with subtests.test(msg=profile, i=i):
+            ep = AIMETExportedProgram.from_exported_program(ep_orig).configure(
+                qtzn_profile=profile,
+                target_backends="htp_v69",
+            )
+
+            with ep.compute_encodings():
+                ep.module()(*example_inputs)
+
+            ep.finalize()
+
+            (layernorm,) = [
+                n
+                for n in ep.graph.nodes
+                if n.target == torch.ops.aten.native_layer_norm.default
+            ]
+
+            inp_dq, _, weight_dq, *_ = layernorm.args
+            assert _is_torch_ao_dq_node(inp_dq)
+            assert _is_torch_ao_dq_node(weight_dq)
+
+            *_, inp_dtype = inp_dq.args
+            assert inp_dtype == torch.uint16
+
+            *_, weight_dtype = weight_dq.args
+            assert weight_dtype == torch.uint8
+
+            (getitem,) = layernorm.users
+            (output_q,) = getitem.users
+            *_, output_dtype = output_q.args
+            assert output_dtype == torch.uint16
