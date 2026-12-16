@@ -100,6 +100,12 @@ def add_run_arguments(parser):
             help="Stop after the first failed experiment (default: %(default)s)",
         ),
         parser.add_argument(
+            "--quantize-ai-hub",
+            action="store_true",
+            default=False,
+            help="Quantize through an AI Hub quantize job instead of a local sim; onnx only (default: %(default)s)",
+        ),
+        parser.add_argument(
             "--pdb",
             action="store_true",
             default=False,
@@ -136,8 +142,14 @@ def run(args):
 
     if args.framework == "onnx":
         from GenAILab.bench.model_cache import DiskBackedModelCache
-        from GenAILab.bench.onnx.run_genai import run_experiment
+
+        if args.quantize_ai_hub:
+            from GenAILab.bench.onnx.run_hub import run_experiment
+        else:
+            from GenAILab.bench.onnx.run_genai import run_experiment
     else:
+        if args.quantize_ai_hub:
+            raise ValueError("--quantize-ai-hub requires --framework onnx.")
         from GenAILab.bench.torch.run_genai import run_experiment
 
     docs = load_documents(args.config, args.force_export)

@@ -76,6 +76,8 @@ def main():
     if args.download:
         download_results(args)
     elif args.online:
+        if args.quantize_ai_hub:
+            sys.exit("Error: --quantize-ai-hub cannot be used with --online.")
         online = [a for a in run_actions if a.option_strings[0] in ONLINE_RUN_FLAGS]
         forwarded = _build_run_args(args, online)
         discarded = _build_run_args(args, [a for a in run_actions if a not in online])

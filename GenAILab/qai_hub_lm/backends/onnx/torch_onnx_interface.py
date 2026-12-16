@@ -26,6 +26,8 @@ _TORCH_TO_ONNX_DTYPE = {
     torch.bool: onnx.TensorProto.BOOL,
 }
 
+_ONNX_TO_TORCH_DTYPE = {code: dtype for dtype, code in _TORCH_TO_ONNX_DTYPE.items()}
+
 _ORT_TYPE_TO_TORCH_DTYPE = {
     "tensor(bfloat16)": torch.bfloat16,
     "tensor(float16)": torch.float16,
@@ -280,6 +282,20 @@ def _float_dtype_from_session(session) -> torch.dtype:
     for inp in session.get_inputs():
         torch_dtype = _ORT_TYPE_TO_TORCH_DTYPE[inp.type]
         if torch_dtype.is_floating_point:
+            return torch_dtype
+    return torch.float32
+
+
+def _float_dtype_from_graph(model: onnx.ModelProto) -> torch.dtype:
+    """Derive the graph's float dtype from its declared input types.
+
+    The same types ORT would declare, read without building a session. Returns
+    the first floating input type; falls back to fp32 for graphs with no float
+    inputs.
+    """
+    for graph_input in model.graph.input:
+        torch_dtype = _ONNX_TO_TORCH_DTYPE.get(graph_input.type.tensor_type.elem_type)
+        if torch_dtype is not None and torch_dtype.is_floating_point:
             return torch_dtype
     return torch.float32
 

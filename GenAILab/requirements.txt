@@ -14,3 +14,4 @@ diffusers
 soundfile
 tiktoken
 xgrammar
+qai-hub>=0.60.0

@@ -34,6 +34,73 @@ def _loader_accepts(dataset_cls, name: str) -> bool:
     )
 
 
+def load_step_dataset(
+    step: ResolvedStep,
+    generator,
+    tokenizer,
+    context_length,
+    model_id,
+    image_size=None,
+    audio_frames=None,
+):
+    """Load the encoded dataset a recipe step asks for, or ``None`` if it has none.
+
+    Fills in the kwargs the loader needs but the config does not carry
+    (``image_size`` / ``audio_frames`` / ``model_id``) on ``step.dataset_kwargs``
+    itself, so the dict recorded in ``RecipeStepStats`` reflects what was loaded.
+    """
+    dataset_cls = step.dataset_cls
+    if dataset_cls is None:
+        return None
+
+    dataset_kwargs = step.dataset_kwargs
+    # Text datasets need just the tokenizer; multimodal datasets
+    # need the full processor. Interleaved is text-or-multimodal
+    # depending on its sub-datasets, so it only requires a processor
+    # when the model actually provides one.
+    if not issubclass(dataset_cls, TextDataset):
+        # Only datasets that take them: an image dataset has no
+        # audio_frames, an audio one no image_size.
+        if image_size is not None and _loader_accepts(dataset_cls, "image_size"):
+            dataset_kwargs.setdefault("image_size", image_size)
+        if audio_frames is not None and _loader_accepts(dataset_cls, "audio_frames"):
+            dataset_kwargs.setdefault("audio_frames", audio_frames)
+        if not issubclass(dataset_cls, Interleaved):
+            assert isinstance(tokenizer, ProcessorMixin), (
+                f"Multimodal dataset {dataset_cls.__name__} requires a "
+                f"ProcessorMixin, got {type(tokenizer).__name__}"
+            )
+    # Interleaved handles per-sub tokenizer/processor selection
+    # internally, so hand it the full tokenizer/processor object.
+    dataset_tokenizer = (
+        getattr(tokenizer, "tokenizer", tokenizer)
+        if issubclass(dataset_cls, TextDataset)
+        else tokenizer
+    )
+    # Move model to CPU if the dataset is generated, to avoid GPU memory issues during generation.
+    if issubclass(dataset_cls, GeneratedDataset):
+        dataset_kwargs.setdefault("model_id", model_id)
+        gen_ctx = generator.on_device(torch.device("cpu"))
+    else:
+        gen_ctx = contextlib.nullcontext()
+    # `generator` (its language check, and ``pad_audio_item`` on a
+    # statically-shaped audio export) is passed only to the loader
+    # call, not merged into ``dataset_kwargs`` -- that dict is also
+    # stored verbatim in ``RecipeStepStats`` for the JSON report, and
+    # a live model object there is not JSON-serializable.
+    load_kwargs = dict(dataset_kwargs)
+    if not issubclass(dataset_cls, TextDataset) and _loader_accepts(
+        dataset_cls, "model"
+    ):
+        load_kwargs.setdefault("model", generator)
+    with gen_ctx:
+        return dataset_cls.load_encoded_dataset(
+            dataset_tokenizer,
+            context_length,
+            **load_kwargs,
+        )
+
+
 def apply_quantization_chain(
     recipe_list: list[ResolvedStep] | tuple[ResolvedStep, ...],
     sim_component,
@@ -101,58 +168,15 @@ def apply_quantization_chain(
         dataset_cls = step.dataset_cls
         dataset_kwargs = step.dataset_kwargs
 
-        if dataset_cls is not None:
-            # Text datasets need just the tokenizer; multimodal datasets
-            # need the full processor. Interleaved is text-or-multimodal
-            # depending on its sub-datasets, so it only requires a processor
-            # when the model actually provides one.
-            if not issubclass(dataset_cls, TextDataset):
-                # Only datasets that take them: an image dataset has no
-                # audio_frames, an audio one no image_size.
-                if image_size is not None and _loader_accepts(
-                    dataset_cls, "image_size"
-                ):
-                    dataset_kwargs.setdefault("image_size", image_size)
-                if audio_frames is not None and _loader_accepts(
-                    dataset_cls, "audio_frames"
-                ):
-                    dataset_kwargs.setdefault("audio_frames", audio_frames)
-                if not issubclass(dataset_cls, Interleaved):
-                    assert isinstance(tokenizer, ProcessorMixin), (
-                        f"Multimodal dataset {dataset_cls.__name__} requires a "
-                        f"ProcessorMixin, got {type(tokenizer).__name__}"
-                    )
-            # Interleaved handles per-sub tokenizer/processor selection
-            # internally, so hand it the full tokenizer/processor object.
-            dataset_tokenizer = (
-                getattr(tokenizer, "tokenizer", tokenizer)
-                if issubclass(dataset_cls, TextDataset)
-                else tokenizer
-            )
-            # Move model to CPU if the dataset is generated, to avoid GPU memory issues during generation.
-            if issubclass(dataset_cls, GeneratedDataset):
-                dataset_kwargs.setdefault("model_id", model_id)
-                gen_ctx = generator.on_device(torch.device("cpu"))
-            else:
-                gen_ctx = contextlib.nullcontext()
-            # `generator` (its language check, and ``pad_audio_item`` on a
-            # statically-shaped audio export) is passed only to the loader
-            # call, not merged into ``dataset_kwargs`` -- that dict is also
-            # stored verbatim in ``RecipeStepStats`` for the JSON report, and
-            # a live model object there is not JSON-serializable.
-            load_kwargs = dict(dataset_kwargs)
-            if not issubclass(dataset_cls, TextDataset) and _loader_accepts(
-                dataset_cls, "model"
-            ):
-                load_kwargs.setdefault("model", generator)
-            with gen_ctx:
-                train_dataset = dataset_cls.load_encoded_dataset(
-                    dataset_tokenizer,
-                    context_length,
-                    **load_kwargs,
-                )
-        else:
-            train_dataset = None
+        train_dataset = load_step_dataset(
+            step,
+            generator,
+            tokenizer,
+            context_length,
+            model_id,
+            image_size=image_size,
+            audio_frames=audio_frames,
+        )
 
         with GPUMeter(
             **profiler_kwargs,

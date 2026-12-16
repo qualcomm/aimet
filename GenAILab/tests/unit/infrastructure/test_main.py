@@ -342,6 +342,22 @@ class TestOnlineRunArgs:
         assert "run_args=--clear-fp-cache" in fields
         assert not any("/x" in f or "--pdb" in f for f in fields)
 
+    def test_quantize_ai_hub_is_rejected(self, tmp_path):
+        """A hub job runs from the local process, so it cannot be dispatched."""
+        import GenAILab.__main__ as launcher
+
+        config = tmp_path / "cfg.yaml"
+        config.write_text("model: {}\n")
+        argv = ["GenAILab", "--framework", "onnx", "--config", str(config)]
+        argv += ["--online", "--quantize-ai-hub"]
+        with (
+            patch.object(launcher.sys, "argv", argv),
+            patch("GenAILab.__main__.dispatch_online") as dispatched,
+            pytest.raises(SystemExit, match="--quantize-ai-hub cannot be used"),
+        ):
+            launcher.main()
+        dispatched.assert_not_called()
+
     def test_allowlist_names_real_runner_flags(self):
         from GenAILab.bench.runner import ONLINE_RUN_FLAGS
 

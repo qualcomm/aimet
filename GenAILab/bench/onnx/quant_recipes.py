@@ -108,7 +108,6 @@ def _prefill_inputs(
     dataloader: DataLoader,
     num_iterations: int = None,
 ) -> list[dict[str, np.ndarray]]:
-    input_names = [inp.name for inp in quantsim.session.get_inputs()]
     inputs = []
     if num_iterations is not None:
         dataloader = itertools.islice(dataloader, num_iterations)
@@ -125,7 +124,9 @@ def _prefill_inputs(
         prepared: dict[str, torch.Tensor] | tuple[torch.Tensor, ...],
     ) -> dict[str, np.ndarray]:
         if not isinstance(prepared, dict):
-            prepared = kwargs_to_dict(input_names, *prepared)
+            prepared = kwargs_to_dict(
+                [inp.name for inp in quantsim.session.get_inputs()], *prepared
+            )
         return {
             k: _tensor_to_numpy(v)
             for k, v in prepared.items()

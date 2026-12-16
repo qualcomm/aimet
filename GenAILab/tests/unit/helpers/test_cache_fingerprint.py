@@ -117,6 +117,7 @@ class TestGenAILabCodeHash:
 _EVAL_ENTRY_POINTS = (
     "bench/runner.py",
     "bench/onnx/run_genai.py",
+    "bench/onnx/run_hub.py",
     "bench/torch/run_genai.py",
     "bench/torch/collect_fp.py",
     "bench/torch/example_custom_script.py",
