@@ -63,3 +63,16 @@ except ImportError:
         "Qwen4-Exp ExportableQSA and ExportablePLE adaptations are not available. "
         "Please upgrade to a later version of transformers to use this model."
     )
+
+# NemotronH ships from transformers 5.x.
+try:
+    from GenAILab.qai_hub_lm.transforms.exportable_mamba2 import (
+        NemotronHExportableMamba2Adaptation,
+    )
+except ImportError:
+    import warnings
+
+    warnings.warn(
+        "NemotronH ExportableMamba2 adaptation is not available. "
+        "Please upgrade to a later version of transformers to use this model."
+    )

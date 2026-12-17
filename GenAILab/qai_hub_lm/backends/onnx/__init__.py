@@ -3,6 +3,8 @@
 
 """GenAI ONNX models"""
 
+import warnings
+
 # Register the default ONNX LLM class
 from GenAILab.qai_hub_lm.backends.onnx.llm import LLM_ONNX
 
@@ -24,3 +26,12 @@ except ImportError:
     )
 
 from GenAILab.qai_hub_lm.backends.onnx.qwen4_exp import Qwen4Exp  # noqa: F401
+
+# NemotronH (hybrid Mamba2 / MLP / attention)
+try:
+    from GenAILab.qai_hub_lm.backends.onnx.nemotron_h import NemotronH  # noqa: F401
+except ImportError:
+    warnings.warn(
+        "NemotronH is not available. Please upgrade to a later version of "
+        "transformers (which provides transformers.models.nemotron_h) to use this model."
+    )

@@ -70,22 +70,20 @@ def padded_mamba2_forward(
         dim=-1,
     )
 
-    dt = F.softplus(dt + self.dt_bias.to(dt.dtype))
+    # Softplus in fp32: its export has a Greater, which ORT has no bfloat16
+    # kernel for; the scan computes in fp32 anyway
+    dt = F.softplus(dt.float() + self.dt_bias.float())
     dt = dt.clamp(*self.time_step_limit) * mask[..., None]
 
-    # HF's scan dispatch, as in the stock forward: the torch scan unless
-    # mamba_ssm is installed and the inputs are on CUDA
-    scan_output, final_state = modeling_nemotron_h.mamba2_chunk_scan(
+    scan_output, final_state = self.mamba2_chunk_scan(
         hidden_states.view(batch_size, seq_len, self.num_heads, self.head_dim),
         dt,
         -torch.exp(self.A_log.float()),
         B.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
         C.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
-        # Exact at any chunk size; capping it keeps decode from padding to a full chunk
-        chunk_size=min(seq_len, self.chunk_size),
+        chunk_size=self.chunk_size,
         D=self.D,
         initial_states=recurrent_state,
-        return_final_states=True,
     )
     cache.update_recurrent_state(final_state, self.layer_idx)
 
@@ -93,6 +91,29 @@ def padded_mamba2_forward(
     return self.out_proj(scan_output.to(dtype))
 
 
+def _reference_mamba2_chunk_scan(
+    hidden_states: torch.Tensor, *args, chunk_size: int, **kwargs
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """HF's scan dispatch, as in the stock forward: the torch scan unless
+    mamba_ssm is installed and the inputs are on CUDA."""
+    return modeling_nemotron_h.mamba2_chunk_scan(
+        hidden_states,
+        *args,
+        # Exact at any chunk size; capping it keeps decode from padding to a full chunk
+        chunk_size=min(hidden_states.shape[1], chunk_size),
+        **kwargs,
+        return_final_states=True,
+    )
+
+
+# Earlier transformers (e.g. 5.7, which aimet's tests pin) lack this factory.
+# ImportError, not AttributeError, lets the backends' optional imports skip
+# NemotronH there
+if not hasattr(modeling_nemotron_h, "create_recurrent_attention_mask"):
+    raise ImportError(
+        "GenAILab's NemotronH needs a later transformers, with "
+        "modeling_nemotron_h.create_recurrent_attention_mask."
+    )
 _stock_recurrent_attention_mask = modeling_nemotron_h.create_recurrent_attention_mask
 
 
@@ -125,6 +146,10 @@ def _patch_mamba2_mixers(model: PreTrainedModel) -> None:
                     f"Mamba2 conv activation {module.activation!r} is not supported."
                 )
             module.forward = types.MethodType(padded_mamba2_forward, module)
+            # Called with dt prepared and chunk_size as an upper bound on the
+            # chunk extent; ExportableMamba2 swaps in the exportable scan.
+            # Calls without carried state take the stock forward instead
+            module.mamba2_chunk_scan = _reference_mamba2_chunk_scan
             # NVIDIA's checkpoint code clamps dt to the config's time_step_limit,
             # (0, inf), so use that; transformers >= 5.20 instead floors dt at
             # time_step_min, and about a fifth of dt values fall under that floor
