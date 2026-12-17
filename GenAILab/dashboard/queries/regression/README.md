@@ -46,23 +46,30 @@ Run-to-run noise is small, apart from occasional one-night runtime spikes of 15�
 
 **Missing and retired.** A config that has no row in the latest run of its cadence and variant is Missing. After 3 missed runs, it is retired and leaves the board. A whole job that never reports has no new rows at all, so it shows as Late in Latest runs.
 
+**Two comparisons at once.** The board snippet scores every config against both baselines, so the Aggregate tab can show both without a Compare filter. The Framework tab's cards pick one with the Compare against filter.
+
 ## Files
 
-| File | Metabase object | Notes |
-|---|---|---|
-| `genailab_regression_scored.sql` | Question "GenAI Lab regression: scored" | The base query: one row per config per run: identity, labels, measurements, both baselines, the changes and whether they pass the floors. A question, not a snippet, because a snippet can hold at most 10,000 characters |
-| `snippets/genailab_regression_board.sql` | SQL snippet `genailab_regression_board` | Continues the WITH list: each config's latest develop run with its status (`board_status`). Uses the `compare` variable |
-| `snippets/genailab_regression_config_runs.sql` | SQL snippet `genailab_regression_config_runs` | Continues the WITH list: one config's series over every run of its cadence (`cfg_series`). Uses the `config` variable |
-| `snippets/genailab_regression_peak_memory.sql` | SQL snippet `genailab_regression_peak_memory` | The final SELECT of the two peak-memory questions: one config's CUDA or RAM peak by step, with its baselines. Reads the metric from the question's `peak_metric` CTE |
-| `configs_vs_baseline.sql` | Question, Table | The main card |
-| `status_counts.sql` | Question, used by 5 Number cards | |
-| `latest_runs.sql` | Question, Table | |
-| `config_options.sql` | Question | Supplies the Config filter's values |
-| `trend_runtime_by_step.sql` | Question, Area (stacked) | |
-| `trend_runtime.sql` | Question, Line | |
-| `cuda_peak_memory.sql` | Question "CUDA peak", Line | `genailab_regression_peak_memory` with metric `cuda` |
-| `ram_peak_memory.sql` | Question "RAM peak", Line | `genailab_regression_peak_memory` with metric `ram` |
-| `runs_for_config.sql` | Question, Table | |
+| File | Metabase object | Tab | Notes |
+|---|---|---|---|
+| `genailab_regression_scored.sql` | Question "GenAI Lab regression: scored" | — | The base query: one row per config per run: identity, labels, measurements, both baselines, the changes and whether they pass the floors. A question, not a snippet, because a snippet can hold at most 10,000 characters |
+| `snippets/genailab_regression_board.sql` | SQL snippet `genailab_regression_board` | — | Continues the WITH list: each config's latest develop run, scored against both baselines, one row per mode (`board_status`) |
+| `snippets/genailab_regression_config_runs.sql` | SQL snippet `genailab_regression_config_runs` | — | Continues the WITH list: one config's series over every run of its cadence (`cfg_series`). Uses the `config` variable |
+| `snippets/genailab_regression_peak_memory.sql` | SQL snippet `genailab_regression_peak_memory` | — | The final SELECT of the two peak-memory questions: one config's CUDA or RAM peak by step, with its baselines. Reads the metric from the question's `peak_metric` CTE |
+| `latest_runs.sql` | Question "Latest runs", Table | Aggregate | One row per job, with its status counts against both baselines |
+| `last_release.sql` | Question "Last release", Table | Aggregate | |
+| `needs_attention.sql` | Question "Needs attention", Table | Aggregate | Every Missing or Regressed config, across all jobs |
+| `regressions_per_run.sql` | Question "Regressions per run", Bar (stacked) | Aggregate | |
+| `status_counts.sql` | Question "Status counts", Table | Framework | One row, a column per bucket |
+| `configs_vs_baseline.sql` | Question "Configs vs baseline", Table | Framework | |
+| `change_by_run.sql` | Question "Runtime change by run", Line | Framework | |
+| `config_options.sql` | Question | — | Supplies the Config filter's values |
+| `config_summary.sql` | Question "Config summary", Table | Individual | |
+| `trend_runtime_by_step.sql` | Question, Area (stacked) | Individual | |
+| `trend_runtime.sql` | Question, Line | Individual | |
+| `cuda_peak_memory.sql` | Question "CUDA peak", Line | Individual | `genailab_regression_peak_memory` with metric `cuda` |
+| `ram_peak_memory.sql` | Question "RAM peak", Line | Individual | `genailab_regression_peak_memory` with metric `ram` |
+| `runs_for_config.sql` | Question, Table | Individual | |
 
 Questions start with `WITH scored AS (SELECT * FROM {{#SCORED_ID-genailab-regression-scored}} AS s),`, followed by the board or config-runs snippet; the two peak-memory questions then add a `peak_metric` CTE and the peak-memory snippet. Metabase inlines the saved base question there as a subquery. `SCORED_ID` stands for that question's ID, the only Metabase ID the files need; the snippets are referenced by name.
 
@@ -70,54 +77,60 @@ Questions start with `WITH scored AS (SELECT * FROM {{#SCORED_ID-genailab-regres
 
 ## Building the dashboard
 
+The dashboard has three tabs, each a level of detail: **Aggregate** (one row per job), **Framework** (one job's configs) and **Individual** (one config's history). A click on a row opens the next tab with its filters set.
+
 1. **Base question.** Create `genailab_regression_scored.sql` as a native SQL question on the GenAI Lab database, named "GenAI Lab regression: scored". Save it in the dashboard's collection, so everyone who can see the dashboard can see it. It has no variables. Note its ID: the number in its URL, `/question/<ID>-...`.
    - **Don't archive it, move it out of that collection, or recreate it.** Every card reads it, and a recreated question gets a new ID that the other questions would need.
 2. **Snippets.** In the SQL editor's snippet sidebar, create the three snippets with exactly the names above. Paste each file's content.
 3. **Questions.** Create each one as a native SQL question on the GenAI Lab database, pasting the file's content with `SCORED_ID` replaced by the base question's ID (for example `sed 's/SCORED_ID/123/' configs_vs_baseline.sql`). Set its variables to type Text:
    - `compare`: default `best`.
-   - `cadence` and `variant`: no default. They sit inside `[[ ]]`, so they're optional.
+   - `cadence`, `variant` and `status`: no default. They sit inside `[[ ]]`, so they're optional.
    - `config`: required. For trying a question out, use any value from `config_options`.
-4. **Dashboard filters.** All four are dashboard-level Text filters:
+4. **Dashboard filters.** All five are dashboard-level Text filters. A filter shows only on the tabs that have a card wired to it.
 
    | Filter | Wired to | Values |
    |---|---|---|
-   | Cadence | configs table, number cards | `nightly`, `weekly` |
-   | Variant | configs table, number cards | `torch`, `onnx` |
-   | Compare against | configs table, number cards | `best` (Best recent level), `release` (Last release); default `best` |
-   | Config | the 4 trend cards and Runs for config | Dropdown list, From another model or question: `config_options`. Value column `Config key`, label column `Config` |
+   | Cadence | Configs vs baseline, Status counts, Runtime change by run | `nightly`, `weekly` |
+   | Variant | the same three | `torch`, `onnx` |
+   | Compare against | Configs vs baseline, Status counts | `best` (Best recent level), `release` (Last release); default `best` |
+   | Status | Configs vs baseline only | `missing`, `regressed`, `improved`, `within_noise`, `provisional` |
+   | Config | Config summary, the 4 trend cards and Runs for config | Dropdown list, From another model or question: `config_options`. Value column `Config key`, label column `Config` |
 
-   Don't wire Config to the configs table, or the table shrinks to one row.
-5. **Cards, top to bottom:**
-   - **Number cards:** five, each the `status_counts` question with a different Field to show. The fields are Missing, Regressed, Improved, Within noise, and On a provisional baseline.
-   - **Latest runs.**
-   - **Configs vs baseline.**
-   - **A heading card** "Trend".
-   - **The trend charts:** runtime by step, runtime vs baseline, CUDA peak, RAM peak.
-   - **Runs for config.**
-6. **Configs vs baseline:**
-   - **Formatting:** set the three Δ columns to Percent.
-   - **Click behaviour:** on the Config column, choose Update a dashboard filter → Config ← `Config key`. `Config key` can be hidden afterwards if the click still passes it; check that in Metabase.
-   - **Conditional formatting:** single-colour rules, applied to the columns Runtime Δ, CUDA Δ and RAM Δ, in this order:
+   Don't wire Config to the configs table, or the table shrinks to one row. Wire nothing on the Aggregate tab: it always shows every job.
+5. **Cards, tab by tab:**
+   - **Aggregate:** Latest runs, Last release, Needs attention, Regressions per run.
+   - **Framework:** Status counts, Configs vs baseline, Runtime change by run.
+   - **Individual:** Config summary, a heading card "Trend", the trend charts (runtime by step, runtime vs baseline, CUDA peak, RAM peak), Runs for config.
+6. **Click behaviour.** Metabase sets click behaviour per column, so give each table's clickable columns the same destination. "Go to the X tab" below means: Go to a custom destination → Dashboard → this dashboard → tab X, passing the listed values. Filters you don't pass are reset to their defaults, so Status is cleared and Compare against goes back to `best` unless passed.
+   - **Latest runs**, columns Cadence through Run status: go to the Framework tab, with Cadence ← `Cadence`, Variant ← `Variant`.
+   - **Latest runs**, each count column: a URL destination, since a dashboard link can't pass a fixed value. For Regressed: `/dashboard/<dashboard>?tab=<framework-tab>&cadence={{Cadence}}&variant={{Variant}}&compare_against=best&status=regressed`. Improved, Missing, Within noise and Provisional differ only in `status` (`improved`, `missing`, `within_noise`, `provisional`). Regressed vs release uses `compare_against=release&status=regressed`. `<dashboard>` and `<framework-tab>` are the IDs and slugs in the dashboard's URL on that tab (for example `7` and `10-framework-view`).
+   - **Last release**, every column: a URL destination, `/dashboard/<dashboard>?tab=<framework-tab>&compare_against=release`. It leaves Cadence and Variant empty, so it lists every job. On the Regressed vs release column, add `&status=regressed`.
+   - **Needs attention**, columns Status through Recipe Pipeline: go to the Individual tab, with Config ← `Config key`, Cadence ← `Cadence`, Variant ← `Variant`.
+   - **Configs vs baseline**, columns Status, Config and Recipe Pipeline: go to the Individual tab, with Config ← `Config key`, Cadence ← `Cadence`, Variant ← `Variant`, Compare against ← the Compare against filter. Passing Cadence and Variant keeps them set for the way back.
+   - **Config summary**, columns Config and Recipe Pipeline: go to the Framework tab, with Cadence ← `Cadence`, Variant ← `Variant`, Compare against ← the Compare against filter.
+   - **Hide** the `Config key` column in Configs vs baseline and Needs attention once the clicks are set: a hidden column can still be passed.
+7. **Run links.** On every `Run`/`Run link` column: Display as Link, with Link text `Open run`, so the URL doesn't widen the table.
+8. **Conditional formatting.**
+   - **Δ columns** (Configs vs baseline, Needs attention, Runs for config): set the Runtime Δ, CUDA Δ and RAM Δ columns to Percent, and add single-colour rules, in this order:
      1. ≥ 0.25: strong red
      2. \> 0: light red
      3. ≤ −0.25: strong blue
      4. < 0: light blue
 
-     A Δ is only filled in when the change passes both floors, so these four rules are all the table needs.
-   - **Missing rows:** a rule on Status, "contains ✕", that highlights the whole row.
-7. **Latest runs:** a rule on Status that highlights the whole row when it contains "✕" or "⚠".
-8. **Runs for config:**
-   - the same four Δ rules as Configs vs baseline;
-   - a whole-row rule for Runtime "contains ✕".
-9. **Trend charts:**
-   - **X axis:** `Run`. It's text, so a run the config missed keeps its place instead of being filled in by a date axis.
-   - **Series:** in the series settings, set Replace missing values to Nothing, so a missed run is a break in the line. Baseline is dashed and Release is dotted.
-   - **Runtime by step:** Stacking set to Stack.
+     A Δ is only filled in when the change passes both floors, so these four rules are all the tables need.
+   - **Configs vs baseline:** a rule on Status, "contains ✕", that highlights the whole row.
+   - **Latest runs:** a rule on Run status that highlights the whole row when it contains "✕" or "⚠"; a rule on Regressed and Missing, "> 0", light red.
+   - **Runs for config:** a whole-row rule for Runtime "contains ✕".
+9. **Charts.**
+    - **Trend charts:** X axis `Run`. In the series settings, set Replace missing values to Nothing, so a missed run is a break in the line. Baseline is dashed and Release is dotted. Runtime by step: Stacking set to Stack.
+    - **Runtime change by run:** Y axis Percent; replace missing values with Nothing. A goal line at 0.1 marks the runtime floor.
+    - **Regressions per run:** Stacking set to Stack.
 
 ## Known limits
 
 - **Not yet checked in a live Metabase:**
   - that a hidden column can still be passed by a click;
+  - that a URL destination pointing into Metabase opens in the same browser tab, and that a dashboard link resets the filters it doesn't pass;
   - that long Config and Recipe Details cells wrap or truncate sensibly.
 - **Not yet checked against the live database.**
   - The SQL ran against a local Postgres 14 copy of the table, holding the same month of rows built the way the ingest Lambda writes them.

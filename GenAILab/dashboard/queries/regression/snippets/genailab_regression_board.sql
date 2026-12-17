@@ -7,10 +7,11 @@
 -- board_status (see README.md). Comments here must not contain double curly
 -- braces: Metabase expands them even inside comments.
 --
--- board_status has one row per config on the board: its latest develop run,
--- scored against the baseline that the compare variable picks ('best' or
--- 'release'), with its status. A config that missed its cadence's latest run
--- is Missing for 2 runs, then retired (dropped).
+-- board_status has two rows per config on the board, one per mode ('best' and
+-- 'release'): its latest develop run, scored against that mode's baseline,
+-- with its status. A question that shows one comparison filters on mode. A
+-- config that missed its cadence's latest run is Missing for 2 runs, then
+-- retired (dropped).
 
 dev AS (
   SELECT * FROM scored WHERE branch = 'develop'
@@ -24,12 +25,13 @@ last_row AS (
   FROM dev ORDER BY config_key, created_at DESC
 ),
 picked AS (
-  SELECT l.*,
+  SELECT l.*, m.mode,
     lr.latest_seq - l.run_seq                                  AS missed_runs,
-    {{compare}} = 'release' AND l.rt_rel IS NOT NULL           AS vs_release,
-    {{compare}} = 'release' AND l.rt_rel IS NULL               AS release_fallback
+    m.mode = 'release' AND l.rt_rel IS NOT NULL                AS vs_release,
+    m.mode = 'release' AND l.rt_rel IS NULL                    AS release_fallback
   FROM last_row l
   JOIN latest_run lr USING (cadence, variant)
+  CROSS JOIN (VALUES ('best'), ('release')) AS m(mode)
   WHERE lr.latest_seq - l.run_seq <= 2
 ),
 board AS (
@@ -48,7 +50,7 @@ board AS (
       OR p.missed_runs = 0 AND p.release_fallback                AS provisional
   FROM picked p
 ),
-board_status AS (
+status AS (
   SELECT b.*,
     CASE
       WHEN b.missed_runs > 0 THEN 'missing'
@@ -58,4 +60,28 @@ board_status AS (
       ELSE 'ok'
     END AS status
   FROM board b
+),
+board_status AS (
+  SELECT s.*,
+    -- The Status counts column a row counts under, and the Status filter's values
+    CASE WHEN s.status = 'missing' THEN 'missing'
+         WHEN s.status = 'first' OR s.provisional THEN 'provisional'
+         WHEN s.status = 'ok' THEN 'within_noise'
+         ELSE s.status END                                       AS bucket,
+    CASE s.status
+      WHEN 'missing'   THEN '✕ Missing'
+      WHEN 'regressed' THEN '▲ Regressed'
+      WHEN 'improved'  THEN '▼ Improved'
+      WHEN 'first'     THEN '○ First run'
+      ELSE '✓ Within noise'
+    END || CASE WHEN s.provisional THEN ' (provisional)' ELSE '' END AS status_label,
+    CASE
+      WHEN s.missed_runs > 0 THEN CONCAT('missed ', s.missed_runs, ' of the last 2 runs')
+      WHEN s.vs_release THEN CONCAT(s.rel_branch, ' · ', to_char((s.rel_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD'), ' · ', left(s.rel_sha, 7))
+      WHEN s.base_n = 0 THEN 'none yet'
+      WHEN s.base_n < 3 THEN CONCAT('median of ', s.base_n, ' earlier run', CASE WHEN s.base_n > 1 THEN 's' END)
+      ELSE CONCAT('best 3-run median of ', s.base_n, ' runs since ', to_char((s.base_from)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+    END || CASE WHEN s.release_fallback AND s.missed_runs = 0 THEN ' (not in the last release)' ELSE '' END
+                                                                 AS baseline_label
+  FROM status s
 )

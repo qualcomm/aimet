@@ -5,20 +5,16 @@
 -- against the baseline the Compare filter picks. Worst first.
 --
 -- Variables (text): compare, 'best' or 'release', default 'best'; optional
--- cadence ('nightly' / 'weekly') and variant ('torch' / 'onnx').
--- Conditional formatting goes on the three Δ columns (README.md); a Δ is only
--- filled in when the change passes both noise floors.
+-- cadence ('nightly' / 'weekly'), variant ('torch' / 'onnx') and status (a
+-- Status counts bucket: missing, regressed, improved, within_noise or
+-- provisional). Conditional formatting goes on the three Δ columns
+-- (README.md); a Δ is only filled in when the change passes both noise floors.
+-- Cadence, Variant and Config key are what a click passes to the Individual tab.
 
 WITH scored AS (SELECT * FROM {{#SCORED_ID-genailab-regression-scored}} AS s),
 {{snippet: genailab_regression_board}}
 SELECT
-  CASE status
-    WHEN 'missing'   THEN '✕ Missing'
-    WHEN 'regressed' THEN '▲ Regressed'
-    WHEN 'improved'  THEN '▼ Improved'
-    WHEN 'first'     THEN '○ First run'
-    ELSE '✓ Within noise'
-  END || CASE WHEN provisional THEN ' (provisional)' ELSE '' END   AS "Status",
+  status_label                                                     AS "Status",
   cadence                                                          AS "Cadence",
   variant                                                          AS "Variant",
   config_label                                                     AS "Config",
@@ -36,23 +32,17 @@ SELECT
   CASE WHEN missed_runs > 0 THEN '—'
        WHEN ram_base IS NULL THEN CONCAT(ROUND(ram_gb, 1), ' GB')
        ELSE CONCAT(ROUND(ram_base, 1), ' → ', ROUND(ram_gb, 1), ' GB') END         AS "RAM peak",
-  CASE
-    WHEN missed_runs > 0 THEN CONCAT('missed ', missed_runs, ' of the last 2 runs')
-    WHEN vs_release THEN CONCAT(rel_branch, ' · ', to_char((rel_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD'), ' · ', left(rel_sha, 7))
-    WHEN base_n = 0 THEN 'none yet'
-    WHEN base_n < 3 THEN CONCAT('median of ', base_n, ' earlier run', CASE WHEN base_n > 1 THEN 's' END)
-    ELSE CONCAT('best 3-run median of ', base_n, ' runs since ', to_char((base_from)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
-  END || CASE WHEN release_fallback AND missed_runs = 0 THEN ' (not in the last release)' ELSE '' END
-                                                                   AS "Baseline",
+  baseline_label                                                   AS "Baseline",
   to_char((created_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD')                                AS "Last run",
   left(commit_sha, 7)                                              AS "Commit",
   run_url                                                          AS "Run",
   recipe_details                                                   AS "Recipe Details",
   config_key                                                       AS "Config key"
 FROM board_status
-WHERE TRUE
+WHERE mode = {{compare}}
   [[AND cadence = {{cadence}}]]
   [[AND variant = {{variant}}]]
+  [[AND bucket = {{status}}]]
 ORDER BY
   CASE status WHEN 'missing' THEN 0 WHEN 'regressed' THEN 1 WHEN 'improved' THEN 2
               WHEN 'first' THEN 3 ELSE 4 END,
