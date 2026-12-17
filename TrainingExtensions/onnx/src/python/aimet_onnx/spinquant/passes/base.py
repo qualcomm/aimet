@@ -14,6 +14,7 @@ from aimet_onnx.llm_topology.ir_adapter import (
     IrActiveNorm,
     IrLlmTopology,
 )
+from aimet_onnx.llm_topology.topology_types import BlockKind
 
 
 @dataclass
@@ -91,3 +92,24 @@ class RotationPass(abc.ABC):
     @abc.abstractmethod
     def apply(self, ctx: SpinquantContext) -> None:
         """Mutate the IR model(s) and any auxiliary tensors in-place."""
+
+
+def require_attention_mlp_blocks(ctx: SpinquantContext, rotation: str) -> None:
+    """Raise unless every backbone block is attention + MLP.
+
+    For passes that read a block's attention fields (V/O projections, Q·Kᵀ), which
+    a Mamba block lacks; R1 only needs each block's residual readers and writers.
+
+    :param ctx: Context of the call.
+    :param rotation: Name of the pass, for the message.
+    """
+    unsupported = {
+        i: block.kind.value
+        for i, block in enumerate(ctx.backbone_topology.blocks)
+        if block.kind is not BlockKind.ATTENTION
+    }
+    if unsupported:
+        raise ValueError(
+            f"SpinQuant {rotation} supports only attention + MLP blocks; this topology "
+            f"has (block index: kind) {unsupported}."
+        )

@@ -28,6 +28,7 @@ from aimet_onnx.llm_topology.ir_analysis import get_weight_value
 from aimet_onnx.spinquant.passes.base import (
     RotationPass,
     SpinquantContext,
+    require_attention_mlp_blocks,
 )
 from aimet_onnx.spinquant.transforms import (
     block_diag_repeat,
@@ -52,6 +53,7 @@ class R2RotationPass(RotationPass):
 
     def validate(self, ctx: SpinquantContext) -> None:
         """Verify each block has unfused QKV with a clean V/O attention path."""
+        require_attention_mlp_blocks(ctx, "R2")
         head_dim = _require_head_dim(ctx)
         for block_idx, block in enumerate(ctx.backbone_topology.blocks):
             _require_v_ops(block, block_idx)

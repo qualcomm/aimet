@@ -76,6 +76,7 @@ def apply_spinquant(
     Supported architectures:
         - LLaMA, Qwen2, Qwen3, Phi3 (backbone only)
         - Qwen2.5-VL, Qwen3-VL (backbone + visual)
+        - Mamba2, NemotronH (R1 only; pass ``topology``)
 
     :param model: backbone.onnx ModelProto. Mutated in-place.
     :param visual_model: Optional visual.onnx ModelProto (VLM only). Mutated in-place.
@@ -250,19 +251,18 @@ def _validate_topology(topology: LlmTopology) -> None:
             "being rotated."
         )
 
-    # The passes read the fields of an attention + MLP block, which any other
-    # kind lacks: a Mamba block's mixer, the half of an attention-only or
-    # MLP-only block, or a hyper-connection block's attention/MLP roles. For the
-    # latter, R1 would also rotate a residual stream that is gated per channel
+    # R1 rotates each block's residual readers and writers, which every other
+    # kind names (R2 and R3 check for attention + MLP blocks themselves), but a
+    # hyper-connection block's residual is several streams gated per channel
     # (the hc_norm scale cannot be folded away either).
     unsupported = {
         i: block.kind.value
         for i, block in enumerate(topology.blocks)
-        if block.kind is not BlockKind.ATTENTION
+        if block.kind is BlockKind.HYPER_CONNECTION
     }
     if unsupported:
         raise ValueError(
-            f"SpinQuant supports only attention + MLP blocks; this topology has "
+            f"SpinQuant does not support hyper-connection blocks; this topology has "
             f"(block index: kind) {unsupported}."
         )
 

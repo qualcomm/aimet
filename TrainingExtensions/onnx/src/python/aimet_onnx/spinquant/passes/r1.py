@@ -17,12 +17,12 @@ R1 also rotates:
 Reading vs writing layers:
 
 * reading layer: takes input from the residual stream
-  (qkv, gate_up, lm_head)
+  (qkv, gate_up, a Mamba mixer's in_proj, lm_head)
 * writing layer: adds output back to the residual stream
-  (o_proj, down_proj, embed_tokens)
+  (o_proj, down_proj, a Mamba mixer's out_proj, embed_tokens)
 """
 
-from typing import List, Mapping, Optional
+from typing import List, Mapping, Optional, Tuple
 
 import numpy as np
 import onnx_ir
@@ -34,6 +34,7 @@ from aimet_onnx.ir_utils import static_tensor
 
 from aimet_onnx.llm_topology.ir_adapter import IrLlmTopology
 from aimet_onnx.llm_topology.ir_analysis import get_weight_value
+from aimet_onnx.llm_topology.topology_types import BlockKind
 from aimet_onnx.spinquant.model_analysis import (
     find_post_writing_norms,
 )
@@ -142,14 +143,31 @@ def _rotate_backbone(
 
     for block_idx, block in enumerate(role_map.blocks):
         _logger.debug("Applying R1 to block %d.", block_idx)
-        for node in block.qkv.nodes:
+        readers, writers = _residual_linears(block)
+        for node in readers:
             rotate_linear_weight(node, R1, is_writing=False)
-        for node in block.o_proj:
+        for node in writers:
             rotate_linear_weight(node, R1, is_writing=True)
-        for node in block.gate_up.nodes:
-            rotate_linear_weight(node, R1, is_writing=False)
-        for node in block.down_proj:
-            rotate_linear_weight(node, R1, is_writing=True)
+
+
+def _residual_linears(block) -> Tuple[List[onnx_ir.Node], List[onnx_ir.Node]]:
+    """Return the linears of ``block`` that read from and write to the residual stream.
+
+    Every block kind reads the stream through its norm(s) and adds its output back;
+    only which projections do so differs by kind.
+    """
+    if block.kind is BlockKind.ATTENTION:
+        return (
+            [*block.qkv.nodes, *block.gate_up.nodes],
+            [*block.o_proj, *block.down_proj],
+        )
+    if block.kind is BlockKind.MAMBA:
+        return list(block.mixer.nodes), list(block.mixer_out_proj)
+    if block.kind is BlockKind.ATTENTION_ONLY:
+        return list(block.qkv.nodes), list(block.o_proj)
+    if block.kind is BlockKind.MLP_ONLY:
+        return list(block.gate_up.nodes), list(block.down_proj)
+    raise ValueError(f"R1 does not support {block.kind.value} blocks.")
 
 
 def _insert_embedding_hadamard_rotation(
@@ -277,8 +295,8 @@ def _validate_backbone_weights(
     """Verify R1 architectural compatibility and that every weight in ``role_map``
     exists with the correct shape.
 
-    R1 absorption requires writing layers (o_proj, down_proj) to feed directly
-    into the residual add. An affine RMSNorm between the writing layer and the
+    R1 absorption requires writing layers (o_proj, down_proj, out_proj) to feed
+    directly into the residual add. An affine RMSNorm between the writing layer and the
     residual add breaks that property. That check reads the *analysis* IR, since
     it is the view where a decomposed RMSNorm appears as one recognizable node.
 
@@ -288,14 +306,14 @@ def _validate_backbone_weights(
     writing_output_tensors = [
         node.outputs[0].name
         for block in role_map.blocks
-        for node in block.o_proj + block.down_proj
+        for node in _residual_linears(block)[1]
         if node.outputs
     ]
     post_writing_norms = find_post_writing_norms(analysis_ir, writing_output_tensors)
     if post_writing_norms:
         raise ValueError(
-            f"R1 rotation absorption requires writing layers (o_proj, down_proj) to feed "
-            f"directly into the residual add. Detected {len(post_writing_norms)} affine "
+            f"R1 rotation absorption requires writing layers (o_proj, down_proj, out_proj) "
+            f"to feed directly into the residual add. Detected {len(post_writing_norms)} affine "
             f"RMSNorm(s) between writing layers and the residual add "
             f"- R1 absorption is not feasible for this architecture."
         )
@@ -317,10 +335,9 @@ def _validate_backbone_weights(
 
     linear_nodes_with_role = [(node, False) for node in role_map.lm_head]
     for block in role_map.blocks:
-        linear_nodes_with_role += [(node, False) for node in block.qkv.nodes]
-        linear_nodes_with_role += [(node, True) for node in block.o_proj]
-        linear_nodes_with_role += [(node, False) for node in block.gate_up.nodes]
-        linear_nodes_with_role += [(node, True) for node in block.down_proj]
+        readers, writers = _residual_linears(block)
+        linear_nodes_with_role += [(node, False) for node in readers]
+        linear_nodes_with_role += [(node, True) for node in writers]
 
     for node, is_writing in linear_nodes_with_role:
         weight_value, is_transposed = get_weight_value(node)

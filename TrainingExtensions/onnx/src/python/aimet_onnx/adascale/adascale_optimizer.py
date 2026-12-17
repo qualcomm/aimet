@@ -165,11 +165,18 @@ adascale_model_config_dict = {
     "internvl_chat": AdaScaleModelConfig(
         model_type="qwen3", beta_gamma_lr=1e-3, scales_lr=5e-4
     ),
+    # Hybrid Mamba2 / MLP / attention stack: the dense model's learning rates, not yet tuned.
+    "nemotron_h": AdaScaleModelConfig(
+        model_type="nemotron_h", beta_gamma_lr=1e-3, scales_lr=5e-4
+    ),
 }
 
 
 def _block_boundaries_from_topology(topology: LlmTopology) -> List[Tuple[str, str]]:
     """Read the per-block residual-stream boundaries off ``topology``.
+
+    Every block kind is bounded the same way, by the residual stream it reads and
+    writes, so AdaScale trains whatever weighted layers lie between.
 
     :param topology: Topology of the model being optimized.
     :return: One ``(start_tensor, end_tensor)`` pair per decoder block, in topological order.
@@ -182,17 +189,17 @@ def _block_boundaries_from_topology(topology: LlmTopology) -> List[Tuple[str, st
             "Verify that analyze_llm_topology() was run on the model being optimized."
         )
 
-    # Only the boundaries would be needed, but per-block AdaScale has been
-    # validated only on attention + MLP blocks (not on Mamba, attention-only,
-    # MLP-only or multi-stream residual blocks); refuse rather than run it untested.
+    # Every other kind reads and writes one residual stream; per-block AdaScale
+    # has not been validated on a hyper-connection block's several streams, so
+    # refuse rather than run it untested.
     unsupported = {
         i: block.kind.value
         for i, block in enumerate(topology.blocks)
-        if block.kind is not BlockKind.ATTENTION
+        if block.kind is BlockKind.HYPER_CONNECTION
     }
     if unsupported:
         raise ValueError(
-            f"AdaScale supports only attention + MLP blocks; this topology has "
+            f"AdaScale does not support hyper-connection blocks; this topology has "
             f"(block index: kind) {unsupported}."
         )
 
@@ -1199,9 +1206,13 @@ class AdaScale:
         phase_start = time.perf_counter()
 
         # A layer whose AdaScale params went non-finite (e.g. a NaN gradient from the block's
-        # backward) is left as it was: its weight and encodings aren't copied back
+        # backward) is left as it was: its weight and encodings aren't copied back. Nor is a
+        # weighted layer AdaScale doesn't train (a Mamba2 conv1d): a block upcast from fp16
+        # to bf16 would hand it back rounded.
         copy_back = _drop_non_finite_layers(
-            pytorch_block, pt_weights_to_onnx_initializers, _progress_desc
+            pytorch_block,
+            {name: pt_weights_to_onnx_initializers[name] for name in layers},
+            _progress_desc,
         )
         updated = copy_pt_weights_to_onnx(
             pytorch_block, sim_model, copy_back, quantizer_dict

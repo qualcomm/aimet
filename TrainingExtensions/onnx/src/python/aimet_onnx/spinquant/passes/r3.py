@@ -54,6 +54,7 @@ from aimet_onnx.spinquant.model_analysis import (
 from aimet_onnx.spinquant.passes.base import (
     RotationPass,
     SpinquantContext,
+    require_attention_mlp_blocks,
 )
 from aimet_onnx.spinquant.transforms import (
     infer_value_dtypes,
@@ -79,6 +80,7 @@ class R3RotationPass(RotationPass):
     def validate(self, ctx: SpinquantContext) -> None:
         """Verify the model exposes one past_key_* graph input per decoder block,
         each consumed by exactly one Concat reaching exactly one MatMul forward."""
+        require_attention_mlp_blocks(ctx, "R3")
         _require_head_dim(ctx)
         # find_r3_anchors performs all the structural validation and raises
         # with a precise per-block error if anything looks wrong.

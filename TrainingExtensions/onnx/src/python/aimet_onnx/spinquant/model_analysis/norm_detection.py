@@ -23,14 +23,14 @@ def find_post_writing_norms(
     """Return names of affine RMSNorms immediately after writing layers.
 
     Used by R1 architecture compatibility checks: R1 absorption requires writing
-    layers (o_proj, down_proj) to feed directly into the residual add, with no
+    layers (o_proj, down_proj, out_proj) to feed directly into the residual add, with no
     affine RMSNorm in between.
 
     :param analysis_ir: Analysis IR from :func:`~.ir_analysis.build_analysis_ir`.
         It must be that view rather than a faithful graph: a decomposed RMSNorm
         is only recognizable as one node once the supergroup fusion has run.
     :param writing_output_tensors: Output tensor names of the writing layers to
-        check (a block's o_proj and down_proj).
+        check (a block's o_proj, down_proj or out_proj).
     :return: List of norm names for detected post-writing norms.
     """
     node_by_output = ir_analysis.node_by_output_tensor(analysis_ir)

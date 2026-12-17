@@ -40,10 +40,12 @@ import copy
 import dataclasses
 import os
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import onnx
 import onnx_ir
+import onnxruntime as ort
 import pytest
 import torch
 from torch import nn
@@ -93,10 +95,12 @@ from aimet_onnx.llm_topology.topology_types import (
     MambaBlockTopology,
     MlpOnlyBlockTopology,
 )
-from aimet_onnx.spinquant.spinquant import (
-    _validate_topology as spinquant_validate_topology,
-)
+from aimet_onnx.spinquant import apply_spinquant
+from aimet_onnx.spinquant.passes.r1 import _residual_linears
+from aimet_onnx.adascale import adascale_optimizer
 from aimet_onnx.adascale.adascale_optimizer import (
+    AdaScale,
+    adascale_model_config_dict,
     _block_boundaries_from_topology as adascale_block_boundaries,
 )
 from aimet_onnx.llm_configurator.llm_configurator import _collect_all_projections
@@ -1441,6 +1445,32 @@ _TINY_MAMBA2_CONFIG = dict(
     tie_word_embeddings=False,
 )
 
+
+def _assert_spinquant_r1_preserves_logits(torch_and_onnx, topology):
+    """Assert SpinQuant R1 rotates the embedding table, the only weight it changes
+    without norm fusion, and leaves the export's ORT logits unchanged."""
+    model, onnx_model = torch_and_onnx
+    input_ids = np.random.default_rng(0).integers(
+        0, model.config.vocab_size, (1, _SEQ), dtype=np.int64
+    )
+
+    def logits(proto):
+        session = ort.InferenceSession(
+            proto.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        return session.run(None, {"input_ids": input_ids})[0]
+
+    def embedding_table(proto):
+        (gather,) = [n for n in proto.graph.node if n.name in topology.embed_tokens]
+        (table,) = [i for i in proto.graph.initializer if i.name == gather.input[0]]
+        return onnx.numpy_helper.to_array(table)
+
+    rotated = copy.deepcopy(onnx_model)
+    apply_spinquant(rotated, topology=topology)
+    assert not np.allclose(embedding_table(rotated), embedding_table(onnx_model))
+    np.testing.assert_allclose(logits(rotated), logits(onnx_model), atol=1e-4)
+
+
 #: Module paths of one Mamba2 layer, relative to ``backbone.layers.<N>``.
 _MAMBA2_LAYER_MODULES = {
     "norm": "norm",
@@ -1650,16 +1680,16 @@ class TestAnalyzeMamba2:
         ):
             analyze_llm_topology(swapped, "mamba2")
 
-    def test_spinquant_and_adascale_reject_mamba_blocks(self, topology):
-        """Their passes read only attention/MLP fields; a Mamba block must not pass silently."""
-        with pytest.raises(
-            ValueError, match=r"SpinQuant supports only attention \+ MLP blocks"
-        ):
-            spinquant_validate_topology(topology)
-        with pytest.raises(
-            ValueError, match=r"AdaScale supports only attention \+ MLP blocks"
-        ):
-            adascale_block_boundaries(topology)
+    def test_spinquant_r1_preserves_logits(self, request, mamba2_onnx, topology):
+        """R1 rotates each mixer's in_proj and out_proj."""
+        if request.node.callspec.params["mamba2_onnx"] == "torchscript":
+            pytest.skip("ORT cannot run the torchscript Mamba2 export (Transpose perm)")
+        _assert_spinquant_r1_preserves_logits(mamba2_onnx, topology)
+
+    def test_adascale_bounds_blocks_by_the_residual_stream(self, topology):
+        assert adascale_block_boundaries(topology) == [
+            (block.residual_input, block.residual_output) for block in topology.blocks
+        ]
 
 
 #: Tiny NemotronH: one layer of each kind, Mamba2 first as in the real models.
@@ -1891,13 +1921,100 @@ class TestAnalyzeNemotronH:
         with pytest.raises(ValueError, match=error):
             analyze_llm_topology(swapped, "nemotron_h")
 
-    def test_spinquant_and_adascale_reject_hybrid_blocks(self, topology):
-        """Each names every block it cannot handle, by kind."""
+    def test_spinquant_r1_preserves_logits(self, nemotron_h_onnx, topology):
+        """R1 rotates the residual readers and writers of every block kind."""
+        _assert_spinquant_r1_preserves_logits(nemotron_h_onnx, topology)
+
+    def test_spinquant_r1_with_r2_leaves_model_untouched(
+        self, nemotron_h_onnx, topology
+    ):
+        """R2 rejects the hybrid before R1 has rotated anything."""
+        _, onnx_model = nemotron_h_onnx
+        rotated = copy.deepcopy(onnx_model)
+        with pytest.raises(ValueError, match=r"SpinQuant R2 "):
+            apply_spinquant(rotated, enable_r2=True, topology=topology)
+        assert rotated.SerializeToString() == onnx_model.SerializeToString()
+
+    @pytest.mark.parametrize("rotation", ["R2", "R3"])
+    def test_spinquant_r2_r3_reject_hybrid_blocks(
+        self, nemotron_h_onnx, topology, rotation
+    ):
+        """They read V/O and Q·Kᵀ, which only an attention + MLP block has; the error
+        names every other block by kind."""
+        _, onnx_model = nemotron_h_onnx
         unsupported = r"\{0: 'mamba', 1: 'mlp_only', 2: 'attention_only'\}"
-        with pytest.raises(ValueError, match=r"SpinQuant .*" + unsupported):
-            spinquant_validate_topology(topology)
-        with pytest.raises(ValueError, match=r"AdaScale .*" + unsupported):
-            adascale_block_boundaries(topology)
+        with pytest.raises(ValueError, match=rf"SpinQuant {rotation} .*" + unsupported):
+            apply_spinquant(
+                copy.deepcopy(onnx_model),
+                enable_r1=False,
+                **{f"enable_{rotation.lower()}": True},
+                topology=topology,
+            )
+
+    def test_spinquant_r1_raises_on_an_unhandled_block_kind(self):
+        """A kind R1 has no residual-stream projections for raises, rather than being
+        rotated as another kind."""
+        block = SimpleNamespace(kind=BlockKind.HYPER_CONNECTION)
+        with pytest.raises(ValueError, match="hyper_connection"):
+            _residual_linears(block)
+
+    def test_adascale_updates_the_projections_of_every_kind(
+        self, nemotron_h_onnx, topology, monkeypatch
+    ):
+        """Each block, bounded by its residual stream, trains its projections; the
+        Mamba2 depthwise conv1d converts to an nn.Conv1d, which AdaScale neither
+        trains nor writes back."""
+        _, onnx_model = nemotron_h_onnx
+        # In fp32 writing the conv1d back would leave it unchanged, so record what
+        # is handed back instead
+        copied_back = []
+        copy_back = adascale_optimizer.copy_pt_weights_to_onnx
+
+        def recording_copy_back(pt_block, onnx_model, param_map, *args, **kwargs):
+            copied_back.extend(param_map)
+            return copy_back(pt_block, onnx_model, param_map, *args, **kwargs)
+
+        monkeypatch.setattr(
+            adascale_optimizer, "copy_pt_weights_to_onnx", recording_copy_back
+        )
+        sim = QuantizationSimModel(
+            copy.deepcopy(onnx_model), param_type="int4", activation_type="int16"
+        )
+        initializers = {i.name for i in onnx_model.graph.initializer}
+        weights = {
+            node.name: node.input[1]
+            for node in onnx_model.graph.node
+            if node.op_type in ("MatMul", "Conv") and node.input[1] in initializers
+        }
+        assert any(node.op_type == "Conv" for node in onnx_model.graph.node)
+
+        def values():
+            return {
+                i.name: onnx.numpy_helper.to_array(i).copy()
+                for i in sim.model.model.graph.initializer
+            }
+
+        before = values()
+        rng = np.random.default_rng(0)
+        inputs = [
+            {"input_ids": rng.integers(0, 128, (1, _SEQ), dtype=np.int64)}
+            for _ in range(2)
+        ]
+        AdaScale.apply_adascale(
+            sim,
+            inputs,
+            adascale_model_config_dict["nemotron_h"],
+            num_iterations=3,
+            topology=topology,
+        )
+        after = values()
+        changed = {
+            name
+            for name, weight in weights.items()
+            if not np.array_equal(before[weight], after[weight])
+        }
+        assert changed == set(_collect_all_projections(topology))
+        assert copied_back and not any("conv1d" in name for name in copied_back)
 
     def test_projections_of_every_kind_are_collected(self, topology):
         mamba, mlp, attention = topology.blocks
