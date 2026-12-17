@@ -50,7 +50,7 @@ def genailab(tmp_path, monkeypatch):
         "bench/prompts/calibration_prompts.yaml",
         "bench/NOTES.md",
         "tests/unit/test_x.py",
-        "configs/onnx_nightly.yaml",
+        "configs/regression/nightly/model/config.yaml",
         "dashboard/app.py",
     ):
         path = root / rel
@@ -93,7 +93,7 @@ class TestGenAILabCodeHash:
             "qai_hub_lm/scoring/grace/grace2.jsonl",
             "bench/NOTES.md",
             "tests/unit/test_x.py",
-            "configs/onnx_nightly.yaml",
+            "configs/regression/nightly/model/config.yaml",
             "dashboard/app.py",
         ],
     )

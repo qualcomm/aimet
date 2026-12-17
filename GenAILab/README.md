@@ -250,8 +250,11 @@ GenAILab/
 │   │   └── onnx/               # llm.py, vlm.py, export_utils.py, generator_utils.py
 │   ├── transforms/             # Model adaptations (SHA, exportable attention, MoE)
 │   └── scoring/                # Autograded-prompt and Grace scoring
-├── configs/                    # Regression test configs; recipes/ holds the configs
-│                               #   published in the LLM recipe docs (see below)
+├── configs/                    # One config per file, each shared by torch and ONNX:
+│   ├── acceptance/             #   pushes to develop and PRs
+│   ├── regression/nightly/     #   the nightly regression suite
+│   ├── regression/weekly/      #   the weekly regression suite
+│   └── recipes/                #   the configs published in the LLM recipe docs (see below)
 ├── tests/unit/                 # Unit tests
 └── dashboard/                  # Result dashboards
 ```

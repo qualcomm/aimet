@@ -64,12 +64,17 @@ print(json.dumps(errors))
 
 
 def _configs(framework):
-    """Regression configs (``<framework>_*.yaml``) run on their own framework; the
-    published recipe configs are shared, so they run on both."""
+    """Every config is shared by both frameworks (acceptance/, regression/,
+    recipes/). A file under a folder named after one framework runs on that
+    framework only."""
     configs = []
     for path in sorted(CONFIGS_DIR.rglob("*.yaml")):
-        prefix = path.name.split("_")[0]
-        if prefix == framework or prefix not in FRAMEWORKS:
+        only = {
+            part
+            for part in path.relative_to(CONFIGS_DIR).parts[:-1]
+            if part in FRAMEWORKS
+        }
+        if not only or framework in only:
             configs.append(path)
     return configs
 

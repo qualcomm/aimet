@@ -4,10 +4,14 @@
 
 # Resolve the scorecard config file for a given variant and run mode.
 #
-#   regression_nightly → GenAILab/configs/<variant>_nightly.yaml
-#   regression_weekly  → GenAILab/configs/<variant>_weekly.yaml
-#   acceptance         → GenAILab/configs/<variant>_acceptance.yaml
+#   regression_nightly → every config in GenAILab/configs/regression/nightly/
+#   regression_weekly  → every config in GenAILab/configs/regression/weekly/
+#   acceptance         → every config in GenAILab/configs/acceptance/
 #   ad_hoc             → the base64 config, decoded to a staging file
+#
+# A suite folder holds one config per file (<model>/<config>.yaml); they are
+# joined, in sorted path order, into one multi-document staging file. Every
+# config is shared by both frameworks.
 #
 # Usage:
 #   scripts/all/resolve_genai_config.sh <variant> <run_mode> [b64_config]
@@ -43,12 +47,24 @@ case "$RUN_MODE" in
     CONFIG_PATH="$STAGING_PATH"
     ;;
   regression_nightly|regression_weekly|acceptance)
-    CONFIG_PATH="$CONFIG_DIR/${VARIANT}_${RUN_MODE#regression_}.yaml"
-    if [ ! -f "$CONFIG_PATH" ]; then
-      echo "Error: config for run mode $RUN_MODE not found: $CONFIG_PATH"
+    if [ "$RUN_MODE" = acceptance ]; then
+      SUITE_DIR="$CONFIG_DIR/acceptance"
+    else
+      SUITE_DIR="$CONFIG_DIR/regression/${RUN_MODE#regression_}"
+    fi
+    mapfile -t FILES < <(find "$SUITE_DIR" -type f -name '*.yaml' 2>/dev/null | LC_ALL=C sort)
+    if [ "${#FILES[@]}" -eq 0 ]; then
+      echo "Error: no configs for run mode $RUN_MODE in $SUITE_DIR"
       exit 1
     fi
-    echo "Using $RUN_MODE config: $CONFIG_PATH"
+    : > "$STAGING_PATH"
+    for i in "${!FILES[@]}"; do
+      [ "$i" -gt 0 ] && echo "---" >> "$STAGING_PATH"
+      cat "${FILES[$i]}" >> "$STAGING_PATH"
+    done
+    echo "Using the ${#FILES[@]} $RUN_MODE configs in $SUITE_DIR for $VARIANT:"
+    printf '  %s\n' "${FILES[@]}"
+    CONFIG_PATH="$STAGING_PATH"
     ;;
   *)
     echo "Error: unknown run mode '$RUN_MODE'; expected regression_nightly, regression_weekly, acceptance or ad_hoc."
