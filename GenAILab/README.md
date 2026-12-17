@@ -76,6 +76,49 @@ python -m GenAILab --framework onnx --config cfg.yaml \
 
 Configs use YAML, and a single file can contain multiple experiments separated by `---`. The full schema — every field, accepted values, defaults, validation rules, and the list of currently-registered recipes/datasets/metrics/adaptations — is documented in [CONFIG.md](CONFIG.md).
 
+## Publishing a recipe in the docs
+
+The LLM recipe tables in the docs (`Docs/genai_guide/recipes.rst`) are built from
+`Docs/genai_guide/data/llm_recipe_results.csv`. Each row links a config in `GenAILab/configs/recipes/`,
+and its Weights, Acts and Recipe cells are rendered from that config. CI measures the numbers:
+
+1. **Add the config** on your branch as `GenAILab/configs/recipes/<model>/<recipe>.yaml`. For a new
+   model, also add it to `MODEL_TYPES` in `tests/unit/helpers/test_published_recipe_configs.py`.
+2. **Start a collection run:** on that branch, run the GenAI Scorecard workflow with
+   `run_mode = recipe_collection`. Every recipe is shown on both pages (ONNX and torch). The
+   defaults measure what the CSV is missing or has stale numbers for:
+   - every recipe on every page it has no row on yet;
+   - every row whose config changed;
+   - an FP32 baseline for each model that has none on a page.
+
+   `models` and `variants` narrow the run, and `collect = all` re-measures every selected row on
+   every selected page. Each item runs as its own GPU job, `max_parallel` at a time.
+3. **Review the results PR:** the run opens "Recipe results for <branch>" against your branch, with
+   the updated CSV and an old → new table. Merge it, then merge your branch.
+
+   An item fails when its job failed, or when a metric its config lists came back missing or not
+   finite. A failed item's row stays exactly as it was. The PR lists failed items first and its title
+   counts them, and the run fails after opening the PR, so a failure is never silent. A failed item
+   is still missing or stale, so the next collection run measures it again.
+
+A unit test fails when a recipe has no CSV row, or when a row's numbers were measured on a different
+version of its config, so a recipe can't reach develop without its numbers.
+
+### Adding or retiring a metric
+
+The measured columns are listed once, in `METRICS` (accuracy) and `RESOURCES` (recipe cost) in
+`Docs/_ext/recipe_results.py`. The CSV, both tables and recipe collection all follow those lists.
+
+- **Add a metric:** add a line to `METRICS` with its CSV column, header, decimals, width, and the
+  metric's name as a config's `metrics` list names it. Then run
+  `python scripts/all/update_recipe_results.py --sync-columns` to add the empty column to the CSV.
+  Add the metric to the recipe configs that should report it. Their hashes change, so the next
+  collection run re-measures them. A recipe whose config doesn't list the metric shows "—" for it.
+- **Collect before showing:** give the line `shown=False`. The column is filled and stored but not
+  shown, like RAM.
+- **Retire a metric:** remove its line and run `--sync-columns` again, which drops its column.
+- **Update the page text:** `Docs/genai_guide/recipes.rst` lists what the tables report.
+
 ## Artifacts and Caching
 
 All artifacts are stored under `GenAILab/artifacts/` by default. Each directory can be overridden via CLI flags.
@@ -208,7 +251,7 @@ GenAILab/
 │   ├── transforms/             # Model adaptations (SHA, exportable attention, MoE)
 │   └── scoring/                # Autograded-prompt and Grace scoring
 ├── configs/                    # Regression test configs; recipes/ holds the configs
-│                               #   published in the LLM recipe docs (keep them in sync)
+│                               #   published in the LLM recipe docs (see below)
 ├── tests/unit/                 # Unit tests
 └── dashboard/                  # Result dashboards
 ```

@@ -42,7 +42,7 @@ inputs:
     description: 'Path to test config YAML file (caller resolves this before invoking the action)'
     required: true
   run-mode:
-    description: 'regression_nightly, regression_weekly, acceptance or ad_hoc; recorded as run_mode in run_metadata.json'
+    description: 'regression_nightly, regression_weekly, acceptance, ad_hoc or recipe_collection; recorded as run_mode in run_metadata.json'
     required: true
   models:
     description: "'all', or a comma-separated list of model names to run (regression run modes only)"
@@ -89,7 +89,7 @@ runs:
           exit 1
         fi
         case "$RUN_MODE" in
-          regression_nightly|regression_weekly|acceptance|ad_hoc) ;;
+          regression_nightly|regression_weekly|acceptance|ad_hoc|recipe_collection) ;;
           *) echo "Error: unknown run mode '$RUN_MODE'."; exit 1 ;;
         esac
         if [[ "$RUN_MODE" != regression_* && "$(printf '%s' "$MODELS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" != "all" ]]; then
@@ -242,11 +242,11 @@ runs:
         ):
             sys.exit(f"--clear-* cache flags are not allowed on protected branch {ref!r}")
         PY_EOF
-        if [[ "$RUN_MODE" == regression_* ]]; then
-          # Regression numbers are published (the regression board), so they
-          # must come from real runs: a recipe cache hit replays the cached
-          # run's timings. Only the recipe cache is turned off; the model cache
-          # stays on and shared.
+        if [[ "$RUN_MODE" == regression_* || "$RUN_MODE" == recipe_collection ]]; then
+          # These numbers are published (the regression board, the docs
+          # tables), so they must come from real runs: a recipe cache hit
+          # replays the cached run's timings. Only the recipe cache is turned
+          # off; the model cache stays on and shared.
           EXTRA_ARGS+=(--no-recipe-cache)
         fi
         hf auth login --token ${INPUT_HUGGINGFACE_TOKEN}
@@ -290,7 +290,7 @@ runs:
         cat "$OUT_FILE"
 
         SECONDARY_ARGS=()
-        if [[ "$RUN_MODE" == regression_* ]]; then
+        if [[ "$RUN_MODE" == regression_* || "$RUN_MODE" == recipe_collection ]]; then
           SECONDARY_ARGS+=(--no-recipe-cache)
         fi
 
@@ -348,6 +348,16 @@ runs:
       with:
         name: test-data-${{ inputs.variant }}${{ inputs.item-id != '' && format('-{0}', inputs.item-id) || '' }}-${{ github.run_id }}
         path: GenAILab/artifacts/results/
+        retention-days: 30
+
+    # The torch job's ONNX evaluation results; recipe collection reads the
+    # torch docs page's accuracy from them
+    - name: Upload secondary ONNX reports
+      if: always() && inputs.variant == 'torch' && hashFiles('GenAILab/artifacts/secondary_results/profiling_data.csv') != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-data-secondary${{ inputs.item-id != '' && format('-{0}', inputs.item-id) || '' }}-${{ github.run_id }}
+        path: GenAILab/artifacts/secondary_results/
         retention-days: 30
 
     - name: Zip exported artifacts

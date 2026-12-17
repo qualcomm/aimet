@@ -14,6 +14,10 @@ In a page::
     .. recipe-results:: data/llm_recipe_results.csv
        :page: onnx
 
+The measured columns (accuracy metrics, then recipe cost) are listed once, in
+METRICS and RESOURCES below; the CSV's columns, the tables' columns and the
+recipe collection job all follow those lists.
+
 The formatting functions don't need Sphinx, so GenAI Lab tests (and the
 recipe collection job) can import this module directly.
 """
@@ -24,6 +28,7 @@ import html
 import json
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
@@ -31,20 +36,65 @@ CONFIG_URL = "https://github.com/qualcomm/aimet/blob/develop/"
 MODEL_URL = "https://huggingface.co/"
 
 PAGES = ("onnx", "torch")
-NUMERIC_COLUMNS = ("ppl", "mmlu", "time_min", "cuda_gb", "ram_gb")
-COLUMNS = (
-    "page",
-    "model_id",
-    "display_name",
-    "config",
-    "config_hash",
-    *NUMERIC_COLUMNS,
-    "aimet_commit",
-    "branch",
-    "measured_at",
-    "gpu",
-    "run_url",
+
+
+class Column(NamedTuple):
+    """A measured column: its CSV column, table header and display."""
+
+    key: str
+    header: str
+    decimals: int
+    width: str
+    # Accuracy metrics: the metric's name in a config's metrics list, which is
+    # also its key in the scorecard's accuracy_results
+    metric: str = ""
+    # False: collected and stored in the CSV, but not shown in the tables yet
+    shown: bool = True
+
+
+# Accuracy metrics, in table order. To add one, add a line here, run
+# `python scripts/all/update_recipe_results.py --sync-columns` to add its empty
+# CSV column, and add the metric to the recipe configs: their changed hashes
+# make the next recipe collection re-measure them. A row whose config doesn't
+# list a metric shows "—" for it.
+METRICS = (
+    Column("ppl", "PPL", 2, "5%", metric="PPL"),
+    Column("mmlu", "MMLU", 2, "5%", metric="MMLU"),
 )
+# Recipe cost, from a recipe row's recipe steps (resources() in
+# scripts/all/update_recipe_results.py). FP32 rows have none.
+RESOURCES = (
+    Column("time_min", "Time (min)", 0, "7%"),
+    Column("cuda_gb", "CUDA (GB)", 0, "5%"),
+    Column("ram_gb", "RAM (GB)", 0, "5%", shown=False),
+)
+
+
+def numeric_columns():
+    """The measured CSV columns: metrics, then recipe cost."""
+    return tuple(c.key for c in (*METRICS, *RESOURCES))
+
+
+def csv_columns():
+    """The CSV's columns, in order."""
+    return (
+        "page",
+        "model_id",
+        "display_name",
+        "config",
+        "config_hash",
+        *numeric_columns(),
+        "aimet_commit",
+        "branch",
+        "measured_at",
+        "gpu",
+        "run_url",
+    )
+
+
+def shown_columns():
+    """The measured columns the tables show, in order."""
+    return [c for c in (*METRICS, *RESOURCES) if c.shown]
 
 
 def find_repo_root():
@@ -124,7 +174,7 @@ def _number(value, digits):
 
 def _is_shown(row):
     """Rows the collection job hasn't measured yet (no numbers at all) are hidden."""
-    return any(row.get(c) not in (None, "") for c in ("ppl", "mmlu", "time_min"))
+    return any(row.get(c.key) not in (None, "") for c in shown_columns())
 
 
 def render_row_cells(row, repo_root=None):
@@ -141,9 +191,8 @@ def render_row_cells(row, repo_root=None):
     else:
         lead = "<td>FP32</td><td>FP32</td><td>—</td>"
         link = "—"
-    numbers = (
-        f"<td>{_number(row['ppl'], 2)}</td><td>{_number(row['mmlu'], 2)}</td>"
-        f"<td>{_number(row['time_min'], 0)}</td><td>{_number(row['cuda_gb'], 0)}</td>"
+    numbers = "".join(
+        f"<td>{_number(row.get(c.key), c.decimals)}</td>" for c in shown_columns()
     )
     return f"{lead}\n          {numbers}<td>{link}</td>"
 
@@ -158,16 +207,19 @@ def render_table(rows, page, repo_root=None):
             groups[-1].append(row)
         else:
             groups.append([row])
+    measured = shown_columns()
+    widths = "".join(f'<col style="width:{c.width}">' for c in measured)
+    headers = "".join(f"<th>{html.escape(c.header)}</th>" for c in measured)
     out = [
         '<table class="perf-table">',
         "  <colgroup>",
         '    <col style="width:18%"><col style="width:8%"><col style="width:10%"><col style="width:36%">',
-        '    <col style="width:5%"><col style="width:5%"><col style="width:7%"><col style="width:5%"><col style="width:6%">',
+        f'    {widths}<col style="width:6%">',
         "  </colgroup>",
         "  <thead>",
         "    <tr>",
         "      <th>Model</th><th>Weights</th><th>Acts</th><th>Recipe</th>",
-        "      <th>PPL</th><th>MMLU</th><th>Time (min)</th><th>CUDA (GB)</th><th>Config</th>",
+        f"      {headers}<th>Config</th>",
         "    </tr>",
         "  </thead>",
     ]

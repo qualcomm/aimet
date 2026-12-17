@@ -181,7 +181,7 @@ def dispatch_online(args, run_args=()):
         "--field",
         "run_mode=ad_hoc",
         "--field",
-        f"ad_hoc_variants={args.framework}",
+        f"variants={args.framework}",
         "--field",
         f"ad_hoc_config_b64={config_b64}",
     ]

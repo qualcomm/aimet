@@ -41,20 +41,23 @@ def _row_id(row):
 def test_columns():
     with open(CSV_PATH, newline="") as f:
         header = f.readline().strip().split(",")
-    assert tuple(header) == rr.COLUMNS
+    assert tuple(header) == rr.csv_columns(), (
+        "The CSV's columns don't match METRICS and RESOURCES in Docs/_ext/recipe_results.py. "
+        "Run `python scripts/all/update_recipe_results.py --sync-columns`."
+    )
 
 
 @pytest.mark.parametrize("row", ROWS, ids=_row_id)
 def test_row_is_well_formed(row):
     assert row["page"] in rr.PAGES
     assert row["model_id"] and row["display_name"]
-    for column in rr.NUMERIC_COLUMNS:
+    for column in rr.numeric_columns():
         value = row[column]
         if value != "":
             assert math.isfinite(float(value)), f"{column}={value!r} is not a number"
     if not row["config"]:
         assert row["config_hash"] == ""
-        assert row["time_min"] == row["cuda_gb"] == row["ram_gb"] == "", (
+        assert all(row[c.key] == "" for c in rr.RESOURCES), (
             "FP32 rows report accuracy only"
         )
 
@@ -109,6 +112,8 @@ def test_every_page_renders(page):
     table = rr.render_table(ROWS, page)
     shown = [row for row in ROWS if row["page"] == page and rr._is_shown(row)]
     assert table.count("<tr>") == len(shown) + 1  # plus the header row
+    for column in (*rr.METRICS, *rr.RESOURCES):
+        assert (f"<th>{column.header}</th>" in table) == column.shown
     for row in shown:
         if row["config"]:
             assert rr.CONFIG_URL + row["config"] in table

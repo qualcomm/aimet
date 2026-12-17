@@ -8,6 +8,10 @@
 #   suite. The schedules and the release workflow run these.
 # - acceptance: the acceptance suite. Pushes to develop and PRs run this.
 # - ad_hoc: a user-provided config file.
+# - recipe_collection: measures the recipes in GenAILab/configs/recipes/ that
+#   the docs tables (Docs/genai_guide/data/llm_recipe_results.csv) are missing or
+#   have stale numbers for, one GPU job each, and opens a PR against the
+#   calling branch with the updated CSV.
 #
 # Torch and ONNX tests run independently — neither waits for the other's
 # runner or build to finish. This avoids idle GPU time when the cluster is
@@ -46,17 +50,18 @@ on:
           - regression_weekly
           - acceptance
           - ad_hoc
+          - recipe_collection
         default: 'regression_nightly'
       models:
-        description: "Regression only: 'all', or a comma-separated list of model names (the last part of model_id, any case), e.g. 'llama-3.2-1b-instruct, qwen3-1.7b'"
+        description: "Regression and recipe_collection: 'all', or a comma-separated list of model names (the last part of model_id, any case), e.g. 'llama-3.2-1b-instruct, qwen3-1.7b'"
         required: false
         type: string
         default: 'all'
       ad_hoc_config_b64:
         description: 'Base64-encoded config (ad-hoc only). Generate via: cat config.yaml | base64 -w 0'
         required: false
-      ad_hoc_variants:
-        description: 'Variants to test (ad-hoc only)'
+      variants:
+        description: 'Frameworks to run (ad_hoc and recipe_collection only)'
         required: false
         type: choice
         options:
@@ -64,14 +69,34 @@ on:
           - torch
           - onnx
         default: 'both'
+      collect:
+        description: "recipe_collection only: 'missing' measures rows the docs CSV lacks or has stale numbers for; 'all' re-measures every selected row"
+        required: false
+        type: choice
+        options:
+          - missing
+          - all
+        default: 'missing'
+      max_parallel:
+        description: 'recipe_collection only: GPU jobs at once (1-20)'
+        required: false
+        type: string
+        default: '10'
       run_args:
         description: 'Space-separated runner flags, e.g. --clear-recipe-cache. Only the flags in GenAILab/bench/runner.py ONLINE_RUN_FLAGS are accepted.'
         required: false
         type: string
         default: ''
 
+# One recipe_collection run per branch at a time: a second one waits, so two
+# runs never open competing results PRs.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('genai-pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: >-
+    ${{
+      github.event_name == 'pull_request' && format('genai-pr-{0}', github.event.pull_request.number) ||
+      github.event.inputs.run_mode == 'recipe_collection' && format('genai-collect-{0}', github.ref_name) ||
+      github.run_id
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 ################################################################################
@@ -123,8 +148,8 @@ jobs:
     if: |
       github.repository_owner != 'qualcomm' &&
       (github.event_name != 'workflow_dispatch' ||
-      github.event.inputs.run_mode != 'ad_hoc' ||
-      github.event.inputs.ad_hoc_variants != 'onnx')
+      (github.event.inputs.run_mode != 'ad_hoc' && github.event.inputs.run_mode != 'recipe_collection') ||
+      github.event.inputs.variants != 'onnx')
     uses: ./.github/workflows/build-wheels.yml
     with:
       variants: >
@@ -150,9 +175,10 @@ jobs:
       github.repository_owner != 'qualcomm' &&
       needs.build-aimet-torch-gpu.result == 'success' &&
       needs.build-aimet-onnx-gpu.result == 'success' &&
+      github.event.inputs.run_mode != 'recipe_collection' &&
       (github.event_name != 'workflow_dispatch' ||
       github.event.inputs.run_mode != 'ad_hoc' ||
-      github.event.inputs.ad_hoc_variants != 'onnx')
+      github.event.inputs.variants != 'onnx')
     runs-on: mlops-gpu-xlarge
     timeout-minutes: 10080     # 7 days
     steps:
@@ -185,9 +211,10 @@ jobs:
       !cancelled() &&
       github.repository_owner != 'qualcomm' &&
       needs.build-aimet-onnx-gpu.result == 'success' &&
+      github.event.inputs.run_mode != 'recipe_collection' &&
       (github.event_name != 'workflow_dispatch' ||
       github.event.inputs.run_mode != 'ad_hoc' ||
-      github.event.inputs.ad_hoc_variants != 'torch')
+      github.event.inputs.variants != 'torch')
     runs-on: mlops-gpu-xlarge
     timeout-minutes: 10080     # 7 days
     steps:
@@ -212,3 +239,148 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
           aws-bucket-name: ${{ vars.AWS_BUCKET_NAME }}
+
+  # ===========================================================================
+  # Recipe collection: plan, one GPU job per item, then one results PR
+  # ===========================================================================
+  plan-collection:
+    name: Plan recipe collection
+    if: github.repository_owner != 'qualcomm' && github.event.inputs.run_mode == 'recipe_collection'
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      max_parallel: ${{ steps.plan.outputs.max_parallel }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.VER_PYTHON }}
+      - name: Plan
+        id: plan
+        env:
+          # Through env: free text from the dispatch form
+          COLLECT: ${{ github.event.inputs.collect }}
+          VARIANTS: ${{ github.event.inputs.variants }}
+          MAX_PARALLEL: ${{ github.event.inputs.max_parallel }}
+        run: |
+          # The mlops-gpu-xlarge runner class has at most 20 runners
+          if [[ ! "$MAX_PARALLEL" =~ ^[0-9]+$ ]] || (( 10#$MAX_PARALLEL < 1 || 10#$MAX_PARALLEL > 20 )); then
+            echo "Error: max_parallel must be a whole number from 1 to 20, not '$MAX_PARALLEL'."
+            exit 1
+          fi
+          echo "max_parallel=$(( 10#$MAX_PARALLEL ))" >> "$GITHUB_OUTPUT"
+          python -m pip install --quiet pyyaml
+          python scripts/all/plan_recipe_collection.py --out-dir collection_plan \
+            --models "$MODELS" --collect "$COLLECT" --variants "$VARIANTS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collection-plan-${{ github.run_id }}
+          path: collection_plan/
+
+  collect:
+    name: Collect ${{ matrix.id }}
+    needs: [plan-collection, build-aimet-torch-gpu, build-aimet-onnx-gpu]
+    if: |
+      !cancelled() &&
+      needs.plan-collection.result == 'success' && needs.plan-collection.outputs.count != '0' &&
+      needs.build-aimet-onnx-gpu.result == 'success' &&
+      (needs.build-aimet-torch-gpu.result == 'success' || github.event.inputs.variants == 'onnx')
+    runs-on: mlops-gpu-xlarge
+    timeout-minutes: 10080     # 7 days
+    strategy:
+      fail-fast: false
+      # Fallbacks keep the expressions valid when the plan job didn't run
+      max-parallel: ${{ fromJSON(needs.plan-collection.outputs.max_parallel || '1') }}
+      matrix: ${{ fromJSON(needs.plan-collection.outputs.matrix || '{"include":[{"id":"none","variant":"onnx"}]}') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: collection-plan-${{ github.run_id }}
+          path: GenAILab/collection_plan
+      - uses: ./.github/actions/genai-test
+        with:
+          variant: ${{ matrix.variant }}
+          config: GenAILab/collection_plan/${{ matrix.id }}.yaml
+          run-mode: recipe_collection
+          item-id: ${{ matrix.id }}
+          wheel-artifacts: ${{ matrix.variant == 'torch' && 'torch-gpu-linux-x86-wheel, onnx-gpu-linux-x86-wheel' || 'onnx-gpu-linux-x86-wheel' }}
+          python-version: ${{ env.VER_PYTHON }}
+          huggingface-token: ${{ secrets.HUGGINGFACE_TOKEN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+          aws-bucket-name: ${{ vars.AWS_BUCKET_NAME }}
+
+  publish-results:
+    name: Publish recipe results
+    needs: [plan-collection, collect]
+    # Runs when some jobs failed, too: their rows stay unchanged and are listed
+    if: |
+      !cancelled() && needs.plan-collection.result == 'success' && needs.plan-collection.outputs.count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # The calling branch as it is now, not the commit the run measured, so a
+      # branch that moved during the run still gets a CSV-only PR
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.VER_PYTHON }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: collection-plan-${{ github.run_id }}
+          path: collection_plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-data-*-${{ github.run_id }}
+          path: collection_results
+      - name: Update the docs CSV
+        id: update
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          python -m pip install --quiet pyyaml
+          python scripts/all/update_recipe_results.py \
+            --plan collection_plan/plan.json --artifacts collection_results \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --commit "${GITHUB_SHA}" --branch "$BRANCH" --head "$(git rev-parse HEAD)" \
+            --summary collection_summary.md
+          cat collection_summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Open the results PR
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+          FAILED: ${{ steps.update.outputs.failed }}
+        run: |
+          RESULTS_BRANCH="bot/recipe-results/${GITHUB_RUN_ID}"
+          TITLE="Recipe results for $BRANCH (run ${GITHUB_RUN_ID})"
+          if [ "${FAILED:-0}" != "0" ]; then
+            TITLE="Recipe results for $BRANCH (run ${GITHUB_RUN_ID}, ${FAILED} failed)"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$RESULTS_BRANCH"
+          git add Docs/genai_guide/data/llm_recipe_results.csv
+          git commit -s -m "Update the LLM recipe results (run ${GITHUB_RUN_ID})"
+          git push -u origin "$RESULTS_BRANCH"
+          gh pr create --base "$BRANCH" --head "$RESULTS_BRANCH" \
+            --title "$TITLE" \
+            --body-file collection_summary.md
+      # A failed item keeps its row, and the PR above still opens for the rest;
+      # failing the run makes the failure show up in the Actions list too
+      - name: Fail if any item failed
+        if: ${{ !cancelled() && steps.update.outcome == 'success' && steps.update.outputs.failed != '0' }}
+        env:
+          FAILED: ${{ steps.update.outputs.failed }}
+        run: |
+          echo "::error title=Recipe collection::${FAILED} item(s) failed and kept their rows; see the run summary."
+          exit 1
+
