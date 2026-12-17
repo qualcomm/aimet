@@ -6786,3 +6786,29 @@ def single_iteration_scan_and_flat_models():
         )
     )
     return scan, flat
+
+
+def sigmoid_add_concat_model():
+    """
+    inp -> Sigmoid -+------> Concat -> out
+                    +-> Add -^
+    """
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Sigmoid", ["inp"], ["sigmoid_out"], name="sigmoid"),
+            onnx.helper.make_node(
+                "Add", ["sigmoid_out", "sigmoid_out"], ["add_out"], name="add"
+            ),
+            onnx.helper.make_node(
+                "Concat", ["sigmoid_out", "add_out"], ["out"], name="concat", axis=1
+            ),
+        ],
+        "sigmoid_add_concat",
+        [onnx.helper.make_tensor_value_info("inp", onnx.TensorProto.FLOAT, [1, 4])],
+        [onnx.helper.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [1, 8])],
+    )
+    model = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 13)]
+    )
+    model.ir_version = 10
+    return model

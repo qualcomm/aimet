@@ -122,6 +122,7 @@ from .models.models_for_tests import (
     _convert_to_onnx,
     make_model,
     unfusable_matmul_add,
+    sigmoid_add_concat_model,
 )
 from .utils import tmp_dir, patch_fuse_supergroups
 from .models.onnx_qdq_models import (
@@ -7185,6 +7186,83 @@ class TestEncodingPropagation:
                     expected_weight_scale = bias_value / (2**31 * input_scale)
                 assert np.allclose(weight_scale, expected_weight_scale)
 
+    def test_concat_requantize_pairs(self):
+        """
+        Given:
+            -> Sigmoid -+------> Concat ->
+                        +-> x2 --^
+        When: Exporting with to_onnx_qdq()
+        Then: Sigmoid output should be requantized with Concat output encoding.
+              Output of x2 shouldn't be requantized, since its encoding already
+              matches Concat output encoding.
+
+            -> Sigmoid -> QDQ_sigmoid -+-------> QDQ_out' -> Concat -> QDQ_out ->
+                                       +-> x2 -> QDQ_x2 -----^
+        """
+        model = sigmoid_add_concat_model()
+        dummy_input = make_dummy_input(model)
+
+        sim = QuantizationSimModel(model, dummy_input=dummy_input)
+        sim.compute_encodings([dummy_input])
+
+        enc_branch1 = sim.qc_quantize_op_dict["sigmoid_out"].get_encodings()[0]
+        enc_branch2 = sim.qc_quantize_op_dict["add_out"].get_encodings()[0]
+        enc_concat_out = sim.qc_quantize_op_dict["out"].get_encodings()[0]
+        assert (enc_branch1.delta, enc_branch1.offset) != (
+            enc_concat_out.delta,
+            enc_concat_out.offset,
+        )
+        assert (enc_branch2.delta, enc_branch2.offset) == (
+            enc_concat_out.delta,
+            enc_concat_out.offset,
+        )
+
+        qdq_model = sim.to_onnx_qdq()
+
+        concat_node = next(
+            node for node in qdq_model.graph.node if node.op_type == "Concat"
+        )
+        concat_in0_producer, concat_in1_producer = (
+            next(node for node in qdq_model.graph.node if inp in node.output)
+            for inp in concat_node.input
+        )
+        concat_output_q = next(
+            node for node in qdq_model.graph.node if concat_node.output[0] in node.input
+        )
+        name_to_init = {init.name: init for init in qdq_model.graph.initializer}
+
+        def scale_value(node):
+            return onnx.numpy_helper.to_array(name_to_init[node.input[1]])
+
+        """
+        Then: sigmoid's path into Concat goes through an *extra* requantize Q/DQ pair
+        (sharing concat_out's scale) on top of its own Q/DQ pair
+        """
+        assert concat_in0_producer.op_type == "DequantizeLinear"
+        requantize_q = next(
+            node
+            for node in qdq_model.graph.node
+            if concat_in0_producer.input[0] in node.output
+        )
+        assert requantize_q.op_type == "QuantizeLinear"
+        assert np.array_equal(scale_value(requantize_q), scale_value(concat_output_q))
+        own_dq = next(
+            node
+            for node in qdq_model.graph.node
+            if requantize_q.input[0] in node.output
+        )
+        assert own_dq.op_type == "DequantizeLinear"
+        assert not np.array_equal(scale_value(own_dq), scale_value(requantize_q))
+
+        """
+        Then: branch2's path into Concat is just its own single Q/DQ pair -- no
+        extra requantize pair, since its encoding already matches concat_out's
+        """
+        assert concat_in1_producer.op_type == "DequantizeLinear"
+        assert np.array_equal(
+            scale_value(concat_in1_producer), scale_value(concat_output_q)
+        )
+
 
 @torch.no_grad()
 @pytest.mark.parametrize(
@@ -8324,6 +8402,84 @@ def test_encodings_to_onnx_qdq(
     (out_expected,) = _run_model(expected, {"input": input})
     (out_actual,) = _run_model(qdq_model, {"input": input})
     assert np.array_equal(out_expected, out_actual)
+
+
+def test_encodings_to_onnx_qdq_concat_requantize_pairs(tmp_dir):
+    """
+    Given:
+        -> Sigmoid -+------> Concat ->
+                    +-> Add --^
+        where Sigmoid's own encoding differs from Concat output's encoding, but
+        Add's already matches it.
+    When: The exported encodings are converted to QDQ with encodings_to_onnx_qdq(),
+          with no sim involved
+    Then: Sigmoid's path into Concat gets an extra back-to-back requantize Q/DQ pair
+          sharing Concat output's scale, while Add's path -- whose encoding already
+          matches -- gets none.
+    """
+    model = sigmoid_add_concat_model()
+    dummy_input = make_dummy_input(model)
+
+    sim = QuantizationSimModel(model, dummy_input=dummy_input)
+    sim.compute_encodings([dummy_input])
+
+    enc_branch1 = sim.qc_quantize_op_dict["sigmoid_out"].get_encodings()[0]
+    enc_branch2 = sim.qc_quantize_op_dict["add_out"].get_encodings()[0]
+    enc_concat_out = sim.qc_quantize_op_dict["out"].get_encodings()[0]
+    assert (enc_branch1.delta, enc_branch1.offset) != (
+        enc_concat_out.delta,
+        enc_concat_out.offset,
+    )
+    assert (enc_branch2.delta, enc_branch2.offset) == (
+        enc_concat_out.delta,
+        enc_concat_out.offset,
+    )
+
+    encodings = _export_encodings(sim, tmp_dir, "2.0.0")
+    qdq_model = encodings_to_onnx_qdq(model, encodings)
+    onnx.checker.check_model(qdq_model)
+
+    concat_node = next(
+        node for node in qdq_model.graph.node if node.op_type == "Concat"
+    )
+    concat_in0_producer, concat_in1_producer = (
+        next(node for node in qdq_model.graph.node if inp in node.output)
+        for inp in concat_node.input
+    )
+    concat_output_q = next(
+        node for node in qdq_model.graph.node if concat_node.output[0] in node.input
+    )
+    name_to_init = {init.name: init for init in qdq_model.graph.initializer}
+
+    def scale_value(node):
+        return onnx.numpy_helper.to_array(name_to_init[node.input[1]])
+
+    """
+    Then: sigmoid's path into Concat goes through an *extra* requantize Q/DQ pair
+    (sharing concat_out's scale) on top of its own Q/DQ pair
+    """
+    assert concat_in0_producer.op_type == "DequantizeLinear"
+    requantize_q = next(
+        node
+        for node in qdq_model.graph.node
+        if concat_in0_producer.input[0] in node.output
+    )
+    assert requantize_q.op_type == "QuantizeLinear"
+    assert np.array_equal(scale_value(requantize_q), scale_value(concat_output_q))
+    own_dq = next(
+        node for node in qdq_model.graph.node if requantize_q.input[0] in node.output
+    )
+    assert own_dq.op_type == "DequantizeLinear"
+    assert not np.array_equal(scale_value(own_dq), scale_value(requantize_q))
+
+    """
+    Then: Add's path into Concat is just its own single Q/DQ pair -- no extra
+    requantize pair, since its encoding already matches concat_out's
+    """
+    assert concat_in1_producer.op_type == "DequantizeLinear"
+    assert np.array_equal(
+        scale_value(concat_in1_producer), scale_value(concat_output_q)
+    )
 
 
 @pytest.mark.parametrize("dtype", ["int4", "uint4", "int8", "uint8", "int16", "uint16"])

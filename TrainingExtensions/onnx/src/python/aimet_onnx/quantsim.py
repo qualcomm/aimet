@@ -68,7 +68,10 @@ from aimet_onnx.common.onnx._utils import (
     to_array,
     to_array_ir,
 )
-from aimet_onnx.graph_passes.cleanup import remove_duplicate_qdq_pairs
+from aimet_onnx.graph_passes.cleanup import (
+    remove_duplicate_qdq_pairs,
+    InsertRequantizePairsPass,
+)
 from aimet_onnx.common.quantsim import (
     extract_global_quantizer_args,
     VALID_ENCODING_VERSIONS,
@@ -3722,6 +3725,10 @@ class QuantizationSimModel:
                 prequantize_constants=prequantize_constants,
             )
 
+        # Insert explicit requantize Q/DQ pairs on Concat inputs whose encoding
+        # differs from Concat's output encoding
+        InsertRequantizePairsPass().call(model)
+
         # Add metadata property to indicate the model is exported by AIMET and its version
         model.metadata_props["producer"] = f"aimet-onnx {aimet_onnx.__version__}"
 
@@ -5646,6 +5653,10 @@ def _encodings_to_onnx_qdq(
             DeprecationWarning,
             stacklevel=3,
         )
+
+    # Insert explicit requantize Q/DQ pairs on Concat inputs whose encoding
+    # differs from Concat's output encoding
+    InsertRequantizePairsPass().call(model)
 
     # onnx requires metadata_props keys to be unique, so overwrite rather than append when
     # converting a model that already carries a producer.
