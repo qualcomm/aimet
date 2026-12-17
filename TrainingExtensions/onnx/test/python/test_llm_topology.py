@@ -67,9 +67,11 @@ from aimet_onnx.llm_topology.topology import (
 from aimet_onnx.llm_topology.topology_types import (
     AttentionBlockTopology,
     BlockKind,
+    LlmTopology,
     MambaBlockTopology,
 )
 
+from .models import models_for_tests
 from .models.test_models import RMSNorm
 from .models.style_decoders import (
     _NORM_KW,
@@ -901,6 +903,39 @@ class TestAnalyzeLlmTopology:
             # The role split survives resolution as a partition of the coarse group.
             assert name_block.v_proj == [n.name for n in ir_block.v_proj]
 
+    def test_resolves_nodes_inside_subgraphs(self):
+        """
+        Given: Two MoE experts, each in an If branch
+        When: A topology naming an expert's linear is resolved
+        Then: It resolves to that in-branch node, since SpinQuant must rotate the
+              experts of a predicated MoE
+        """
+        model = models_for_tests.predicated_experts_model()
+
+        resolved = resolve_topology(
+            LlmTopology(lm_head=["t1_mm"]), onnx_ir.from_proto(model)
+        )
+
+        assert [(n.name, n.graph.name) for n in resolved.lm_head] == [
+            ("t1_mm", "then_1")
+        ]
+
+    def test_rejects_ambiguous_node_name(self):
+        """
+        Given: Two If branches that each hold a node named 't0_mm', which sibling
+               subgraphs may do
+        When: A topology naming 't0_mm' is resolved
+        Then: Resolution fails, rather than rotating whichever node it found first
+        """
+        model = models_for_tests.predicated_experts_model()
+        then_1 = next(
+            a.g for a in model.graph.node[1].attribute if a.name == "then_branch"
+        )
+        then_1.node[0].name = "t0_mm"
+
+        with pytest.raises(ValueError, match="more than one node"):
+            resolve_topology(LlmTopology(lm_head=["t0_mm"]), onnx_ir.from_proto(model))
+
 
 # ===========================================================================
 # Analysis IR: the graph the analyzers actually run on.
@@ -993,3 +1028,37 @@ class TestAnalysisIr:
         for fused_block, plain_block in zip(prefused.blocks, decomposed.blocks):
             assert fused_block.qkv.linears == plain_block.qkv.linears
             assert fused_block.residual_input == plain_block.residual_input
+
+    @pytest.mark.parametrize(
+        "lhs_shape, rhs_shape, scaled",
+        [
+            # A predicated MoE's routing weight on an expert's output, either order
+            ([8, 32], [8, 1], "lhs"),
+            ([8, 1], [8, 32], "rhs"),
+            (["T", 32], ["T", 1], "lhs"),
+            # Elementwise, e.g. gate * up: varies along the hidden axis
+            ([8, 32], [8, 32], None),
+            ([8, 1], [8, 1], None),
+            # Unknown sizes are not assumed to be a scale
+            ([8, 32], None, None),
+            ([8, "H"], [8, 1], None),
+        ],
+    )
+    def test_row_scaled_operand(self, lhs_shape, rhs_shape, scaled):
+        """
+        Given: A Mul of two operands of the given shapes
+        When: Asked which operand it scales row by row
+        Then: Only a Mul whose other operand is one number per row qualifies, since
+              only that commutes with a norm gamma or a rotation of the hidden axis
+        """
+        lhs, rhs = (
+            onnx_ir.Value(
+                name=name, shape=None if shape is None else onnx_ir.Shape(shape)
+            )
+            for name, shape in (("lhs", lhs_shape), ("rhs", rhs_shape))
+        )
+        node = onnx_ir.Node("", "Mul", inputs=[lhs, rhs])
+
+        result = ir_analysis.row_scaled_operand(node)
+
+        assert (result.name if result is not None else None) == scaled

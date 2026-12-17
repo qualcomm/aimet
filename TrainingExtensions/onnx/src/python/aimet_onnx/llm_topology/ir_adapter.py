@@ -387,20 +387,28 @@ def resolve_active_norms(
     ]
 
 
-def _node_by_name(ir_model: onnx_ir.Model) -> Dict[str, onnx_ir.Node]:
-    """Return ``{node name: node}``, skipping unnamed nodes.
+def _node_by_name(ir_model: onnx_ir.Model) -> Dict[str, Optional[onnx_ir.Node]]:
+    """Return ``{node name: node}`` over every graph, skipping unnamed nodes.
 
     Unlike :func:`~.ir_analysis.node_by_name` this tolerates unnamed nodes rather
     than rejecting them: a faithful (unfused) graph can carry unnamed ``Constant``
     nodes an exporter emitted, and none of them can be a topology target anyway
     — a name is what a topology reports.
+
+    Subgraphs are included because a predicated MoE's experts live in ``If``
+    branches. Sibling subgraphs may reuse a node name, so a name held by more than
+    one node maps to None, and resolving it fails instead of picking one.
     """
-    return {node.name: node for node in ir_model.graph if node.name}
+    nodes: Dict[str, Optional[onnx_ir.Node]] = {}
+    for node in ir_model.graph.all_nodes():
+        if node.name:
+            nodes[node.name] = None if node.name in nodes else node
+    return nodes
 
 
 def _resolve_group(
     group: LinearGroup,
-    nodes: Dict[str, onnx_ir.Node],
+    nodes: Dict[str, Optional[onnx_ir.Node]],
 ) -> IrLinearGroup:
     """Resolve a name-based read group, preserving its role split."""
     return IrLinearGroup(
@@ -413,12 +421,17 @@ def _resolve_group(
 
 def _resolve_nodes(
     node_names: List[str],
-    nodes: Dict[str, onnx_ir.Node],
+    nodes: Dict[str, Optional[onnx_ir.Node]],
 ) -> List[onnx_ir.Node]:
     """Resolve every node name to its ``onnx_ir.Node``."""
     resolved = []
     for name in node_names:
         node = nodes.get(name)
+        if node is None and name in nodes:
+            raise ValueError(
+                f"Cannot resolve node '{name}' against the supplied IR model: more "
+                "than one node has that name."
+            )
         if node is None:
             raise ValueError(
                 f"Cannot resolve node '{name}' against the supplied IR model. "

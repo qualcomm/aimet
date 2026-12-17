@@ -45,7 +45,7 @@ from typing import Dict, Iterable, List, Optional, Pattern, Set, Tuple
 import onnx_ir
 
 from aimet_onnx.common.utils import AimetLogger
-from aimet_onnx.ir_utils import static_tensor
+from aimet_onnx.ir_utils import _subgraphs, static_tensor
 from aimet_onnx.utils import ModelProto
 
 from aimet_onnx.llm_topology import ir_analysis
@@ -192,6 +192,10 @@ def get_llm_topology(
       ``gate_proj`` / ``up_proj`` (or ``FUSED_GATE_UP``).
     * ``down_proj``       — weighted linear(s) that write the block residual
       output (the block-end tensor).
+
+      In a predicated MoE (one ``If`` per expert), ``gate_up`` holds the router
+      and every expert's gate/up projections, and ``down_proj`` every expert's
+      down projection.
     * ``qk_matmul`` / ``attn_v_matmul`` — the two dynamic (non-weighted)
       attention MatMuls between the ``qkv`` group and ``o_proj`` (see
       :func:`_find_attention_matmuls`).
@@ -1163,7 +1167,8 @@ def _find_nearest_upstream_linears(
 
     Walks backward from the node producing target_tensor and collects the first
     weighted linear (MatMul/Gemm/Conv with a static weight) on each path,
-    stopping there; any other op type is crossed transparently.
+    stopping there; any other op type is crossed transparently, following only
+    the inputs that carry its data (see :func:`_data_predecessors`).
 
     NOTE: The walk is fenced at boundary_tensor's producer: that node and anything
     earlier are skipped, so the walk does not cross into the previous block.
@@ -1195,8 +1200,33 @@ def _find_nearest_upstream_linears(
         if ir_analysis.is_weighted_linear(node):
             linears.append(node)
             continue  # this linear shadows everything upstream of it
-        queue.extend(node.predecessors())
+        queue.extend(_data_predecessors(node))
     return ir_analysis.sorted_by_topology(linears, topo_index)
+
+
+def _data_predecessors(node: onnx_ir.Node) -> List[onnx_ir.Node]:
+    """Return the producers of the data ``node`` passes on to its outputs.
+
+    The producers of all its inputs, except:
+
+    * ``If``: the producers of its branches' outputs, rather than of its
+      condition. A predicated MoE runs each expert in an ``If`` branch, predicated
+      on whether the router chose it, and that predicate leads back to the router.
+    * A row-scaling ``Mul`` (see :func:`~.ir_analysis.row_scaled_operand`): the
+      producer of the operand being scaled. The scale, e.g. an MoE routing weight,
+      is one number per row and carries nothing written to the hidden axis.
+    """
+    if node.op_type == "If":
+        producers = (
+            output.producer()
+            for branch in _subgraphs(node)
+            for output in branch.outputs
+        )
+        return [producer for producer in producers if producer is not None]
+    scaled = ir_analysis.row_scaled_operand(node)
+    if scaled is not None:
+        return [scaled.producer()] if scaled.producer() is not None else []
+    return list(node.predecessors())
 
 
 def _infer_hidden_size(ir_model: onnx_ir.Model, role_map: LlmTopology) -> int:

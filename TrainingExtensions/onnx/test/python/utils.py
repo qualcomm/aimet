@@ -217,6 +217,33 @@ def sample_prefill_inputs(cfg, seq_len=8):
     return input_ids, position_ids, attention_mask
 
 
+def export_predicated_moe(selection="routed"):
+    """Export a tiny Qwen3-MoE whose experts are GenAI Lab's predicated experts.
+
+    Each expert becomes one ``If``, run only when the router picks it; the branch
+    masks the expert's input and weights its output by the routing weight. Needs
+    the ``add_genai_tests_path`` fixture.
+
+    :param selection: ``"routed"``, as GenAI Lab exports it, or ``"all"`` to run
+        every expert on every token.
+    :return: ``(onnx_model, config, inputs)``, ``inputs`` as for :class:`PrefillWrapper`.
+    """
+    from transformers import AutoModelForCausalLM
+    from GenAILab.qai_hub_lm.transforms.exportable_moe import replace_fused_experts
+
+    cfg = make_tiny_decoder_config("Qwen3MoeConfig")
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(cfg).eval()
+    with torch.no_grad():
+        # Distinct gammas, so absorbing each norm into its readers is observable
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight"):
+                param.copy_(torch.rand_like(param) * 0.5 + 0.75)
+    replace_fused_experts(model, execution="predicated", selection=selection)
+    inputs = sample_prefill_inputs(cfg)
+    return export_onnx(PrefillWrapper(model).eval(), inputs, "dynamo"), cfg, inputs
+
+
 def export_onnx(model, inputs, backend, input_names=None):
     """Export the wrapped model to ONNX via the torchscript or dynamo backend."""
     if input_names is None:

@@ -4,7 +4,8 @@
 """Affine RMSNorm detection for decoder block topology.
 
 An *active norm* is an affine RMSNorm whose scaled output has at least one
-downstream weight MatMul/Gemm/Conv reachable through grid-preserving ops.
+downstream weight MatMul/Gemm/Conv reachable through grid-preserving ops and
+row-scaling Muls.
 Internal norms (e.g. Qwen3 q_norm/k_norm) whose outputs feed into attention ops
 before reaching any linear weight are excluded automatically.
 
@@ -234,8 +235,10 @@ def _find_downstream_linears(
 
     MatMul/Gemm/Conv nodes can be direct consumers, or reached through a chain of
     reshape/reformat ops (Unsqueeze, Transpose, Cast, Reshape, ...) that adjust
-    the activation layout into Conv-compatible format. The walk stops at the first
-    linear on each path and does not cross an unweighted MatMul.
+    the activation layout into Conv-compatible format, and through row-scaling
+    Muls (see :func:`~.ir_analysis.row_scaled_operand`), such as the routing mask
+    a predicated MoE applies inside each expert's ``If`` branch. The walk stops at
+    the first linear on each path and does not cross an unweighted MatMul.
 
     :param norm_node: The fused ``RMSNormalization`` node (walk start).
     :param topo_index: Node → topological index map, used to order the result.
@@ -252,7 +255,10 @@ def _find_downstream_linears(
         visited.add(consumer)
         if ir_analysis.is_weighted_linear(consumer):
             linears.append(consumer)
-        elif consumer.op_type in ir_analysis.GRID_PRESERVING_TYPES:
+        elif (
+            consumer.op_type in ir_analysis.GRID_PRESERVING_TYPES
+            or ir_analysis.row_scaled_operand(consumer) is not None
+        ):
             queue.extend(consumer.successors())
     return [
         ir_analysis.node_name(node)

@@ -50,7 +50,12 @@ from .models.style_decoders import (
     LayerNormViTEncoder,
     STRUCTURAL_MODEL_TYPE,
 )
-from .utils import add_genai_tests_path, force_random_weight_init, offline_hf_configs
+from .utils import (
+    add_genai_tests_path,
+    export_predicated_moe,
+    force_random_weight_init,
+    offline_hf_configs,
+)
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.common.hadamard import get_hadamard_matrix
 from aimet_onnx.ir_utils import static_tensor
@@ -1762,6 +1767,31 @@ class TestApplySpinquant:
         apply_spinquant(model, enable_r1=True)
 
         assert np.allclose(_run_model(model, token_ids), y_before, atol=1e-5)
+
+    @pytest.mark.skip_on_windows_arm64("transformers is not available on Windows ARM64")
+    def test_r1_preserves_output_predicated_moe(self, add_genai_tests_path):
+        """
+        Given: A Qwen3-MoE exported as GenAI Lab exports it, one If per expert,
+               with every expert's branch forced to run
+        When: Apply R1 with the model's topology
+        Then: The output is unchanged, so every expert absorbed the rotation on its
+              input and on its output
+        """
+        model, cfg, inputs = export_predicated_moe(selection="all")
+        feeds = dict(
+            zip(
+                ("input_ids", "position_ids", "attention_mask"),
+                (t.numpy() for t in inputs),
+            )
+        )
+        y_before = _build_session(model).run(None, feeds)[0]
+
+        apply_spinquant(
+            model, enable_r1=True, topology=analyze_llm_topology(model, cfg.model_type)
+        )
+
+        y_after = _build_session(model).run(None, feeds)[0]
+        assert np.allclose(y_after, y_before, atol=1e-5)
 
     def test_embedding_weight_rotated(self):
         """External embedding.pth weight (raw tensor) must be rotated by R_L after apply_spinquant."""

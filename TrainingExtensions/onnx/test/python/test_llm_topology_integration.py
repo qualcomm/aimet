@@ -14,6 +14,7 @@ import re
 import shutil
 import pytest
 import onnx
+import onnx_ir
 import torch
 
 from .conftest import skip_module_on_windows_arm64
@@ -39,6 +40,7 @@ from aimet_onnx.llm_topology.topology import get_llm_topology
 from .utils import (
     add_genai_tests_path,
     export_onnx,
+    export_predicated_moe,
     force_random_weight_init,
     make_tiny_decoder_config,
     offline_hf_configs,
@@ -734,3 +736,53 @@ class TestDecoderBlockBoundaries:
         )
         role_map = get_llm_topology(ir_model, blocks, active_norms=active_norms)
         _assert_role_map(role_map, ir_model, "torchscript", expect_embed_tokens=False)
+
+
+@pytest.mark.skip_on_windows_amd64(
+    "transformers ONNX export unreliable on Windows AMD64"
+)
+class TestPredicatedMoE:
+    """MoE blocks exported as GenAI Lab exports them: one ``If`` per expert."""
+
+    def test_experts_are_mlp_readers_and_writers(self, add_genai_tests_path):
+        """
+        Given: A Qwen3-MoE whose experts each run in an If branch, their input
+               masked and their output weighted by the router
+        When: Its topology is analyzed
+        Then: Each block reads the post-attention norm through the router and every
+              expert's gate and up projections, and writes the residual through
+              every expert's down projection only. The routing weights reach the
+              residual too, but the router writes nothing to the hidden axis.
+        """
+        onnx_model, cfg, _ = export_predicated_moe()
+
+        topology = analyze_llm_topology(onnx_model, cfg.model_type)
+
+        ir_model = onnx_ir.from_proto(onnx_model)
+        linear_by_weight = {
+            ir_analysis.get_weight_value(node)[0].name: node.name
+            for node in ir_model.graph.all_nodes()
+            if ir_analysis.is_weighted_linear(node)
+        }
+
+        def linears(weight_pattern):
+            return sorted(
+                linear
+                for weight, linear in linear_by_weight.items()
+                if re.search(weight_pattern, weight)
+            )
+
+        assert len(topology.blocks) == cfg.num_hidden_layers
+        for i, block in enumerate(topology.blocks):
+            experts = rf"\.layers\.{i}\.mlp\.experts\.experts\.\d+\."
+            readers = linears(rf"\.layers\.{i}\.mlp\.gate\.weight$") + linears(
+                experts + r"(gate|up)_proj\.weight$"
+            )
+            writers = linears(experts + r"down_proj\.weight$")
+            assert len(writers) == cfg.num_experts
+
+            assert sorted(block.gate_up.linears) == sorted(readers)
+            assert sorted(block.down_proj) == sorted(writers)
+            # R1 absorbs the norm's gamma into every reader
+            post_attention_norm = topology.active_norms[2 * i + 1]
+            assert sorted(post_attention_norm.downstream_linears) == sorted(readers)

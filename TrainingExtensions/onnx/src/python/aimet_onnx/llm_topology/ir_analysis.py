@@ -35,6 +35,7 @@ import onnx_ir
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.graph_passes.fusions import fuse_supergroups, is_fused_supergroup
 from aimet_onnx.ir_utils import (
+    _subgraphs,
     get_weight_value,
     is_static,
     remove_quantizers,
@@ -103,8 +104,19 @@ def topological_index(ir_model: onnx_ir.Model) -> Dict[onnx_ir.Node, int]:
 
     Keyed by the node itself: ``onnx_ir.Node`` hashes by identity, and a node
     object is a stabler key than its name.
+
+    A node inside a subgraph (e.g. an MoE expert in an ``If`` branch) takes the
+    index of the main-graph node that holds it, so a walk that reaches it orders
+    and fences it where that node runs. Indices stay positions in
+    ``ir_model.graph``.
     """
-    return {node: index for index, node in enumerate(ir_model.graph)}
+    index: Dict[onnx_ir.Node, int] = {}
+    for position, node in enumerate(ir_model.graph):
+        index[node] = position
+        for subgraph in _subgraphs(node):
+            for inner in onnx_ir.traversal.RecursiveGraphIterator(subgraph):
+                index[inner] = position
+    return index
 
 
 def tensor_to_first_consumer_index(
@@ -183,6 +195,40 @@ def is_weighted_linear(node: onnx_ir.Node) -> bool:
 def is_dynamic_matmul(node: onnx_ir.Node) -> bool:
     """Return True if ``node`` is a MatMul with no static weight (both inputs dynamic)."""
     return node.op_type == "MatMul" and get_weight_value(node)[0] is None
+
+
+def row_scaled_operand(node: onnx_ir.Node) -> Optional[onnx_ir.Value]:
+    """Return the operand ``node`` scales row by row, if it is such a ``Mul``.
+
+    One operand's last dimension is 1 and the other's is not, so the product
+    scales each row (e.g. each token's hidden vector) by a single number. Such a
+    Mul commutes with any linear map over the last axis: a norm's gamma, or a
+    rotation of the hidden axis, passes through it unchanged. A predicated MoE
+    has one on each side of every expert, the routing mask on its input and the
+    routing weight on its output.
+
+    :return: The operand being scaled, or None if ``node`` is not such a Mul or
+        an operand's shape is unknown.
+    """
+    if node.op_type != "Mul" or len(node.inputs) != 2:
+        return None
+    lhs, rhs = node.inputs
+    lhs_dim, rhs_dim = _last_dim(lhs), _last_dim(rhs)
+    if lhs_dim is None or rhs_dim is None:
+        return None
+    if rhs_dim == 1 and lhs_dim != 1:
+        return lhs
+    if lhs_dim == 1 and rhs_dim != 1:
+        return rhs
+    return None
+
+
+def _last_dim(value: Optional[onnx_ir.Value]) -> Optional[int]:
+    """Return the static size of ``value``'s last axis, or None if unknown."""
+    if value is None or value.shape is None or len(value.shape) == 0:
+        return None
+    dim = value.shape[-1]
+    return dim if isinstance(dim, int) else None
 
 
 def is_embedding_table_gather(node: onnx_ir.Node) -> bool:
