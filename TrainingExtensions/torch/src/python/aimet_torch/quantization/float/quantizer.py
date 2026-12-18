@@ -334,11 +334,9 @@ class FloatQuantizeDequantize(QuantizerBase):  # pylint: disable=abstract-method
         )
 
     def get_scale(self) -> torch.Tensor:
-        log2_scale = self._get_log2_scale()
-        return 2**log2_scale
-
-    def _get_log2_scale(self) -> torch.Tensor:
-        return torch.log2(self.maxval.abs()) - math.log2(self._finfo.max)
+        # A representable FP16 maximum can still yield a scale too small for FP16.
+        scale_dtype = torch.promote_types(self.maxval.dtype, torch.float32)
+        return self.maxval.to(scale_dtype).abs() / self._finfo.max
 
     @classmethod
     def from_encodings(cls, encodings: FloatEncoding) -> "FloatQuantizeDequantize":
@@ -519,7 +517,8 @@ class FloatQuantizeDequantize(QuantizerBase):  # pylint: disable=abstract-method
         enc = self.get_encodings()
 
         if enc:
-            enc = enc.to(dtype=dtype)
+            if dtype is not None:
+                enc = enc.to(dtype=torch.promote_types(dtype, enc.scale.dtype))
             enc.scale = torch.nn.Parameter(enc.scale, requires_grad=False)
 
         def get_cache_encodings(*args, **kwargs):  # pylint: disable=unused-argument
@@ -555,9 +554,9 @@ class _MXFP4QuantizeDequantize(FloatQuantizeDequantize):
             block_size=block_size,
         )
 
-    def _get_log2_scale(self) -> torch.Tensor:
-        # MXFP4 scale is restricted to powers of 2, so we round the log2_scale to nearest integer
-        return torch.round(super()._get_log2_scale())
+    def get_scale(self) -> torch.Tensor:
+        # MXFP4 scales are restricted to powers of two.
+        return 2 ** torch.round(torch.log2(super().get_scale()))
 
     def get_encodings(self) -> Optional[_MXFP4Encoding]:
         if self.is_initialized():
@@ -652,7 +651,7 @@ def _float_quantize_dequantize(
         input_q,
         scale,
         block_size=block_size,
-    )
+    ).to(input.dtype)
 
 
 if parse(torch.__version__) >= parse("2.4.0"):
@@ -701,6 +700,9 @@ def _float_quantize(
             f"Fake-casting to {finfo.to_str()} is not implemented"
         )
 
+    # A scalar scale does not promote a lower-precision input during division.
+    if scale.ndim == 0:
+        input = input.to(torch.promote_types(input.dtype, scale.dtype))
     input = blockwise(torch.div, input, scale, block_size=block_size)
     input = input.clamp(-finfo.max, finfo.max)
     return fake_cast(input, finfo)
