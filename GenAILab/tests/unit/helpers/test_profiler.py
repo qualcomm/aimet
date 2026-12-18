@@ -428,5 +428,27 @@ class TestMetricDetails:
         accuracy = _unwrap_postgres_json(cells["accuracy_results"])
         assert accuracy["Grace"]["details"] == details
 
+    def test_csv_writes_a_non_finite_metric_as_null(self, results_dir):
+        # Postgres JSON has no NaN, so a bare NaN would fail the whole upload
+        write_stats_to_disk(
+            output_folder=results_dir,
+            filename="profiling_data",
+            model_type="llama",
+            model_id="org/model",
+            model_modifiers={"context_length": 64},
+            components={},
+            accuracy_results=[
+                MetricResult(metric_name="PPL", result=float("nan"), profiler=None),
+                MetricResult(metric_name="MMLU", result=float("inf"), profiler=None),
+            ],
+        )
+        with open(os.path.join(results_dir, "profiling_data.csv")) as f:
+            header, row = list(csv.reader(f))
+        cell = dict(zip(header, row, strict=True))["accuracy_results"]
+        assert "NaN" not in cell and "Infinity" not in cell
+        accuracy = _unwrap_postgres_json(cell)
+        assert accuracy["PPL"]["result"] is None
+        assert accuracy["MMLU"]["result"] is None
+
     def test_scored_result_defaults_to_no_details(self):
         assert ScoredResult(result=1.0).details is None

@@ -10,7 +10,11 @@ Triggered by a CSV upload to the staging bucket. This function:
    to the results bucket, both under exports/
 2. Reads the CSV, rewrites export_location to the public S3 URL of each export
    zip and sets report to the URL of its results zip
-3. Inserts the rows into the RDS PostgreSQL database
+3. Replaces the upload set's rows in the RDS PostgreSQL database, in one
+   transaction: the rows of an earlier attempt at the same staging folder are
+   deleted first, so a Lambda retry never duplicates them, and a failing row
+   leaves none of the set behind. NaN and Infinity, which Postgres JSON lacks,
+   are stored as null.
 
 S3 layout (uploaded by GitHub Actions). Each upload set lives in its own
 staging folder, which is the folder its profiling_data.csv is in:
@@ -110,15 +114,16 @@ def handler(event, context):
             row["export"] = export_url_map.get(f"{dir_name}.zip", "")
             row["report"] = results_url_map.get(f"{dir_name}{_RESULTS_SUFFIX}", "")
 
-        # Merge run metadata into the environment column
-        if run_metadata and row.get("environment"):
-            env = json.loads(_clean_json_field(row["environment"]))
-            env["run_type"] = "online"
-            env.update(run_metadata)
-            row["environment"] = json.dumps(env)
+        # Merge run metadata into the environment column, and record the staging
+        # folder so a retry can replace this upload set's rows
+        env = _json_field(row.get("environment"))
+        env["run_type"] = "online"
+        env.update(run_metadata)
+        env["staging_folder"] = staging_prefix
+        row["environment"] = json.dumps(env, allow_nan=False)
 
     logger.info("Inserting %d rows into database", len(rows))
-    _insert_rows(rows)
+    _insert_rows(rows, staging_prefix)
     logger.info("Insert complete")
 
     # 5. Clean up staging
@@ -282,8 +287,28 @@ def _clean_json_field(value):
     return value.strip().strip('"').replace('""', '"')
 
 
-def _insert_rows(rows):
-    """Insert CSV rows into the RDS database."""
+def _json_field(value):
+    """Parse a CSV JSON cell, reading NaN and Infinity as None.
+
+    Postgres JSON has neither, so one non-finite metric would otherwise fail the
+    whole upload set. Older CSVs write them as bare NaN tokens.
+    """
+    return json.loads(_clean_json_field(value), parse_constant=lambda _: None)
+
+
+def _json_text(value):
+    """A CSV JSON cell as JSON text Postgres accepts."""
+    return json.dumps(_json_field(value), allow_nan=False)
+
+
+def _insert_rows(rows, staging_prefix):
+    """Replace the rows of one upload set in the RDS database, all or nothing.
+
+    The rows of an earlier attempt at the same staging folder are deleted first,
+    so a Lambda retry never adds a second copy, and a failure rolls back the
+    whole set rather than leaving the rows before it. A transaction-scoped
+    advisory lock on the folder runs concurrent attempts one after the other.
+    """
     conn = pg8000.native.Connection(
         host=DB_HOST,
         database=DB_NAME,
@@ -291,10 +316,24 @@ def _insert_rows(rows):
         password=DB_PASSWORD,
     )
     try:
+        conn.run("START TRANSACTION")
+        # Two invocations for one folder (S3 can deliver an event twice) would
+        # otherwise both delete, then both insert. The lock makes the second
+        # wait, and its delete then sees the first one's committed rows.
+        conn.run(
+            "SELECT pg_advisory_xact_lock(hashtext(:staging_folder))",
+            staging_folder=staging_prefix,
+        )
+        conn.run(
+            "DELETE FROM genai_laboratory"
+            " WHERE environment->>'staging_folder' = :staging_folder",
+            staging_folder=staging_prefix,
+        )
         for row in rows:
             run_group = row.get("run_group", "").strip() or None
             # Sparse: only runs with an analysis section carry one.
-            analysis = row.get("analysis", "").strip() or None
+            analysis = row.get("analysis", "").strip()
+            analysis = _json_text(analysis) if analysis else None
             conn.run(
                 "INSERT INTO genai_laboratory"
                 "    (model_type, model_id, model_modifiers, precision,"
@@ -305,17 +344,21 @@ def _insert_rows(rows):
                 "         :run_group, :analysis, :report)",
                 model_type=row["model_type"],
                 model_id=row["model_id"],
-                model_modifiers=_clean_json_field(row["model_modifiers"]),
-                precision=_clean_json_field(row.get("precision", "{}")),
-                components=_clean_json_field(row["components"]),
-                accuracy_results=_clean_json_field(row["accuracy_results"]),
+                model_modifiers=_json_text(row["model_modifiers"]),
+                precision=_json_text(row.get("precision")),
+                components=_json_text(row["components"]),
+                accuracy_results=_json_text(row["accuracy_results"]),
                 export=row.get("export", ""),
-                environment=_clean_json_field(row.get("environment", "{}")),
+                # Already plain JSON: the handler rewrote it
+                environment=row["environment"],
                 run_group=run_group,
                 analysis=analysis,
                 report=row.get("report", ""),
             )
         conn.run("COMMIT")
+    except Exception:
+        conn.run("ROLLBACK")
+        raise
     finally:
         conn.close()
 

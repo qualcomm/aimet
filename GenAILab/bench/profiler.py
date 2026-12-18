@@ -8,6 +8,7 @@ import json
 import csv
 import collections
 import datetime
+import math
 import platform
 import subprocess
 import sys
@@ -333,6 +334,17 @@ def write_stats_to_disk(
     )
 
 
+def _finite_or_none(value):
+    """``value`` with every NaN or infinite float, at any depth, replaced by None."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_or_none(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_none(v) for v in value]
+    return value
+
+
 def _write_stats_to_csv(
     filename: str,
     model_type: str,
@@ -346,7 +358,10 @@ def _write_stats_to_csv(
     analysis: AnalysisResult | None = None,
 ):
     def dict_to_postgres_csv_json_field(d):
-        json_str = json.dumps(d, separators=(",", ":"))  # Compact JSON
+        # Postgres JSON has no NaN or Infinity, so a non-finite metric is null
+        json_str = json.dumps(
+            _finite_or_none(d), separators=(",", ":"), allow_nan=False
+        )
         escaped = json_str.replace('"', '""')
         return f'"{escaped}"'
 
