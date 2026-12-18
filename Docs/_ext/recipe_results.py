@@ -178,23 +178,22 @@ def _is_shown(row):
 
 
 def render_row_cells(row, repo_root=None):
-    """The cells after the Model cell, as HTML."""
+    """The cells after the Model cell, as HTML. The Recipe cell links the row's config."""
     if row["config"]:
         with open(Path(repo_root or find_repo_root()) / row["config"]) as f:
             config = yaml.safe_load(f)
         precision = config["precision"]
+        url = html.escape(CONFIG_URL + row["config"])
         lead = (
             f"<td>{weights_cell(precision)}</td><td>{acts_cell(precision)}</td>"
-            f"<td>{recipe_cell(config)}</td>"
+            f'<td><a href="{url}">{recipe_cell(config)}</a></td>'
         )
-        link = f'<a href="{html.escape(CONFIG_URL + row["config"])}">YAML</a>'
     else:
         lead = "<td>FP32</td><td>FP32</td><td>—</td>"
-        link = "—"
     numbers = "".join(
         f"<td>{_number(row.get(c.key), c.decimals)}</td>" for c in shown_columns()
     )
-    return f"{lead}\n          {numbers}<td>{link}</td>"
+    return f"{lead}\n          {numbers}"
 
 
 def render_table(rows, page, repo_root=None):
@@ -213,13 +212,13 @@ def render_table(rows, page, repo_root=None):
     out = [
         '<table class="perf-table">',
         "  <colgroup>",
-        '    <col style="width:18%"><col style="width:8%"><col style="width:10%"><col style="width:36%">',
-        f'    {widths}<col style="width:6%">',
+        '    <col style="width:18%"><col style="width:8%"><col style="width:10%"><col style="width:42%">',
+        f'    {widths}',
         "  </colgroup>",
         "  <thead>",
         "    <tr>",
         "      <th>Model</th><th>Weights</th><th>Acts</th><th>Recipe</th>",
-        f"      {headers}<th>Config</th>",
+        f"      {headers}",
         "    </tr>",
         "  </thead>",
     ]

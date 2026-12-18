@@ -52,8 +52,8 @@ each model is the unquantized baseline. The following settings are common across
 
 The KV cache precision varies per model and is shown on the second line of the Acts column. AdaScale
 ``num_batches`` and ``num_iterations`` vary per model and are noted in the Recipe column as
-``AdaScale (b=<num_batches>, i=<num_iterations>)``. The Config column links the GenAI Lab YAML config for each
-quantized row.
+``AdaScale (b=<num_batches>, i=<num_iterations>)``. Each quantized row's Recipe cell links its GenAI Lab YAML
+config.
 
 .. tab-set::
     :sync-group: platform
@@ -87,8 +87,8 @@ Reproduce the results
 =====================
 
 Clone the AIMET repository and set up GenAI Lab by following its
-`README <https://github.com/qualcomm/aimet/tree/develop/GenAILab>`_, then run the config linked in the results
-table from the repository root. To reproduce an FP32 baseline, take any config for that model and remove its
+`README <https://github.com/qualcomm/aimet/tree/develop/GenAILab>`_, then run the config linked from the Recipe column of the
+results table from the repository root. To reproduce an FP32 baseline, take any config for that model and remove its
 ``precision`` and ``recipe`` sections.
 
 .. tab-set::
