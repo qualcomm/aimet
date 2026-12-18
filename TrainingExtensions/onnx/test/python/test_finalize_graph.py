@@ -648,3 +648,31 @@ def test_add_onnx_qdq_nodes_with_scan_subgraph():
 
     assert "outer_w" not in {init.name for init in model.graph.initializer}
     assert "body_w" not in {init.name for init in body.initializer}
+
+
+@pytest.mark.parametrize("ir_version, expected_ir_version", [(7, 10), (11, 11)])
+def test_add_onnx_qdq_nodes_ir_version(ir_version, expected_ir_version):
+    """
+    Given: An opset-21 model whose IR version may be too old for opset 21, as left
+      by onnx version conversion, which bumps the opset but not the IR version
+    When: `_add_onnx_qdq_nodes(...)` inserts int4 weight QDQ, which requires IR >= 10
+    Then: The IR version is raised to the minimum required by opset 21 (IR 10), but
+      never lowered, and `onnx.checker.check_model` accepts the result
+    """
+    model = _make_small_model()
+    model.opset_import[0].version = 21
+    model.ir_version = ir_version
+
+    model = _add_onnx_qdq_nodes(
+        model,
+        ["w"],
+        ["w_qdq"],
+        ["w"],
+        [{"output_dtype": "int4", "y_scale": 0.01, "y_zero_point": 0}],
+        [np.float32],
+        onnx_opset=21,
+        prequantize_constants=False,
+    )
+
+    assert model.ir_version == expected_ir_version
+    onnx.checker.check_model(model)

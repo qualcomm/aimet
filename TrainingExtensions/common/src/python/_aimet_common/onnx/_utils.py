@@ -429,6 +429,18 @@ def _add_onnx_qdq_nodes_ir(
     # remove initializers in subgraphs.
     onnx_ir.passes.common.RemoveUnusedNodesPass()(ir_model)
 
+    # QDQ nodes may introduce data types (e.g. int2, float4e2m1) that require a newer IR version
+    # than the model declares, since onnx version conversion only bumps the opset, not the IR
+    # version. Raise the IR version to the minimum required by the model's opsets.
+    min_ir_version = onnx.helper.find_min_ir_version_for(
+        [
+            onnx.helper.make_opsetid(domain, version)
+            for domain, version in ir_model.opset_imports.items()
+        ],
+        ignore_unknown=True,
+    )
+    ir_model.ir_version = max(ir_model.ir_version, min_ir_version)
+
     return ir_model
 
 
