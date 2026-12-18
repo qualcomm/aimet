@@ -1368,13 +1368,19 @@ class TestSubgraphIfExport:
 
         """
         When: encodings_to_onnx_qdq is called
-        Then: It raises like for a float16 top-level graph
+        Then: The float16 branch is quantized like QuantizationSimModel's QDQ export
         """
-        with pytest.raises(RuntimeError, match="only supported for float32 models"):
-            quantsim.encodings_to_onnx_qdq(
-                onnx.load(str(tmp_path / "model.onnx")),
-                str(tmp_path / "model.encodings"),
-            )
+        qdq = quantsim.encodings_to_onnx_qdq(
+            onnx.load(str(tmp_path / "model.onnx")),
+            str(tmp_path / "model.encodings"),
+        )
+        onnx.checker.check_model(qdq, full_check=True)
+        expected_model = sim.to_onnx_qdq()
+        for cond in (True, False):
+            inputs = _if_inputs(model, cond)
+            expected = _ort_run(expected_model, inputs)
+            for exp, act in zip(expected, _ort_run(qdq, inputs)):
+                assert np.array_equal(act, exp)
 
     def test_weight_scale_adjusted_for_branch_bias(self):
         """An If whose then branch holds a Gemm with a large bias declared in the branch"""
@@ -1766,13 +1772,19 @@ class TestSubgraphStaticTensors:
 
         """
         When: encodings_to_onnx_qdq is called
-        Then: It raises like for a float16 top-level graph
+        Then: The float16 body is quantized like QuantizationSimModel's QDQ export
         """
-        with pytest.raises(RuntimeError, match="only supported for float32 models"):
-            quantsim.encodings_to_onnx_qdq(
-                onnx.load(str(tmp_path / "model.onnx")),
-                str(tmp_path / "model.encodings"),
-            )
+        qdq = quantsim.encodings_to_onnx_qdq(
+            onnx.load(str(tmp_path / "model.onnx")),
+            str(tmp_path / "model.encodings"),
+        )
+        onnx.checker.check_model(qdq, full_check=True)
+        actual = ort.InferenceSession(qdq.SerializeToString()).run(None, inputs)
+        expected = ort.InferenceSession(sim.to_onnx_qdq().SerializeToString()).run(
+            None, inputs
+        )
+        for exp, act in zip(expected, actual):
+            assert np.array_equal(act, exp)
 
     @pytest.mark.parametrize("kind", ["initializer", "constant"])
     def test_load_encodings_body_tensors(self, kind, tmp_path):

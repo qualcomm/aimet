@@ -28,6 +28,7 @@ from functools import wraps
 import json
 import re
 import warnings
+import ml_dtypes
 import numpy as np
 import onnx
 import onnx_ir
@@ -177,6 +178,9 @@ _quantize_subgraphs = False
 _low_memory_ort_sessions = False
 
 data_types_to_quantize = [np.float32, np.float16, _BFLOAT16]
+
+# Tensor dtypes whose Q/DQ scales are stored in (b)float16
+_HALF_DTYPES = (np.float16, _BFLOAT16)
 
 # Input dtypes of a Cast whose float output is always quantized, regardless of config
 _NON_FLOAT_CAST_INPUT_DTYPES = (np.bool_, np.int32, np.uint32, np.int64, np.uint64)
@@ -3709,6 +3713,16 @@ class QuantizationSimModel:
         if any(is_fused_supergroup(node) for node in model.graph.all_nodes()):
             inline_all_supergroups(model)
 
+        if onnx_opset_version < 19 and any(
+            dtype in _HALF_DTYPES for dtype in qdq_node_info["float_types"]
+        ):
+            desired_onnx_opset_version = max(desired_onnx_opset_version, 19)
+            logger.info(
+                "onnx::QuantizeLinear and DequantizeLinear with (b)float16 inputs are only "
+                "supported in opset >= 19; got opset=%d",
+                onnx_opset_version,
+            )
+
         if onnx_opset_version < desired_onnx_opset_version:
             _convert_version_ir(model, desired_onnx_opset_version)
 
@@ -5415,6 +5429,11 @@ def encodings_to_onnx_qdq(
     plain-cast float encodings are omitted with a warning, whether they name a parameter or an
     activation. Scaled float formats such as FP8 do carry a scale, and are emitted as Q/DQ.
 
+    Models with [b]float16 tensors are supported. A scale is stored in the dtype of the tensor
+    it quantizes, as onnx::QuantizeLinear requires below opset 23, so it is rounded to
+    [b]float16 precision; a scale in the subnormal range loses most of it, with a warning. The
+    opset is raised to at least 19, the first whose onnx::QuantizeLinear takes [b]float16 input.
+
     An encoding naming a tensor that is not in the model is an error, unless ``strict`` is
     False.
 
@@ -5458,6 +5477,65 @@ def encodings_to_onnx_qdq(
     )
 
 
+def _float_scales(encoding: dict) -> List[np.ndarray]:
+    """
+    The float scales of a 2.x encoding: ``y_scale``, an LPBQ encoding's per-channel scale, or
+    the float entries of a 2.1.0 ``y_scale`` dict (LPBQ, NVFP4).
+    """
+    y_scale = encoding.get("y_scale")
+    candidates = list(y_scale.values()) if isinstance(y_scale, dict) else [y_scale]
+    candidates.append(encoding.get("per_channel_float_scale"))
+    scales = []
+    for candidate in candidates:
+        if candidate is None or isinstance(candidate, (dict, str)):
+            continue
+        scale = np.asarray(candidate)
+        if scale.dtype.kind == "f" and scale.size:
+            scales.append(scale.astype(np.float64))
+    return scales
+
+
+def _check_scales_fit_float_types(
+    names: List[str], encodings: List[dict], float_types: List[np.dtype]
+):
+    """
+    Check that each scale is representable in the (b)float16 dtype it is stored as.
+
+    Raises if a scale becomes 0 or inf. Warns if it falls in the subnormal range, where it
+    loses precision and so changes the quantization grid, e.g. an int16 activation scale below
+    float16's 6.1e-5.
+
+    :param names: Quantized tensor names
+    :param encodings: Their 2.x encodings
+    :param float_types: The dtype each one's scales are stored as
+    """
+    subnormal, unrepresentable = [], []
+    for name, encoding, float_type in zip(names, encodings, float_types):
+        if float_type not in _HALF_DTYPES:
+            continue
+        finfo = ml_dtypes.finfo(float_type)
+        for scale in _float_scales(encoding):
+            stored = np.abs(scale.astype(float_type).astype(np.float64))
+            if np.any((stored == 0) | np.isinf(stored)):
+                unrepresentable.append(name)
+                break
+            if np.any(stored < float(finfo.smallest_normal)):
+                subnormal.append(name)
+                break
+    if unrepresentable:
+        raise RuntimeError(
+            f"The scales of {sorted(unrepresentable)[:8]} become 0 or inf in their (b)float16 "
+            "dtype."
+        )
+    if subnormal:
+        logger.warning(
+            "The scales of %d tensor(s) are subnormal in their (b)float16 dtype and lose "
+            "precision, which changes their quantization grid: %s",
+            len(subnormal),
+            sorted(subnormal)[:8],
+        )
+
+
 # pylint: disable=too-many-locals, too-many-branches, too-many-statements
 def _encodings_to_onnx_qdq(
     model: onnx_ir.Model,
@@ -5470,15 +5548,6 @@ def _encodings_to_onnx_qdq(
     """
     Body of :func:`encodings_to_onnx_qdq`. Converts ``model`` in place and returns it.
     """
-    # TODO: Support exporting (b)float16 models. The scale tensors are emitted as float32
-    # below, which a (b)float16 graph cannot consume.
-    if contains_tensor_type(
-        model, (onnx.TensorProto.BFLOAT16, onnx.TensorProto.FLOAT16)
-    ):
-        raise RuntimeError(
-            "Exporting to onnx QDQ is only supported for float32 models."
-        )
-
     all_encodings, param_names = _flatten_encodings(encodings)
 
     constants = _get_all_constants_ir(model.graph)
@@ -5597,8 +5666,43 @@ def _encodings_to_onnx_qdq(
         qdq_node_info["node_name_prefixes"].append(name)
         qdq_node_info["encodings"].append(encoding)
 
+    # float_types is the dtype the scale tensors are stored as: the quantized tensor's own, as
+    # in QuantizationSimModel's export. DequantizeLinear outputs the scale's dtype, so a float32
+    # scale on a (b)float16 tensor would change the dtype its consumers see.
+    half_types = (onnx.TensorProto.BFLOAT16, onnx.TensorProto.FLOAT16)
+    is_half = contains_tensor_type(model, half_types)
+    if is_half and not ir_utils.has_declared_types(model, shapes=False):
+        # A tensor without a declared dtype would otherwise be taken as float32
+        ShapeInferencePass(strict_mode=False, data_prop=False).call(model)
+    values = onnx_ir.convenience.create_value_mapping(model.graph)
+    if is_half:
+        untyped = [
+            name
+            for name in qdq_node_info["input_names"]
+            if name not in values or values[name].dtype is None
+        ]
+        if untyped:
+            logger.warning(
+                "Could not infer the dtype of %d quantized tensor(s), so their scales are "
+                "stored as float32. If any are (b)float16, the QDQ graph is invalid; declare "
+                "their dtype in the model's value_info: %s",
+                len(untyped),
+                sorted(untyped)[:8],
+            )
+    qdq_node_info["float_types"] = [
+        ir_utils.float_dtype(values.get(name)) for name in qdq_node_info["input_names"]
+    ]
+    _check_scales_fit_float_types(
+        qdq_node_info["input_names"],
+        qdq_node_info["encodings"],
+        qdq_node_info["float_types"],
+    )
+
     current_opset = model.opset_imports[""]
     desired_opset = _required_opset(qdq_node_info["encodings"], current_opset)
+    if any(dtype in _HALF_DTYPES for dtype in qdq_node_info["float_types"]):
+        # onnx::QuantizeLinear takes (b)float16 input from opset 19
+        desired_opset = max(desired_opset, 19)
     if current_opset < desired_opset:
         logger.info(
             "Converting model from opset %d to %d to represent these encodings",
@@ -5610,16 +5714,6 @@ def _encodings_to_onnx_qdq(
     # _required_opset floors at current_opset, so this is the model's opset whether or not the
     # conversion above ran.
     model_opset = max(current_opset, desired_opset)
-
-    # float_types is the dtype the scale tensors are stored as. onnx::QuantizeLinear required
-    # the scale and the input to share a dtype until opset 22; from opset 23 the scale may be
-    # float32 whatever the input's dtype is. Decided here rather than alongside the encodings
-    # because _required_opset may still raise the opset above.
-    values = onnx_ir.convenience.create_value_mapping(model.graph)
-    qdq_node_info["float_types"] = [
-        np.float32 if model_opset >= 23 else ir_utils.float_dtype(values.get(name))
-        for name in qdq_node_info["input_names"]
-    ]
 
     # FP4 Q/DQs go in first. The INT8 encoding of an FP4-INT8 weight is on an Identity of
     # the weight, which counts as a constant until the FP4 DQ feeds it. Inserted together,

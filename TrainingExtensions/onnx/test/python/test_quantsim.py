@@ -8783,6 +8783,140 @@ def test_encodings_to_onnx_qdq_float_activations(tmp_dir):
     assert np.array_equal(out_expected, out_actual)
 
 
+def _float16_model(float16_body: bool, half_type=onnx.TensorProto.FLOAT16):
+    """
+    A float16-in, float16-out model with no value_info. Its MatMul computes in float16, or
+    in float32 between Casts, as in a part with float16 recurrent state I/O. half_type
+    replaces float16 throughout, e.g. with bfloat16.
+    """
+    tp = onnx.TensorProto
+    body_type = half_type if float16_body else tp.FLOAT
+    weight = np.random.default_rng(0).standard_normal((8, 8))
+    nodes = [
+        onnx.helper.make_node("Cast", ["x"], ["x_cast"], to=body_type, name="cast_in"),
+        onnx.helper.make_node("MatMul", ["x_cast", "w"], ["mm"], name="matmul"),
+        onnx.helper.make_node("Relu", ["mm"], ["relu"], name="relu"),
+        onnx.helper.make_node("Cast", ["relu"], ["y"], to=half_type, name="cast_out"),
+    ]
+    graph = onnx.helper.make_graph(
+        nodes,
+        "float16_model",
+        [onnx.helper.make_tensor_value_info("x", half_type, [1, 8])],
+        [onnx.helper.make_tensor_value_info("y", half_type, [1, 8])],
+        [
+            onnx.numpy_helper.from_array(
+                weight.astype(onnx.helper.tensor_dtype_to_np_dtype(body_type)), "w"
+            )
+        ],
+    )
+    return onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 17)], ir_version=9
+    )
+
+
+@pytest.mark.parametrize("float16_body", [False, True])
+@pytest.mark.parametrize("activation_bw", [8, 16])
+def test_encodings_to_onnx_qdq_float16_model(tmp_dir, float16_body, activation_bw):
+    """
+    Given: A model with float16 inputs and outputs, and its float16 tensors undeclared
+    When: Converted to QDQ
+    Then: Its float16 tensors are quantized in float16, at an opset whose QuantizeLinear
+          takes float16, on the same grids as sim.to_onnx_qdq(), which raises the opset too
+    """
+    model = _float16_model(float16_body)
+    sim = QuantizationSimModel(
+        model, default_activation_bw=activation_bw, default_param_bw=8
+    )
+    inputs = {"x": np.random.default_rng(1).uniform(-1, 1, (1, 8)).astype(np.float16)}
+    sim.compute_encodings([inputs])
+    encodings = _export_encodings(sim, tmp_dir, "2.0.0")
+
+    qdq_model = encodings_to_onnx_qdq(model, encodings)
+    onnx.checker.check_model(qdq_model, full_check=True)
+    assert qdq_model.opset_import[0].version >= 19
+    float16_tensors = {"x", "y"} | (
+        {"x_cast", "w", "mm", "relu"} if float16_body else set()
+    )
+    scale_types = {
+        init.name.removesuffix("_scale"): init.data_type
+        for init in qdq_model.graph.initializer
+        if init.name.endswith("_scale")
+    }
+    assert scale_types and all(
+        (data_type == onnx.TensorProto.FLOAT16) == (name in float16_tensors)
+        for name, data_type in scale_types.items()
+    )
+
+    # Grids rather than outputs: before ORT 1.30, its CPU float16 QuantizeLinear truncates
+    # rather than rounds, and the sim's weights, already on the grid, are rounded to float16
+    # before it quantizes them
+    expected = sim.to_onnx_qdq()
+    onnx.checker.check_model(expected, full_check=True)
+    assert expected.opset_import[0].version >= 19
+    assert _qdq_signature(qdq_model) == _qdq_signature(expected)
+    (out_actual,) = _run_model(qdq_model, inputs)
+    assert out_actual.dtype == np.float16
+
+
+def test_encodings_to_onnx_qdq_bfloat16_model():
+    """
+    Given: A bfloat16 model at an opset whose QuantizeLinear doesn't take bfloat16
+    When: Converted to QDQ
+    Then: Its bfloat16 tensors are quantized in bfloat16, at an opset that takes it.
+          Structural only: ORT has no bfloat16 Q/DQ kernels, so the model isn't run
+    """
+    model = _float16_model(float16_body=True, half_type=onnx.TensorProto.BFLOAT16)
+    activation = {"output_dtype": "uint8", "y_scale": 0.01, "y_zero_point": 0}
+    encodings = {
+        "version": "2.0.0",
+        "encodings": [
+            {"name": "w", "output_dtype": "int8", "y_scale": [0.02] * 8, "axis": 1},
+            {"name": "x", **activation},
+            {"name": "relu", **activation},
+        ],
+    }
+
+    qdq_model = encodings_to_onnx_qdq(model, encodings)
+    onnx.checker.check_model(qdq_model, full_check=True)
+    assert qdq_model.opset_import[0].version >= 19
+    # The encodings of x and relu also apply across the Casts, to x_cast and y
+    scale_types = {
+        init.name.removesuffix("_scale"): init.data_type
+        for init in qdq_model.graph.initializer
+        if init.name.endswith("_scale")
+    }
+    assert scale_types == dict.fromkeys(
+        ("x", "x_cast", "w", "relu", "y"), onnx.TensorProto.BFLOAT16
+    )
+
+
+def test_encodings_to_onnx_qdq_float16_lossy_scale_warns():
+    """
+    Given: An int16 encoding on a float16 tensor whose scale is below float16's normal range
+    When: Converted to QDQ
+    Then: It warns that the scale loses precision, and raises if the scale becomes 0
+    """
+    model = _float16_model(float16_body=True)
+    encodings = {
+        "version": "2.0.0",
+        "encodings": [
+            {
+                "name": "relu",
+                "output_dtype": "uint16",
+                "y_scale": 1e-6,
+                "y_zero_point": 0,
+            }
+        ],
+    }
+    with patch.object(aimet_onnx.quantsim.logger, "warning") as mock_warning:
+        encodings_to_onnx_qdq(model, encodings)
+    assert any("lose precision" in call.args[0] for call in mock_warning.call_args_list)
+
+    encodings["encodings"][0]["y_scale"] = 1e-9
+    with pytest.raises(RuntimeError, match="become 0 or inf"):
+        encodings_to_onnx_qdq(model, encodings)
+
+
 def test_encodings_to_onnx_qdq_producer_metadata_stays_unique(tmp_dir):
     """
     Given: A model that already carries a "producer" metadata property
