@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "QcQuantizeOp.h"
+#include "QcQuantizeInfoRegistry.h"
 #include "AimetOpUtils.h"
 #include "DlQuantization/IForLoopRunner.h"
 #include "trim_functions.hpp"
@@ -50,9 +51,15 @@ static DlQuantization::CpuAllocator cpuAllocator;
 template<typename T>
 QcQuantizeOp<T>::QcQuantizeOp(const OrtApi* api, const OrtKernelInfo* info) : api_(*api), info_(info)
 {
-    int64_t quantInfoPointer;
-    (void) api->KernelInfoGetAttribute_int64(info_, "quant_info", &quantInfoPointer);
-    quantInfo = reinterpret_cast<struct QcQuantizeInfo*>(quantInfoPointer);
+    int64_t quantInfoHandle = 0;
+    Ort::ThrowOnError(api->KernelInfoGetAttribute_int64(info_, "quant_info", &quantInfoHandle));
+    quantInfo = lookupQcQuantizeInfo(quantInfoHandle);
+    if (!quantInfo)
+    {
+        throw Ort::Exception(
+            "Invalid or unregistered quant_info handle in QcQuantizeOp",
+            ORT_INVALID_ARGUMENT);
+    }
 }
 
 template <typename T>
@@ -82,7 +89,7 @@ void QcQuantizeOp<T>::computeImpl(const Ort::Custom::Tensor<T>& input, Ort::Cust
         runner = std::make_unique<OrtForLoopRunner>(ortCtx);
     }
 
-    if (usesTensorQuantizerPath(quantInfo))
+    if (usesTensorQuantizerPath(quantInfo.get()))
     {
         modeSpecificActionTensorQuantizer(inputPtr, resultPtr, inputShape, quantInfo->tensorQuantizer.get(), opMode,
             quantInfo->useSymmetricEncoding, allocator, useCuda, stream, runner.get());

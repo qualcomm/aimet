@@ -9,6 +9,7 @@
 #undef ORT_API_MANUAL_INIT
 
 #include "QcQuantizeInfo.h"
+#include <memory>
 
 #ifdef ONNX_CUDA
 // IMPORTANT: cuda_context.h needs to be included before onnxruntime_lite_custom_op.h
@@ -27,7 +28,7 @@ struct QcQuantizeOp
                      OrtKernelContext* ortCtx = nullptr);
 
 protected:
-    struct QcQuantizeInfo* quantInfo;
+    std::shared_ptr<QcQuantizeInfo> quantInfo;
 
 private:
     const OrtKernelInfo* info_;
