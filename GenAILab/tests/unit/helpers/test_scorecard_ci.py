@@ -71,8 +71,8 @@ def test_plan_files_and_outputs(tmp_path, monkeypatch):
     ]
     assert json.loads(scorecard_ci.matrix(items)) == {
         "include": [
-            {"id": "onnx.model-a.x", "variant": "onnx"},
-            {"id": "torch.model-a.x", "variant": "torch"},
+            {"id": "onnx.model-a.x", "variant": "onnx", "item_id": "onnx.model-a.x"},
+            {"id": "torch.model-a.x", "variant": "torch", "item_id": "torch.model-a.x"},
         ]
     }
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
@@ -81,3 +81,10 @@ def test_plan_files_and_outputs(tmp_path, monkeypatch):
     scorecard_ci.step_summary("### Plan")
     assert (tmp_path / "out").read_text() == "count=2\nchanged=true\n"
     assert (tmp_path / "summary").read_text() == "### Plan\n"
+
+
+def test_frameworks():
+    assert scorecard_ci.frameworks("both") == ["onnx", "torch"]
+    assert scorecard_ci.frameworks("torch") == ["torch"]
+    with pytest.raises(ValueError, match="variants must be"):
+        scorecard_ci.frameworks("tflite")

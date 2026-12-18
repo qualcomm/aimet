@@ -4,6 +4,7 @@
 """Tests for the GenAILab CLI launcher (__main__.py)."""
 
 import os
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -313,15 +314,17 @@ class TestOnlineRunArgs:
         config.write_text("model: {}\n")
         argv = ["GenAILab", "--framework", "onnx", "--config", str(config)]
         argv += ["--online", "--branch", "dev/x", *extra]
+        dispatched = subprocess.CompletedProcess([], 0, stdout="", stderr="")
         with (
             patch.object(launcher.sys, "argv", argv),
             patch("GenAILab.__main__._require_gh", return_value="gh"),
-            patch("GenAILab.__main__.subprocess.call", return_value=0) as mock_call,
-            patch("GenAILab.__main__._poll_for_run_id", return_value=None),
+            patch(
+                "GenAILab.__main__.subprocess.run", return_value=dispatched
+            ) as mock_run,
             pytest.raises(SystemExit),
         ):
             launcher.main()
-        return mock_call.call_args_list[0][0][0]
+        return mock_run.call_args_list[0][0][0]
 
     def _fields(self, cmd):
         return [cmd[i + 1] for i, part in enumerate(cmd) if part == "--field"]
@@ -364,3 +367,52 @@ class TestOnlineRunArgs:
         _, actions = _parse([])
         flags = {a.option_strings[0] for a in actions}
         assert set(ONLINE_RUN_FLAGS) <= flags
+
+
+class TestOnlineRunId:
+    """--online takes the run ID from the run URL `gh workflow run` prints."""
+
+    URL = "https://github.com/org/repo/actions/runs/50398914096\n"
+
+    def _main(self, tmp_path, gh_output, extra=()):
+        import GenAILab.__main__ as launcher
+
+        config = tmp_path / "cfg.yaml"
+        config.write_text("model: {}\n")
+        argv = ["GenAILab", "--framework", "both", "--config", str(config)]
+        argv += ["--online", "--branch", "dev/x", *extra]
+        dispatched = subprocess.CompletedProcess([], 0, stdout=gh_output, stderr="")
+        with (
+            patch.object(launcher.sys, "argv", argv),
+            patch("GenAILab.__main__._require_gh", return_value="gh"),
+            patch("GenAILab.__main__.subprocess.run", return_value=dispatched),
+            patch("GenAILab.__main__.subprocess.call", return_value=0) as call,
+            patch("GenAILab.__main__._download_and_merge") as download,
+            patch("GenAILab.__main__._print_summary"),
+        ):
+            launcher.main()
+        return call, download
+
+    def test_wait_watches_and_downloads_the_dispatched_run(self, tmp_path):
+        call, download = self._main(tmp_path, self.URL, ["--wait"])
+        assert call.call_args[0][0] == [
+            "gh",
+            "run",
+            "watch",
+            "50398914096",
+            "--exit-status",
+        ]
+        assert download.call_args[0][1] == 50398914096
+
+    def test_wait_without_a_run_url_fails(self, tmp_path):
+        with pytest.raises(SystemExit, match="didn't report the run"):
+            self._main(tmp_path, "", ["--wait"])
+
+    def test_without_wait_a_missing_run_url_only_warns(self, tmp_path, capsys):
+        with pytest.raises(SystemExit) as exit_info:
+            self._main(tmp_path, "")
+        assert exit_info.value.code == 0
+        assert (
+            "Warning: `gh workflow run` didn't report the run"
+            in capsys.readouterr().out
+        )

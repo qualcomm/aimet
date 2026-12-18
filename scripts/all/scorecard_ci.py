@@ -18,6 +18,16 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+FRAMEWORKS = ("onnx", "torch")
+
+
+def frameworks(variants):
+    """The frameworks a ``variants`` value selects: both for "both", else that one."""
+    if variants == "both":
+        return list(FRAMEWORKS)
+    if variants in FRAMEWORKS:
+        return [variants]
+    raise ValueError(f"variants must be 'both', 'onnx' or 'torch', not {variants!r}")
 
 
 def model_name(model_id):
@@ -58,18 +68,33 @@ def recipe_results():
 
 
 def write_item_configs(items, out_dir):
-    """Write each item's config to <out_dir>/<item id>.yaml, the file its job runs."""
+    """Write each item's config to <out_dir>/<item id>.yaml, the file its job runs:
+    its ``text`` as given, or else its one ``doc``."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for item in items:
         with open(out_dir / f"{item['id']}.yaml", "w") as f:
-            yaml.safe_dump(item["doc"], f, sort_keys=False)
+            if "text" in item:
+                f.write(item["text"])
+            else:
+                yaml.safe_dump(item["doc"], f, sort_keys=False)
 
 
 def matrix(items):
-    """The job matrix, as JSON: one entry per item, with its id and variant."""
+    """The job matrix, as JSON: one entry per item, with its id, variant and
+    item_id. An item's item_id is its id, unless it set one: "" for the only
+    job of its variant, which keeps the per-variant artifact and staging names."""
     return json.dumps(
-        {"include": [{"id": i["id"], "variant": i["variant"]} for i in items]}
+        {
+            "include": [
+                {
+                    "id": i["id"],
+                    "variant": i["variant"],
+                    "item_id": i.get("item_id", i["id"]),
+                }
+                for i in items
+            ]
+        }
     )
 
 

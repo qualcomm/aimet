@@ -27,11 +27,11 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import warnings
 
 from GenAILab.bench.runner import ONLINE_RUN_FLAGS, add_run_arguments
@@ -189,15 +189,22 @@ def dispatch_online(args, run_args=()):
         cmd += ["--field", f"run_args={' '.join(run_args)}"]
         print(f"Forwarding run options: {' '.join(run_args)}")
     print(f"Dispatching to GitHub Actions on branch '{branch}'...")
-    ret = subprocess.call(cmd)
-    if ret != 0:
-        sys.exit(ret)
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        sys.exit(result.returncode)
 
-    # Poll for the run ID so we can print it for the user
-    print("Waiting for workflow run to appear...")
-    run_id = _poll_for_run_id(gh, branch)
-    if not run_id:
-        print("Warning: Could not determine run ID. Check GitHub Actions manually.")
+    # gh prints the URL of the run it started; a recent gh is needed for that
+    run_id = _run_id_from_dispatch(result.stdout + result.stderr)
+    if run_id is None:
+        message = (
+            "`gh workflow run` didn't report the run it started; a recent gh "
+            "does. Find the run in GitHub Actions, then use --download <run id>."
+        )
+        if args.wait:
+            sys.exit(f"Error: {message}")
+        print(f"Warning: {message}")
         sys.exit(0)
     print(f"Run ID: {run_id}")
     print(f"To download results later, run:")
@@ -222,34 +229,10 @@ def dispatch_online(args, run_args=()):
     _print_summary(results_dir, args.config)
 
 
-def _poll_for_run_id(gh, branch, max_attempts=10, interval=5):
-    """Poll `gh run list` to find the most recent in-progress run on the branch."""
-    for attempt in range(max_attempts):
-        if attempt > 0:
-            time.sleep(interval)
-        result = subprocess.run(
-            [
-                gh,
-                "run",
-                "list",
-                "--workflow",
-                "genai-scorecard.yaml",
-                "--branch",
-                branch,
-                "--limit",
-                "1",
-                "--json",
-                "databaseId,status",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            continue
-        runs = json.loads(result.stdout)
-        if runs and runs[0]["status"] in ("queued", "in_progress"):
-            return runs[0]["databaseId"]
-    return None
+def _run_id_from_dispatch(output):
+    """The run ID in the run URL that `gh workflow run` printed, or None."""
+    match = re.search(r"/actions/runs/(\d+)", output)
+    return int(match.group(1)) if match else None
 
 
 # ---------------------------------------------------------------------------

@@ -60,13 +60,7 @@ def plan(recipes_dir, rows, models, collect, variants, repo_root=REPO_ROOT):
     evaluates) and doc (the config to run)."""
     if collect not in ("missing", "all"):
         raise ValueError(f"collect must be 'missing' or 'all', not {collect!r}")
-    pages = {"both": ["onnx", "torch"], "onnx": ["onnx"], "torch": ["torch"]}.get(
-        variants
-    )
-    if pages is None:
-        raise ValueError(
-            f"variants must be 'both', 'onnx' or 'torch', not {variants!r}"
-        )
+    pages = scorecard_ci.frameworks(variants)
 
     recipes = []
     for path in sorted(Path(recipes_dir).rglob("*.yaml")):

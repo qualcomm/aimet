@@ -291,6 +291,7 @@ def test_main_writes_configs_plan_and_github_outputs(repo, tmp_path, monkeypatch
     assert json.loads(outputs["matrix"])["include"][1] == {
         "id": "torch.model-b.pcq_seqmse",
         "variant": "torch",
+        "item_id": "torch.model-b.pcq_seqmse",
     }
     assert (
         yaml.safe_load((out / "fp32.model-b.yaml").read_text())["model"]["model_id"]

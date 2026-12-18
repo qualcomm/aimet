@@ -1,8 +1,9 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Tests for scripts/all/plan_suite_items.py, which splits a regression suite
-into one GPU job per config per framework. Need only pyyaml."""
+"""Tests for scripts/all/plan_suite_items.py, which plans a suite run's GPU jobs:
+one per config per framework for the regression suites, one per framework for
+acceptance. Need only pyyaml."""
 
 import importlib.util
 import json
@@ -95,6 +96,7 @@ def test_main_writes_configs_and_github_outputs(nightly, tmp_path, monkeypatch):
     assert json.loads(outputs["matrix"])["include"][4] == {
         "id": "onnx.model-b.analysis",
         "variant": "onnx",
+        "item_id": "onnx.model-b.analysis",
     }
     assert (tmp_path / "out" / "torch.model-a.fp32.yaml").exists()
     assert not (tmp_path / "out" / "plan.json").exists()
@@ -114,3 +116,24 @@ def test_real_suites_plan_one_job_per_config_and_framework(name):
     assert all(
         i["config"].startswith(f"GenAILab/configs/regression/{name}/") for i in items
     )
+
+
+def test_acceptance_is_one_job_per_framework_running_every_config():
+    items = suite.plan_suite("acceptance")
+    assert [(i["id"], i["variant"]) for i in items] == [
+        ("onnx.acceptance", "onnx"),
+        ("torch.acceptance", "torch"),
+    ]
+    files = sorted(suite.ACCEPTANCE_DIR.rglob("*.yaml"), key=lambda p: p.as_posix())
+    docs = list(yaml.safe_load_all(items[0]["text"]))
+    assert docs == [yaml.safe_load(f.read_text()) for f in files]
+    assert items[0]["text"] == items[1]["text"]
+    # The only job of each variant, so its artifact keeps the per-variant name
+    assert {
+        e["item_id"] for e in json.loads(suite.scorecard_ci.matrix(items))["include"]
+    } == {""}
+
+
+def test_models_only_applies_to_the_regression_suites():
+    with pytest.raises(ValueError, match="only applies to the regression"):
+        suite.plan_suite("acceptance", models="qwen3-0.6b")
