@@ -47,10 +47,10 @@ def uv_env(venv_path: Path) -> dict[str, str]:
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     if on_windows() or on_macos():
         # setup-uv-env's own `uv venv`/`uv pip` calls on these runners pass
-        # --native-tls to read certs from the platform store (Windows) or
+        # --system-certs to read certs from the platform store (Windows) or
         # Keychain (macOS); match that here so uv calls made by this script
         # don't hit TLS failures the composite action's calls wouldn't.
-        env["UV_NATIVE_TLS"] = "1"
+        env["UV_SYSTEM_CERTS"] = "1"
     return env
 
 
