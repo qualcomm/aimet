@@ -177,10 +177,15 @@ def _candidate_losses_both_ways(
                 layer.node.name: seq_mse._get_min_and_max_for_candidate_selection(layer)
             }
             by_inference = seq_mse._candidate_losses_by_inference(
-                [layer], initial_min_max, sim_inputs, progress, F.mse_loss
+                seq_mse._ir_model,
+                [layer],
+                initial_min_max,
+                sim_inputs,
+                progress,
+                F.mse_loss,
             )
             by_hessian = seq_mse._candidate_losses_by_hessian(
-                [layer], initial_min_max, sim_inputs, progress
+                seq_mse._ir_model, [layer], initial_min_max, sim_inputs, progress
             )
     name = layer.node.name
     return torch.stack(by_inference[name]).cpu(), torch.stack(by_hessian[name]).cpu()
@@ -273,9 +278,9 @@ def test_unsupported_layer_falls_back_to_mse(monkeypatch):
     calls = {"inference": [], "hessian": []}
 
     def spy(kind, method):
-        def wrapper(self, layers, *args, **kwargs):
+        def wrapper(self, model, layers, *args, **kwargs):
             calls[kind].extend(layer.node.name for layer in layers)
-            return method(self, layers, *args, **kwargs)
+            return method(self, model, layers, *args, **kwargs)
 
         return wrapper
 

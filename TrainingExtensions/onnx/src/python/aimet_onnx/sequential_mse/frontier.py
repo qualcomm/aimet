@@ -16,8 +16,9 @@ masks, RoPE tables, embeddings) are not part of the frontier; they are recompute
 inputs when needed.
 """
 
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set
+import itertools
+from dataclasses import dataclass, field
+from typing import Collection, Dict, Iterable, Iterator, List, Optional, Set
 
 import onnx_ir
 
@@ -29,6 +30,9 @@ from aimet_onnx.spinquant import is_online_rotation_op
 SUPPORTED_MODULES = ("Conv", "Gemm", "MatMul")
 
 _QUANTIZER_OP_TYPE = "QcQuantizeOp"
+
+# Cond value -> the If branch it takes
+_BRANCHES = {True: "then_branch", False: "else_branch"}
 
 _logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.SeqMse)
 
@@ -49,17 +53,53 @@ class SeqMseLayer:
 
 @dataclass
 class FrontierPlan:
-    """Levels of layers, and the block of tensors to sample for each level.
+    """Levels of layers and If steps, and the block of tensors to sample for each level.
 
     :ivar levels: Per level, its layers in graph order.
     :ivar block_inputs: Per level, the tensors to sample: the activation inputs of the level's
-        layers first, then the frontier tensors to cache for later levels.
-    :ivar block_outputs: Per level, the outputs of the level's layers.
+        layers first, then the inputs of its If steps, then the frontier tensors to cache for
+        later levels.
+    :ivar block_outputs: Per level, the outputs of the level's layers and If steps.
+    :ivar if_steps: Per level, its If steps in graph order.
     """
 
     levels: List[List[SeqMseLayer]]
     block_inputs: List[List[str]]
     block_outputs: List[List[str]]
+    if_steps: List[List["IfStep"]]
+
+    def all_levels(self) -> Iterator[List[SeqMseLayer]]:
+        """The levels of this plan, then those of its If steps' branches, recursively."""
+        yield from self.levels
+        for step in itertools.chain.from_iterable(self.if_steps):
+            for branch in step.branches.values():
+                yield from branch.plan.all_levels()
+
+
+@dataclass
+class BranchPlan:
+    """An If branch as a model of its own (see :func:`branch_model`), and its plan."""
+
+    model: onnx_ir.Model
+    plan: FrontierPlan
+
+
+@dataclass
+class IfStep:
+    """An If whose branches hold layers, directly or in nested Ifs.
+
+    It takes a level like a layer. At that level, each of its branches is optimized as a model
+    of its own, on the calibration samples that take it.
+
+    :ivar node: The If node.
+    :ivar inputs: Its cond, then the tensors its branches read from the graph, except those
+        computed from initializers only. Each is named as the input of its quantizer, if any.
+    :ivar branches: Cond value -> plan of the branch it takes, for the branches with layers.
+    """
+
+    node: onnx_ir.Node
+    inputs: List[str]
+    branches: Dict[bool, BranchPlan] = field(default_factory=dict)
 
 
 def _layer_weight(node: onnx_ir.Node) -> Optional[onnx_ir.Value]:
@@ -185,24 +225,42 @@ def plan_frontier(
     never cached both.
 
     Only the top-level graph is planned: layers inside control-flow bodies are not optimized,
-    since a body runs as a whole inside its op.
+    since a body runs as a whole inside its op. The exception is an If whose branches hold
+    layers: it is an :class:`IfStep`, which takes a level like a layer, and whose branches
+    :func:`plan_model` plans as models of their own.
 
     :param graph: Topologically sorted graph the layers are in, e.g. the sim's.
     :param layers: Layers to optimize. Layers that are not top-level nodes of ``graph`` are
-        left out of the plan.
+        left out of the plan, but make the If whose branches hold them an If step.
     :param weighted_op_names: Names of the ops with a weight that are not optimized, e.g.
         excluded layers. Tensors downstream of them are cached rather than recomputed.
     :return: The plan.
     """
     nodes = list(graph)
     node_names = {node.name for node in nodes}
-    skipped = [layer.node.name for layer in layers if layer.node.name not in node_names]
-    if skipped:
-        _logger.debug("Not optimizing layers outside the top-level graph: %s", skipped)
+    layer_names = {layer.node.name for layer in layers}
     layer_of = {
         layer.node.name: layer for layer in layers if layer.node.name in node_names
     }
-    weighted = set(layer_of) | set(weighted_op_names)
+    step_nodes = [node for node in nodes if _is_if_step(node, layer_names)]
+    in_steps = {
+        inner.name
+        for node in step_nodes
+        for branch in _BRANCHES.values()
+        for inner in onnx_ir.traversal.RecursiveGraphIterator(
+            node.attributes[branch].as_graph()
+        )
+    }
+    skipped = [
+        layer.node.name
+        for layer in layers
+        if layer.node.name not in node_names and layer.node.name not in in_steps
+    ]
+    if skipped:
+        _logger.debug("Not optimizing layers in control-flow bodies: %s", skipped)
+    # Layers and If steps
+    optimized = set(layer_of) | {node.name for node in step_nodes}
+    weighted = optimized | set(weighted_op_names)
 
     def _values_read(node: onnx_ir.Node) -> List[onnx_ir.Value]:
         return [inp for inp in node.inputs if inp is not None] + outer_scope_values(
@@ -215,38 +273,53 @@ def plan_frontier(
     value_level: Dict[onnx_ir.Value, int] = {}
     # Values that a weighted op is upstream of
     downstream_of_weight: Set[onnx_ir.Value] = set()
+    # Values computed from initializers only, e.g. the output of a weight's quantizer
+    static: Set[onnx_ir.Value] = set()
     consumers: Dict[onnx_ir.Value, List[onnx_ir.Node]] = {}
     for node in nodes:
         reads = _values_read(node)
         for value in reads:
             consumers.setdefault(value, []).append(node)
         depth[node] = max((value_level.get(value, 0) for value in reads), default=0)
-        out_level = depth[node] + (1 if node.name in layer_of else 0)
+        out_level = depth[node] + (1 if node.name in optimized else 0)
         is_downstream = node.name in weighted or any(
             value in downstream_of_weight for value in reads
         )
+        is_static_node = all(value in static or is_static(value) for value in reads)
         for out in node.outputs:
             value_level[out] = out_level
             if is_downstream:
                 downstream_of_weight.add(out)
+            if is_static_node:
+                static.add(out)
 
     def _out_level(node: onnx_ir.Node) -> int:
-        return depth[node] + (1 if node.name in layer_of else 0)
+        return depth[node] + (1 if node.name in optimized else 0)
 
     # Whether a node leads to a layer (or is one), visiting consumers before producers
     leads_to_layer: Dict[onnx_ir.Node, bool] = {}
     for node in reversed(nodes):
-        leads_to_layer[node] = node.name in layer_of or any(
+        leads_to_layer[node] = node.name in optimized or any(
             leads_to_layer.get(consumer, False)
             for out in node.outputs
             for consumer in consumers.get(out, [])
         )
 
-    layer_nodes = [node for node in nodes if node.name in layer_of]
-    num_levels = max((depth[node] for node in layer_nodes), default=-1) + 1
+    optimized_nodes = [node for node in nodes if node.name in optimized]
+    num_levels = max((depth[node] for node in optimized_nodes), default=-1) + 1
     levels: List[List[SeqMseLayer]] = [[] for _ in range(num_levels)]
-    for node in layer_nodes:
-        levels[depth[node]].append(layer_of[node.name])
+    if_steps: List[List[IfStep]] = [[] for _ in range(num_levels)]
+    for node in optimized_nodes:
+        if node.name in layer_of:
+            levels[depth[node]].append(layer_of[node.name])
+            continue
+        reads = [node.inputs[0]] + [
+            value
+            for value in outer_scope_values(node, graph)
+            if value not in static and not is_static(value)
+        ]
+        inputs = list(dict.fromkeys(_unquantized(value).name for value in reads))
+        if_steps[depth[node]].append(IfStep(node, inputs))
 
     frontier: List[Dict[str, None]] = [{} for _ in range(num_levels)]
     for node in nodes:
@@ -268,14 +341,131 @@ def plan_frontier(
 
     block_inputs = []
     block_outputs = []
-    for level, level_layers in enumerate(levels):
+    for level, (level_layers, steps) in enumerate(zip(levels, if_steps)):
         names = dict.fromkeys(
             name for layer in level_layers for name in layer.op_input_names
         )
+        names.update(dict.fromkeys(name for step in steps for name in step.inputs))
         names.update(frontier[level])
         block_inputs.append(list(names))
-        block_outputs.append([layer.op_output_names[0] for layer in level_layers])
-    return FrontierPlan(levels, block_inputs, block_outputs)
+        block_outputs.append(
+            [layer.op_output_names[0] for layer in level_layers]
+            + [out.name for step in steps for out in step.node.outputs]
+        )
+    return FrontierPlan(levels, block_inputs, block_outputs, if_steps)
+
+
+def plan_model(
+    model: onnx_ir.Model,
+    layers: List[SeqMseLayer],
+    weighted_op_names: Iterable[str] = (),
+) -> FrontierPlan:
+    """
+    Plan ``layers`` on the graph of ``model`` with :func:`plan_frontier`, and the branches of
+    its If steps that hold layers on models of their own (:func:`branch_model`), recursively.
+
+    Sorts the graph of ``model`` first: planning needs a sorted graph, and the sim appends its
+    quantizers to the end of the graph that defines their tensors.
+
+    :param model: Model the layers are in, e.g. the sim's.
+    :param layers: Layers to optimize.
+    :param weighted_op_names: See :func:`plan_frontier`.
+    :return: The plan.
+    """
+    onnx_ir.passes.common.TopologicalSortPass().call(model)
+    weighted_op_names = list(weighted_op_names)
+    plan = plan_frontier(model.graph, layers, weighted_op_names)
+    layer_of = {layer.node.name: layer for layer in layers}
+    for step in itertools.chain.from_iterable(plan.if_steps):
+        for takes, name in _BRANCHES.items():
+            branch = step.node.attributes[name].as_graph()
+            if not _holds_layer(branch, layer_of.keys()):
+                continue
+            branch_layers = [
+                layer_of[node.name]
+                for node in onnx_ir.traversal.RecursiveGraphIterator(branch)
+                if node.name in layer_of
+            ]
+            sub = branch_model(model, step, name)
+            step.branches[takes] = BranchPlan(
+                sub, plan_model(sub, branch_layers, weighted_op_names)
+            )
+    return plan
+
+
+def branch_model(model: onnx_ir.Model, step: IfStep, branch: str) -> onnx_ir.Model:
+    """
+    The branch ``branch`` of If step ``step`` of ``model``'s graph, as a model of its own
+    whose inputs are the ``step.inputs`` the branch reads.
+
+    The tensors the branch reads that are computed from initializers only, e.g. the output of
+    a weight's quantizer, are computed in the model, so that its layers' weights stay static.
+    So are the quantizers of its inputs, so that they are named as in the plan. The model
+    shares the tensors of ``model``, and so its quantizers.
+
+    :param model: Model with ``step`` in its graph.
+    :param step: If step.
+    :param branch: "then_branch" or "else_branch".
+    :return: The branch as a model.
+    """
+    graph = model.graph
+    body = step.node.attributes[branch].as_graph()
+    dynamic = set(step.inputs)
+    inputs: Dict[onnx_ir.Value, None] = {}
+    initializers: Dict[onnx_ir.Value, None] = {}
+    # Nodes of graph to copy into the model, each after its producers
+    nodes: Dict[onnx_ir.Node, None] = {}
+
+    def visit(value: onnx_ir.Value):
+        producer = value.producer()
+        if value in inputs or value in initializers or producer in nodes:
+            return
+        if value.is_initializer():
+            initializers[value] = None
+        elif producer is None or (
+            producer.op_type != _QUANTIZER_OP_TYPE
+            and _unquantized(value).name in dynamic
+        ):
+            inputs[value] = None
+        else:
+            for inp in producer.inputs:
+                if inp is not None:
+                    visit(inp)
+            nodes[producer] = None
+
+    for inner in onnx_ir.traversal.RecursiveGraphIterator(body):
+        for value in inner.inputs:
+            if value is not None and value.graph is graph:
+                visit(value)
+
+    view = onnx_ir.GraphView(
+        list(inputs),
+        list(body.outputs),
+        nodes=[*nodes, *body],
+        initializers=[*initializers, *body.initializers.values()],
+        opset_imports=graph.opset_imports,
+        name=f"{step.node.name}/{branch}",
+    )
+    return onnx_ir.Model(
+        view.clone(),
+        ir_version=model.ir_version,
+        functions=list(model.functions.values()),
+    )
+
+
+def _is_if_step(node: onnx_ir.Node, layer_names: Collection[str]) -> bool:
+    """Whether ``node`` is an If whose branches hold a layer, directly or in nested Ifs."""
+    return node.op_type == "If" and any(
+        _holds_layer(node.attributes[branch].as_graph(), layer_names)
+        for branch in _BRANCHES.values()
+    )
+
+
+def _holds_layer(graph: onnx_ir.Graph, layer_names: Collection[str]) -> bool:
+    """Whether ``graph`` holds a layer, directly or in the branches of its Ifs."""
+    return any(
+        node.name in layer_names or _is_if_step(node, layer_names) for node in graph
+    )
 
 
 def _unquantized(value: onnx_ir.Value) -> onnx_ir.Value:

@@ -16,6 +16,7 @@ import onnx_ir
 import torch
 
 from aimet_onnx.common.utils import AimetLogger
+from aimet_onnx.ir_utils import get_weight_value
 from aimet_onnx.prepare_passes.fix_node_names_in_dynamo_exported_onnx import (
     _get_name_from_metadata,
 )
@@ -36,14 +37,24 @@ def display_name(node: onnx_ir.Node) -> str:
     TorchScript exports name nodes by module path already (``/features.3/conv/Conv``), so
     that name is used as is. Dynamo exports name them ``node_linear_12`` but record the path
     in ``namespace`` metadata, so the path is shown followed by the node's name in the graph:
-    ``layers.0.mlp.down_proj [node_linear_12]``.
+    ``layers.0.mlp.down_proj [node_linear_12]``. A node in an If branch records only its path
+    within the branch, none for a weight called functionally (e.g. an expert's), so its path
+    is taken from its weight's name: ``experts.0.gate_proj.weight`` -> ``experts.0.gate_proj``.
     """
     name = node.name
     if not name.startswith("/"):
-        path = _get_name_from_metadata(node)
+        path = _get_name_from_metadata(node) or _path_from_weight(node)
         if path:
             return f"{_module_path(path)} [{name}]"
     return name
+
+
+def _path_from_weight(node: onnx_ir.Node) -> Optional[str]:
+    """``/a.b/MatMul`` for a MatMul (or Gemm, Conv) with weight ``a.b.weight``, else None."""
+    weight, _ = get_weight_value(node)
+    if weight is None or not weight.name.endswith(".weight"):
+        return None
+    return f"/{weight.name.removesuffix('.weight')}/{node.op_type}"
 
 
 def _module_path(name: str) -> str:

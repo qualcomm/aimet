@@ -7,7 +7,17 @@
 
 # pylint: disable=no-name-in-module, ungrouped-imports, too-many-lines
 
-from typing import Callable, List, Dict, Collection, Iterable, Union, Tuple, Optional
+from typing import (
+    Callable,
+    List,
+    Dict,
+    Collection,
+    Iterable,
+    Union,
+    Tuple,
+    Optional,
+    Set,
+)
 from collections import defaultdict
 from dataclasses import dataclass
 from contextlib import contextmanager
@@ -42,14 +52,19 @@ from aimet_onnx.utils import (
     _run_session_to_numpy,
 )
 from aimet_onnx.blockwise_sampler import BlockwiseSampler, SamplingPlan
-from aimet_onnx.ir_utils import get_weight_value, static_tensor
+from aimet_onnx.ir_utils import (
+    body_initializers,
+    get_constant_as_array,
+    get_weight_value,
+    static_tensor,
+)
 from aimet_onnx.sequential_mse.frontier import (
     FrontierPlan,
     SeqMseLayer,
     find_layers,
     get_weight_name,
     is_supported_op,
-    plan_frontier,
+    plan_model,
     resolve_nodes_to_exclude,
 )
 from aimet_onnx.sequential_mse.hessian import (
@@ -212,9 +227,15 @@ class SequentialMse:
             _temporarily_disable_block_grouping(self.sim),
             _use_min_max_quant_scheme(quantizers_to_optimize),
         ):
-            self.sim._compute_param_encodings(
-                dummy_input=self._inputs[0], overwrite=False
-            )
+            # One input sample need not run every If branch, so the params declared in branches
+            # are left out of its forward pass. Those optimized here are initialized from their
+            # values instead, which is what a forward pass computes for a weight.
+            branch_params = self._if_branch_params()
+            self._init_encodings_from_values(plan, branch_params)
+            with disable_quantizers(self.sim, branch_params):
+                self.sim._compute_param_encodings(
+                    dummy_input=self._inputs[0], overwrite=False
+                )
 
             with (
                 disable_quantizers(
@@ -250,21 +271,51 @@ class SequentialMse:
 
     def _get_quantizer_names_to_optimize(self, plan: FrontierPlan) -> List[str]:
         """
-        Get list of enabled param quantizer names of the layers the plan optimizes
-        (top-level only). Layers inside control-flow bodies are not optimized, so their
-        param quantizers are not listed here.
+        Get list of enabled param quantizer names of the layers the plan optimizes, including
+        those in the branches of its If steps. Other layers inside control-flow bodies are not
+        optimized, so their param quantizers are not listed here.
 
         :param plan: Frontier plan whose levels give the layers to optimize
         :return Returns the param quantizer names of the layers the plan optimizes.
         """
         param_quantizer_names = []
-        for layer in (layer for level in plan.levels for layer in level):
+        for layer in itertools.chain.from_iterable(plan.all_levels()):
             name = get_weight_name(layer.node)
             quantizer = self.sim.qc_quantize_op_dict.get(name)
             if quantizer and quantizer.enabled:
                 param_quantizer_names.append(name)
 
         return param_quantizer_names
+
+    def _if_branch_params(self) -> Set[str]:
+        """Names of the params the sim quantizes that are declared in If branches, at any depth."""
+        param_names = set(self.sim.param_names)
+        return {
+            name
+            for node in self._ir_model.graph.all_nodes()
+            if node.op_type == "If"
+            for name in body_initializers(node)
+            if name in param_names
+        }
+
+    def _init_encodings_from_values(self, plan: FrontierPlan, names: Collection[str]):
+        """
+        Initialize the encodings of the weights in ``names`` that the plan optimizes from their
+        values, unless already initialized.
+
+        :param plan: Frontier plan whose levels give the layers to optimize
+        :param names: Names of the weights to initialize
+        """
+        for layer in itertools.chain.from_iterable(plan.all_levels()):
+            name = get_weight_name(layer.node)
+            quantizer = self.sim.qc_quantize_op_dict[name]
+            if name not in names or not quantizer.enabled or quantizer.is_initialized():
+                continue
+            weight, _ = get_weight_value(layer.node)
+            quantizer.reset_encoding_stats()
+            quantizer.update_encoding_stats(get_constant_as_array(weight))
+            quantizer.compute_encodings()
+            quantizer.op_mode = TensorQuantizerOpMode.quantizeDequantize
 
     @contextmanager
     def _disable_subgraph_quantizers(self, model: onnx.ModelProto):
@@ -512,6 +563,7 @@ class SequentialMse:
 
     def _run_seq_mse(
         self,
+        model: onnx_ir.Model,
         layers: List[SeqMseLayer],
         progress: SeqMseProgress,
         sim_inputs: Dict[str, List[np.ndarray]],
@@ -519,6 +571,7 @@ class SequentialMse:
         """
         Run Sequential MSE for all the layers of one level.
 
+        :param model: Model the layers are in: the sim's, or one of its If branches.
         :param layers: Layers of the level.
         :param progress: Progress report of the run this group belongs to.
         :param sim_inputs: Input name -> its array per calibration sample, for every input of
@@ -538,12 +591,13 @@ class SequentialMse:
             "Only symmetric quantsim inputs ('symqt') are supported."
         )
         total_loss = self._candidate_losses(
-            layers, initial_min_max, sim_inputs, progress
+            model, layers, initial_min_max, sim_inputs, progress
         )
         self._select_and_freeze(layers, total_loss, initial_min_max, progress)
 
     def _candidate_losses(
         self,
+        model: onnx_ir.Model,
         layers: List[SeqMseLayer],
         initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
         sim_inputs: Dict[str, List[np.ndarray]],
@@ -552,6 +606,7 @@ class SequentialMse:
         """
         Compute the loss of every candidate with the method params.loss_fn selects.
 
+        :param model: Model the layers are in: the sim's, or one of its If branches.
         :param layers: Layers of the level.
         :param initial_min_max: Initial (min, max) per layer name.
         :param sim_inputs: Input name -> its array per calibration sample, for every input of
@@ -561,6 +616,7 @@ class SequentialMse:
         """
         if self.params.loss_fn in self._OUTPUT_LOSSES:
             return self._candidate_losses_by_inference(
+                model,
                 layers,
                 initial_min_max,
                 sim_inputs,
@@ -591,6 +647,7 @@ class SequentialMse:
             }
             total_loss.update(
                 self._candidate_losses_by_inference(
+                    model,
                     fallback_layers,
                     initial_min_max,
                     fallback_inputs,
@@ -601,7 +658,7 @@ class SequentialMse:
         if hessian_layers:
             total_loss.update(
                 self._candidate_losses_by_hessian(
-                    hessian_layers, initial_min_max, sim_inputs, progress
+                    model, hessian_layers, initial_min_max, sim_inputs, progress
                 )
             )
         return total_loss
@@ -660,6 +717,7 @@ class SequentialMse:
 
     def _candidate_losses_by_hessian(
         self,
+        model: onnx_ir.Model,
         layers: List[SeqMseLayer],
         initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
         sim_inputs: Dict[str, List[np.ndarray]],
@@ -671,6 +729,7 @@ class SequentialMse:
         cached inputs. This equals the mse loss on the layer outputs (up to Gemm's alpha^2, the
         same for every candidate), without running the layers.
 
+        :param model: Model the layers are in: the sim's, or one of its If branches.
         :param layers: Layers of the level that the hessian loss supports.
         :param initial_min_max: Initial (min, max) per layer name.
         :param sim_inputs: Input name -> its array per calibration sample, for every input of
@@ -683,10 +742,10 @@ class SequentialMse:
         # The sim's own quantizers of the weights, run in a session of their own, give exactly
         # the weights the sim computes with, on the device it runs on.
         quantized_names = [
-            _weight_quantizer_output(self._ir_model.graph, get_weight_name(layer.node))
+            _weight_quantizer_output(model.graph, get_weight_name(layer.node))
             for layer in layers
         ]
-        subgraph_path = self._split_onnx_graph([], quantized_names)
+        subgraph_path = self._split_onnx_graph([], quantized_names, model)
         total_loss = defaultdict(list)
         with self._create_session(subgraph_path) as session:
             device = get_torch_device(session)
@@ -737,6 +796,7 @@ class SequentialMse:
 
     def _candidate_losses_by_inference(
         self,
+        model: onnx_ir.Model,
         layers: List[SeqMseLayer],
         initial_min_max: Dict[str, Tuple[np.ndarray, np.ndarray]],
         sim_inputs: Dict[str, List[np.ndarray]],
@@ -747,6 +807,7 @@ class SequentialMse:
         Compute the reconstruction loss of every candidate by running the subgraph of the
         layers with full-precision and with candidate-quantized weights.
 
+        :param model: Model the layers are in: the sim's, or one of its If branches.
         :param layers: Layers of the level.
         :param initial_min_max: Initial (min, max) per layer name.
         :param sim_inputs: Input name -> its array per calibration sample, for every input of
@@ -792,7 +853,9 @@ class SequentialMse:
             return subgraph_inputs, subgraph_outputs
 
         subgraph_inp_names, subgraph_outs_names = _get_layer_io_names(layers)
-        subgraph_path = self._split_onnx_graph(subgraph_inp_names, subgraph_outs_names)
+        subgraph_path = self._split_onnx_graph(
+            subgraph_inp_names, subgraph_outs_names, model
+        )
         subgraph_model = onnx.load_model(subgraph_path, load_external_data=False)
 
         # Transform graph for bq/lpbq quantizers
@@ -1025,7 +1088,12 @@ class SequentialMse:
 
         return all_out_shapes, all_out_dtypes
 
-    def _split_onnx_graph(self, input_names: List[str], output_names: List[str]) -> str:
+    def _split_onnx_graph(
+        self,
+        input_names: List[str],
+        output_names: List[str],
+        model: Optional[onnx_ir.Model] = None,
+    ) -> str:
         """
         Splits the onnx graph from input names to output names. The subgraph references the
         external data of the saved model.
@@ -1035,10 +1103,13 @@ class SequentialMse:
 
         :param input_names: input names of split graph
         :param output_names: output names of split graph
+        :param model: Model to split: the sim's (default), or one of its If branches.
         :return: path to the subgraph
         """
+        if model is None:
+            model = self._ir_model
         graph = onnx_ir.convenience.extract(
-            self._ir_model.graph, list(input_names), list(output_names)
+            model.graph, list(input_names), list(output_names)
         )
         # ORT requires every graph input and output to have a type.
         for value in itertools.chain(graph.inputs, graph.outputs):
@@ -1046,10 +1117,10 @@ class SequentialMse:
                 value.dtype = onnx_ir.DataType.from_numpy(
                     self.sim.activation_dtypes[value.name]
                 )
-        model = onnx_ir.Model(
+        split = onnx_ir.Model(
             graph,
-            ir_version=self._ir_model.ir_version,
-            functions=list(self._ir_model.functions.values()),
+            ir_version=model.ir_version,
+            functions=list(model.functions.values()),
         )
         with tempfile.NamedTemporaryFile(
             suffix=".onnx", dir=self._model_dir.name, delete=False
@@ -1058,7 +1129,7 @@ class SequentialMse:
 
         # self._ir_model's initializers reference model.onnx.data, so saving without
         # external_data= writes only those references; keep splits in this directory.
-        onnx_ir.save(model, subgraph_path)
+        onnx_ir.save(split, subgraph_path)
         return subgraph_path
 
     def _frontier_traversal(self, plan: FrontierPlan, names_to_optimize: List[str]):
@@ -1070,57 +1141,109 @@ class SequentialMse:
         :param plan: Frontier plan giving the levels to optimize and the tensors to sample
         :param names_to_optimize: Param quantizer names optimized by seq mse
         """
-        _logger.debug(
-            "Frontier sampling plan: %d levels, block inputs %s",
-            len(plan.levels),
-            plan.block_inputs,
-        )
-        sampler = BlockwiseSampler(
-            self._ir_model,
-            SamplingPlan(self._ir_model.graph, plan.block_inputs, plan.block_outputs),
-            self._inputs,
-            self.sim.providers,
-            may_update=functools.partial(
-                _is_unfrozen, set(names_to_optimize), self.sim.qc_quantize_op_dict
-            ),
-            session_options=self.sim._ort_session_options,  # pylint: disable=protected-access
-        )
         progress = SeqMseProgress(
-            [[layer.node for layer in level] for level in plan.levels],
+            [[layer.node for layer in level] for level in plan.all_levels() if level],
             num_candidates=self.params.num_candidates,
             num_batches=len(self._inputs),
             loss_fn=self.params.loss_fn,
             excluded=self._excluded_weight_names(),
         )
+        may_update = functools.partial(
+            _is_unfrozen, set(names_to_optimize), self.sim.qc_quantize_op_dict
+        )
 
         # The summary still reports what was done if a group fails
         try:
-            for idx, level in enumerate(plan.levels):
-                progress.start_phase("cache inputs")
-                samples = sampler.sample_block(idx)
-                position = {name: i for i, name in enumerate(plan.block_inputs[idx])}
-                # Each layer's subgraph is split on its first activation input
-                sim_inputs = {
-                    layer.op_input_names[0]: [
-                        sample[position[layer.op_input_names[0]]] for sample in samples
-                    ]
-                    for layer in level
-                }
-                del samples
-                self._run_seq_mse(level, progress, sim_inputs)
-                # Free this level's inputs so the next level's sampling doesn't hold two levels
-                del sim_inputs
+            self._optimize(self._ir_model, plan, self._inputs, may_update, progress)
         finally:
             progress.finish()
+
+    def _optimize(
+        self,
+        model: onnx_ir.Model,
+        plan: FrontierPlan,
+        inputs: List[Dict[str, np.ndarray]],
+        may_update: Callable[[str], bool],
+        progress: SeqMseProgress,
+    ):
+        """
+        Optimize the layers of ``plan`` on ``model`` level by level. At an If step's level, each
+        of its branches with layers is optimized the same way, as a model of its own, on the
+        samples that take it.
+
+        :param model: Model the plan is of: the sim's, or one of its If branches
+        :param plan: Frontier plan of ``model``
+        :param inputs: Samples of the inputs of ``model``
+        :param may_update: Whether sequential MSE may still change an initializer's encodings
+        :param progress: Progress report of the run
+        """
+        _logger.debug(
+            "Frontier sampling plan of %s: %d levels, block inputs %s",
+            model.graph.name,
+            len(plan.levels),
+            plan.block_inputs,
+        )
+        sampler = BlockwiseSampler(
+            model,
+            SamplingPlan(model.graph, plan.block_inputs, plan.block_outputs),
+            inputs,
+            self.sim.providers,
+            may_update=may_update,
+            session_options=self.sim._ort_session_options,  # pylint: disable=protected-access
+        )
+        for idx, (level, steps) in enumerate(zip(plan.levels, plan.if_steps)):
+            progress.start_phase("cache inputs")
+            samples = sampler.sample_block(idx)
+            position = {name: i for i, name in enumerate(plan.block_inputs[idx])}
+            # Each layer's subgraph is split on its first activation input
+            sim_inputs = {
+                layer.op_input_names[0]: [
+                    sample[position[layer.op_input_names[0]]] for sample in samples
+                ]
+                for layer in level
+            }
+            branches = [
+                (
+                    step,
+                    takes,
+                    branch,
+                    [
+                        {
+                            value.name: sample[position[value.name]]
+                            for value in branch.model.graph.inputs
+                        }
+                        for sample in samples
+                        if bool(sample[position[step.inputs[0]]].reshape(-1)[0])
+                        == takes
+                    ],
+                )
+                for step in steps
+                for takes, branch in step.branches.items()
+            ]
+            del samples
+            if level:
+                self._run_seq_mse(model, level, progress, sim_inputs)
+            # Free this level's inputs so the next level's sampling doesn't hold two levels
+            del sim_inputs
+            for step, takes, branch, branch_inputs in branches:
+                if not branch_inputs:
+                    raise RuntimeError(
+                        f"No input sample runs {'then' if takes else 'else'}_branch of If "
+                        f"node {step.node.name}, so sequential MSE can't optimize the weights "
+                        "in it. Optimize with inputs that run every branch of every If, e.g. "
+                        "for MoE experts, force every expert active."
+                    )
+                self._optimize(
+                    branch.model, branch.plan, branch_inputs, may_update, progress
+                )
+            del branches
 
     def _frontier_plan(self) -> FrontierPlan:
         """Levels of the layers to optimize, and the tensors to sample for each level."""
         layers = find_layers(_sim_nodes(self.sim), self._nodes_to_exclude)
         layer_names = {layer.node.name for layer in layers}
-        # SamplingPlan needs a sorted graph, and the sim appends its quantizers to the end
-        onnx_ir.passes.common.TopologicalSortPass().call(self._ir_model)
-        return plan_frontier(
-            self._ir_model.graph,
+        return plan_model(
+            self._ir_model,
             layers,
             weighted_op_names=[
                 node.name

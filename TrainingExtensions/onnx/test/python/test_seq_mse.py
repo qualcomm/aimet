@@ -41,6 +41,7 @@ from aimet_onnx.sequential_mse.seq_mse import (
     _rechunk_seq_inputs,
     _compute_seq_chunk_size,
 )
+from aimet_onnx.sequential_mse.progress import display_name
 from aimet_onnx.sequential_mse.transform import (
     modify_graph_with_grouped_conv,
     modify_graph_with_grouped_linear,
@@ -859,6 +860,214 @@ def test_scan_reading_outer_activation(quantize_subgraphs):
     apply_seq_mse(sim, inputs, num_candidates=4)
     assert sim.qc_quantize_op_dict["w_pre"].is_encoding_frozen()
     assert sim.qc_quantize_op_dict["w_post"].is_encoding_frozen()
+
+
+def _if_sim(model):
+    with _quantize_subgraphs_enabled(True):
+        return QuantizationSimModel(
+            copy.deepcopy(model),
+            quant_scheme=QuantScheme.post_training_tf,
+            providers=["CPUExecutionProvider"],
+            default_param_bw=4,
+        )
+
+
+def _expert_samples(num_samples, routed):
+    """
+    Samples of predicated_experts_model in which expert 0 runs iff ``routed(i)`` and expert 1
+    always runs. The samples that skip expert 0 have a large first input feature, so that
+    optimizing w0 on them too would change its encodings.
+    """
+    samples = []
+    for i in range(num_samples):
+        x = np.random.randn(models_for_tests.DIM, models_for_tests.DIM)
+        if not routed(i):
+            x[:, 0] *= 100
+        samples.append(
+            {
+                "x": x.astype(np.float32),
+                "route0": np.array([routed(i)]),
+                "route1": np.array([True]),
+            }
+        )
+    return samples
+
+
+def _weight_encodings(sim, name):
+    return [(enc.min, enc.max) for enc in sim.qc_quantize_op_dict[name].get_encodings()]
+
+
+def test_if_steps_are_planned_with_their_branches():
+    """
+    When: A predicated MoE block, an If per expert, is planned
+    Then: Each If takes a level after the expert before it, whose sum it reads. It is sampled
+          on its cond and the tensors its branches read, but not on their static weights.
+          Only the then branches, which hold the weights, are planned, each on its own.
+    """
+    model = models_for_tests.predicated_experts_model()
+    sim = _if_sim(model)
+    seq_mse = SequentialMse(
+        model, sim, SeqMseParams(num_batches=1), _expert_samples(1, lambda i: True)
+    )
+    plan = seq_mse._frontier_plan()
+
+    assert plan.levels == [[], []]
+    assert [[step.inputs for step in steps] for steps in plan.if_steps] == [
+        [["route0", "x"]],
+        [["route1", "y0", "x"]],
+    ]
+    for steps, name in zip(plan.if_steps, ["t0_mm", "t1_mm"]):
+        (step,) = steps
+        assert list(step.branches) == [True]
+        branch_plan = step.branches[True].plan
+        levels = [[layer.node.name for layer in level] for level in branch_plan.levels]
+        assert levels == [[name]]
+    assert seq_mse._get_quantizer_names_to_optimize(plan) == ["w0", "w1"]
+
+
+@pytest.mark.parametrize("loss_fn", ["mse", "mse-hessian"])
+def test_if_branch_is_optimized_on_the_samples_that_take_it(loss_fn, monkeypatch):
+    """
+    When: Some samples skip expert 0 of a predicated MoE block, and all run expert 1
+    Then: Each expert's weight gets the encodings SeqMSE finds for it in the same block
+          written without If, on the samples that run the expert. The hessian loss scores
+          each expert on the model of its branch.
+    """
+    hessian_models = []
+    by_hessian = SequentialMse._candidate_losses_by_hessian
+
+    def spy(self, model, *args, **kwargs):
+        hessian_models.append(model.graph.name)
+        return by_hessian(self, model, *args, **kwargs)
+
+    monkeypatch.setattr(SequentialMse, "_candidate_losses_by_hessian", spy)
+
+    def run(sim, samples):
+        params = SeqMseParams(num_batches=None, num_candidates=8, loss_fn=loss_fn)
+        SequentialMse(None, sim, params, samples).apply_seq_mse_algo()
+
+    samples = _expert_samples(6, lambda i: i % 2 == 0)
+    sim = _if_sim(models_for_tests.predicated_experts_model())
+    run(sim, samples)
+    if loss_fn == "mse-hessian":
+        assert hessian_models == ["if_0/then_branch", "if_1/then_branch"]
+
+    def flat_encodings(flat_samples):
+        flat_sim = _if_sim(models_for_tests.flat_experts_model())
+        run(flat_sim, [{"x": s["x"]} for s in flat_samples])
+        return {name: _weight_encodings(flat_sim, name) for name in ("w0", "w1")}
+
+    routed = flat_encodings([s for s in samples if s["route0"][0]])
+    everything = flat_encodings(samples)
+    assert routed["w0"] != everything["w0"], "the test would be vacuous"
+    assert _weight_encodings(sim, "w0") == routed["w0"]
+    assert _weight_encodings(sim, "w1") == everything["w1"]
+
+
+@pytest.mark.parametrize("loss_fn", ["mse", "mse-hessian"])
+@pytest.mark.parametrize("nodes_to_exclude", [[], ["e_mm"]])
+def test_if_branch_weight_the_first_sample_skips(nodes_to_exclude, loss_fn):
+    """
+    When: The first sample, which SeqMSE first computes param encodings with, takes only the
+          then branch, but the samples run both branches, and w_else is declared in the else
+          branch
+    Then: SeqMSE optimizes the weights of both branches with either loss, or leaves w_else to
+          calibration if its layer is excluded, instead of raising that the else branch never
+          ran
+    """
+    samples = [
+        {
+            "x": np.random.randn(models_for_tests.DIM, models_for_tests.DIM).astype(
+                np.float32
+            ),
+            "cond": np.array([cond]),
+        }
+        for cond in (True, False)
+    ]
+    sim = _if_sim(models_for_tests.weighted_if_model())
+    params = SeqMseParams(num_batches=None, num_candidates=4, loss_fn=loss_fn)
+    SequentialMse(None, sim, params, samples, nodes_to_exclude).apply_seq_mse_algo()
+    assert sim.qc_quantize_op_dict["w_top"].is_encoding_frozen()
+    assert sim.qc_quantize_op_dict["w_else"].is_encoding_frozen() == (
+        not nodes_to_exclude
+    )
+
+
+def test_nested_if_branch_is_optimized_on_the_samples_that_take_both():
+    """
+    When: An If nested in the then branch of another holds a MatMul, and the samples take
+          every combination of the two conds
+    Then: The MatMul's weight gets the encodings SeqMSE finds for it on just the samples that
+          take both then branches
+    """
+    conds = [(i % 2 == 0, i % 4 < 2) for i in range(8)]
+    xs = []
+    for c0, c1 in conds:
+        x = np.random.randn(models_for_tests.DIM, models_for_tests.DIM)
+        # Optimizing w_in on the samples that skip it too would change its encodings
+        if not (c0 and c1):
+            x[:, 0] *= 100
+        xs.append(x.astype(np.float32))
+
+    def w_in_encodings(pairs):
+        sim = _if_sim(models_for_tests.nested_if_model())
+        samples = [
+            {"x": x, "c0": np.array([c0]), "c1": np.array([c1])}
+            for x, (c0, c1) in pairs
+        ]
+        apply_seq_mse(sim, samples, num_candidates=8)
+        assert sim.qc_quantize_op_dict["w_in"].is_encoding_frozen()
+        return _weight_encodings(sim, "w_in")
+
+    taking_both = [(x, c) for x, c in zip(xs, conds) if all(c)]
+    all_taking_both = [(x, (True, True)) for x in xs]
+    expected = w_in_encodings(taking_both)
+    assert w_in_encodings(all_taking_both) != expected, "the test would be vacuous"
+    assert w_in_encodings(list(zip(xs, conds))) == expected
+
+
+def test_if_branches_are_left_alone_without_subgraph_quantization():
+    """
+    When: Subgraph quantization is off (the default), and SeqMSE runs on an If whose branches
+          hold MatMuls, followed by a top-level MatMul, with samples that all take the then
+          branch
+    Then: As before If support, SeqMSE optimizes only the top-level weight, and doesn't
+          raise that no sample runs the else branch
+    """
+    model = models_for_tests.weighted_if_then_matmul_model()
+    sim = QuantizationSimModel(
+        copy.deepcopy(model),
+        quant_scheme=QuantScheme.post_training_tf,
+        providers=["CPUExecutionProvider"],
+        default_param_bw=4,
+    )
+    assert "w_else" not in sim.qc_quantize_op_dict
+    samples = [
+        {
+            "x": np.random.randn(models_for_tests.DIM, models_for_tests.DIM).astype(
+                np.float32
+            ),
+            "cond": np.array([True]),
+        }
+        for _ in range(2)
+    ]
+    apply_seq_mse(sim, samples, num_candidates=4)
+    frozen = [
+        name for name, q in sim.qc_quantize_op_dict.items() if q.is_encoding_frozen()
+    ]
+    assert frozen == ["w_post"]
+
+
+def test_if_branch_with_weights_that_no_sample_takes_raises():
+    """
+    When: No sample runs expert 0 of a predicated MoE block
+    Then: SeqMSE raises, rather than leave its weight unoptimized
+    """
+    sim = _if_sim(models_for_tests.predicated_experts_model())
+    with pytest.raises(
+        RuntimeError, match="No input sample runs then_branch of If node if_0"
+    ):
+        apply_seq_mse(sim, _expert_samples(2, lambda i: False), num_candidates=4)
 
 
 def test_seq_mse_with_large_split_length_input():
@@ -2976,6 +3185,37 @@ class TestSeqMseProgress:
         assert all("search" not in m for m in info_groups)
         debug_phases = [r.getMessage() for r in groups if r.levelno == logging.DEBUG]
         assert len(debug_phases) == 2 and all("search" in m for m in debug_phases)
+
+    @pytest.mark.parametrize(
+        "weight_name, expected",
+        [
+            (
+                "model.layers.0.mlp.experts.experts.0.gate_proj.weight",
+                "model.layers.0.mlp.experts.experts.0.gate_proj [node_linear_11]",
+            ),
+            ("onnx::MatMul_7", "node_linear_11"),
+        ],
+    )
+    def test_if_branch_layer_named_by_weight(self, weight_name, expected):
+        """
+        Given: A MatMul as the dynamo exporter writes it in an If branch, e.g. an expert's
+               gate_proj: its namespace is relative to the branch and holds no module path
+        When: It is named for the progress log
+        Then: Its module path comes from its weight's name if that is a module's ".weight",
+              so each expert can be told apart; otherwise its graph name is kept as is
+        """
+        weight = onnx_ir.Value(
+            name=weight_name,
+            const_value=onnx_ir.tensor(np.zeros((4, 4), dtype=np.float32)),
+        )
+        node = onnx_ir.Node(
+            "",
+            "MatMul",
+            [onnx_ir.Value(name="x"), weight],
+            name="node_linear_11",
+            metadata_props={"namespace": "linear: aten.linear.default"},
+        )
+        assert display_name(node) == expected
 
     def test_group_lines_keep_torchscript_names(self, caplog):
         """

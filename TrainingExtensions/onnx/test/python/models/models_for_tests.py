@@ -6280,6 +6280,93 @@ def weighted_if_model():
     )
 
 
+def weighted_if_then_matmul_model():
+    """
+    weighted_if_model followed by a top-level MatMul:
+
+        x -> pre(Relu) -> h
+        cond -> the_if -> y      then_branch: h, w_top  -> t_mm -> t_o
+                                 else_branch: h, w_else -> e_mm -> e_o   (w_else declared here)
+        y, w_post -> post_mm -> z
+    """
+    model = weighted_if_model()
+    graph = model.graph
+    w_post = np.random.default_rng(0).standard_normal((DIM, DIM)).astype(np.float32)
+    graph.initializer.append(numpy_helper.from_array(w_post, name="w_post"))
+    graph.node.append(
+        helper.make_node("MatMul", ["y", "w_post"], ["z"], name="post_mm")
+    )
+    del graph.output[:]
+    graph.output.append(_ti("z", [DIM, DIM]))
+    onnx.checker.check_model(model, full_check=True)
+    return model
+
+
+def nested_if_model():
+    """
+    An If in the then branch of another, whose then branch holds a MatMul and declares its
+    weight:
+
+        x -> pre(Relu) -> h
+        c0 -> outer_if -> y      then_branch: c1 -> inner_if -> i_o
+                                                  then_branch: h, w_in -> in_mm -> it_o
+                                                  else_branch: h -> in_neg(Neg) -> ie_o
+                                 else_branch: h -> o_neg(Neg) -> oe_o
+    """
+    w_in = np.random.default_rng(0).standard_normal((DIM, DIM)).astype(np.float32)
+    inner_if = helper.make_node(
+        "If",
+        ["c1"],
+        ["i_o"],
+        name="inner_if",
+        then_branch=helper.make_graph(
+            [helper.make_node("MatMul", ["h", "w_in"], ["it_o"], name="in_mm")],
+            "inner_then",
+            inputs=[],
+            outputs=[_ti("it_o", [DIM, DIM])],
+            initializer=[numpy_helper.from_array(w_in, name="w_in")],
+        ),
+        else_branch=helper.make_graph(
+            [helper.make_node("Neg", ["h"], ["ie_o"], name="in_neg")],
+            "inner_else",
+            inputs=[],
+            outputs=[_ti("ie_o", [DIM, DIM])],
+        ),
+    )
+    return _control_flow_model(
+        helper.make_graph(
+            [
+                helper.make_node("Relu", ["x"], ["h"], name="pre"),
+                helper.make_node(
+                    "If",
+                    ["c0"],
+                    ["y"],
+                    name="outer_if",
+                    then_branch=helper.make_graph(
+                        [inner_if],
+                        "outer_then",
+                        inputs=[],
+                        outputs=[_ti("i_o", [DIM, DIM])],
+                    ),
+                    else_branch=helper.make_graph(
+                        [helper.make_node("Neg", ["h"], ["oe_o"], name="o_neg")],
+                        "outer_else",
+                        inputs=[],
+                        outputs=[_ti("oe_o", [DIM, DIM])],
+                    ),
+                ),
+            ],
+            "outer",
+            inputs=[
+                _ti("x", [DIM, DIM]),
+                _ti("c0", [1], TensorProto.BOOL),
+                _ti("c1", [1], TensorProto.BOOL),
+            ],
+            outputs=[_ti("y", [DIM, DIM])],
+        )
+    )
+
+
 def shared_weight_if_model():
     """
     An If whose branches both read one top-level weight by name:
