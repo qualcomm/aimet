@@ -32,6 +32,7 @@ from transformers import (
 )
 from transformers.models.llama.modeling_llama import LlamaModel
 from transformers import set_seed
+from transformers.cache_utils import Cache
 
 from aimet_torch import QuantizationSimModel
 from aimet_torch.adascale.adascale_optimizer import (
@@ -840,6 +841,84 @@ class TestAdascale:
             },
         ):
             assert AdaScale._model_specific_allow_mutation_on_saved_tensors(sim)
+
+    def test_nemotron_h_block_inputs(self):
+        """
+        When: Run AdaScale on a NemotronH model mixing Mamba2, attention and MLP blocks
+        Then: Each block is optimized on the inputs it sees in the FP model's forward pass
+        """
+        modeling = pytest.importorskip(
+            "transformers.models.nemotron_h.modeling_nemotron_h"
+        )
+        if not hasattr(modeling, "NemotronHRMSNormGated"):
+            # Older transformers use Zamba2RMSNormGated, which has no quantized definition
+            pytest.skip("NemotronH quantization needs NemotronHRMSNormGated")
+
+        set_seed(0)
+        config = modeling.NemotronHConfig(
+            vocab_size=VOCAB_SIZE,
+            hidden_size=HIDDEN_SIZE,
+            layers_block_type=["mamba", "attention", "mlp", "mamba"],
+            num_attention_heads=NUM_ATTN_HEADS,
+            num_key_value_heads=NUM_ATTN_HEADS,
+            head_dim=8,
+            intermediate_size=HIDDEN_SIZE * 2,
+            ssm_state_size=8,
+            mamba_num_heads=4,
+            mamba_head_dim=8,
+            n_groups=2,
+            chunk_size=4,
+        )
+        mask = torch.ones(1, SEQUENCE_LENGTH, dtype=torch.int)
+        mask[:, :5] = 0  # left padding, so the Mamba2 and attention masks differ
+        data = [
+            (torch.randint(0, VOCAB_SIZE, (1, SEQUENCE_LENGTH)), mask) for _ in range(2)
+        ]
+        sim = get_quantsim_ready_model(
+            modeling.NemotronHForCausalLM(config).eval(),
+            {"input_ids": data[0][0], "attention_mask": mask},
+        )
+        blocks = AdaScale._get_blocks(sim)
+        assert len(blocks) == 4
+
+        expected = {block: [] for block in blocks}
+        hooks = [
+            block.register_forward_pre_hook(
+                lambda module, args, kwargs: expected[module].append((args, kwargs)),
+                with_kwargs=True,
+            )
+            for block in blocks
+        ]
+        with torch.no_grad(), remove_all_quantizers(sim.model):
+            for sample in data:
+                sim.model(*sample)
+        for hook in hooks:
+            hook.remove()
+
+        actual = {}
+
+        def _record_fp_inputs(block, fp_inputs, **_):
+            actual[block] = list(fp_inputs)
+
+        with patch.object(AdaScale, "adascale_block", side_effect=_record_fp_inputs):
+            apply_adascale(sim, DataLoader(data, batch_size=None), num_iterations=1)
+
+        def _without_cache(inputs):
+            # The hooks hold the cache by reference, so later blocks have mutated it since
+            # capture; its kwarg is ``past_key_values`` or ``cache`` by transformers version
+            return [
+                (args, {k: v for k, v in kwargs.items() if not isinstance(v, Cache)})
+                for args, kwargs in inputs
+            ]
+
+        assert len(actual) == 4
+        for block in blocks:
+            torch.testing.assert_close(
+                _without_cache(actual[block]),
+                _without_cache(expected[block]),
+                rtol=0,
+                atol=0,
+            )
 
     @pytest.mark.parallel
     @pytest.mark.parametrize("seq_len", [8, 32, 2048])

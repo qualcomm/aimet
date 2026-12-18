@@ -78,6 +78,14 @@ try:
 except ImportError:
     Gemma4TextModel = Gemma4TextDecoderLayer = None
 
+try:
+    from transformers.models.nemotron_h.modeling_nemotron_h import (
+        NemotronHModel,
+        NemotronHBlock,
+    )
+except ImportError:
+    NemotronHModel = NemotronHBlock = None
+
 
 from aimet_torch.common.utils import AimetLogger
 from aimet_torch.common.early_stopping import (
@@ -212,6 +220,18 @@ if Gemma4TextModel is not None and Gemma4TextDecoderLayer is not None:
                 beta_gamma_lr=1e-3,
                 scales_lr=5e-4,
                 enable_caching_after_block=35,
+            )
+        }
+    )
+
+if NemotronHModel is not None and NemotronHBlock is not None:
+    adascale_model_config_dict.update(
+        {
+            NemotronHModel: AdaScaleModelConfig(
+                block_type=NemotronHBlock,
+                beta_gamma_lr=1e-3,
+                scales_lr=5e-4,
+                # Mixed layer types already disable block input caching in BlockwiseSampler
             )
         }
     )
