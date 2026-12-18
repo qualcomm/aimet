@@ -1,0 +1,19 @@
+# Nightly regression: Qwen/Qwen3-0.6B, LPBQ (int4, block 64) weights.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/lpbq_calibration.yaml
+model:
+  model_id: Qwen/Qwen3-0.6B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+precision:
+  blocks:
+    qtype: int4
+    granularity: LPBQ
+    block_size: 64
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

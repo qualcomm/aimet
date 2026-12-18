@@ -1,0 +1,15 @@
+# Nightly regression: Qwen/Qwen3-4B, W4A16 calibration in bfloat16.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-4b/pcq_calibration_bf16.yaml
+model:
+  model_id: Qwen/Qwen3-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  dtype: bfloat16
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

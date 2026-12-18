@@ -101,10 +101,16 @@ def test_main_writes_configs_and_github_outputs(nightly, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["nightly", "weekly"])
-def test_real_suites_plan_two_jobs_per_shared_config(name):
+def test_real_suites_plan_one_job_per_config_and_framework(name):
     files = sorted((suite.SUITES_DIR / name).rglob("*.yaml"))
     items = suite.plan(suite.SUITES_DIR / name)
-    assert files and len(items) == 2 * len(files)
+    only_one = [
+        f
+        for f in files
+        if set(f.relative_to(suite.SUITES_DIR / name).parts[:-1])
+        & set(suite.FRAMEWORKS)
+    ]
+    assert files and len(items) == 2 * len(files) - len(only_one)
     assert all(
         i["config"].startswith(f"GenAILab/configs/regression/{name}/") for i in items
     )

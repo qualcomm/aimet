@@ -1,0 +1,35 @@
+# Weekly regression: Qwen/Qwen3-VL-8B-Instruct, VLM, AdaScale on the backbone → Calibration (the published recipe).
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-vl-8b-instruct/pcq_adascale_128x2048.yaml
+model:
+  model_id: Qwen/Qwen3-VL-8B-Instruct
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  image_size: [512, 512]
+  adaptations:
+  - FastExportable
+recipe:
+  backbone:
+  - name: AdaScale
+    num_batches: 128
+    num_iterations: 2048
+    dataset:
+      name: Wikitext
+      split: train
+  - name: Calibration
+    dataset:
+      name: Interleaved
+      source_datasets:
+      - name: AOKVQA
+        split: train
+      - name: Wikitext
+        split: train
+  visual:
+  - name: Calibration
+    dataset:
+      name: AOKVQA
+      split: train
+metrics:
+- name: MMLU1000
+- name: PPL
+- name: MMMU
+- name: Grace

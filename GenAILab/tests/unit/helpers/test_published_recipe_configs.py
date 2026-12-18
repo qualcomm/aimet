@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 CONFIGS_DIR = REPO_ROOT / "GenAILab" / "configs"
 FRAMEWORKS = ("onnx", "torch")
 
-# ``config.json`` ``model_type`` of every published ``model_id``; it selects the
+# ``config.json`` ``model_type`` of every ``model_id`` in configs/; it selects the
 # model class and the required export adaptations. A new model needs an entry.
 MODEL_TYPES = {
     "google/gemma-3-1b-it": "gemma3_text",
@@ -30,10 +30,12 @@ MODEL_TYPES = {
     "Qwen/Qwen2.5-1.5B-Instruct": "qwen2",
     "Qwen/Qwen3-0.6B": "qwen3",
     "Qwen/Qwen3-1.7B": "qwen3",
+    "Qwen/Qwen3-30B-A3B": "qwen3_moe",
     "Qwen/Qwen3-4B": "qwen3",
     "Qwen/Qwen3-8B": "qwen3",
-    "Qwen/Qwen3.5-4B": "qwen3_5",
+    "Qwen/Qwen3-VL-2B-Instruct": "qwen3_vl",
     "Qwen/Qwen3-VL-8B-Instruct": "qwen3_vl",
+    "Qwen/Qwen3.5-4B": "qwen3_5",
 }
 
 # Both backends register under the same names in one global registry, so each

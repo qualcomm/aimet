@@ -1,7 +1,7 @@
-# Weekly regression: Qwen/Qwen3-1.7B, SeqMSE → Calibration.
-# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-1.7b/pcq_seqmse.yaml
+# Nightly regression: Qwen/Qwen3-0.6B, SeqMSE → Calibration.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/pcq_seqmse.yaml
 model:
-  model_id: Qwen/Qwen3-1.7B
+  model_id: Qwen/Qwen3-0.6B
   sequence_length: [2048, 128, 1]
   context_length: 4096
 recipe:

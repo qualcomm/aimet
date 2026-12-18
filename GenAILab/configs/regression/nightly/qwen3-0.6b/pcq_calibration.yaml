@@ -1,0 +1,14 @@
+# Nightly regression: Qwen/Qwen3-0.6B, W4A16 calibration; the baseline the other qwen3-0.6b configs change one thing from.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/pcq_calibration.yaml
+model:
+  model_id: Qwen/Qwen3-0.6B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

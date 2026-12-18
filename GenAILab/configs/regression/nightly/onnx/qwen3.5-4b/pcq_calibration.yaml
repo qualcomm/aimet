@@ -1,0 +1,16 @@
+# Nightly regression, ONNX only (torch's jit.trace of the linear-attention patch fails): Qwen/Qwen3.5-4B, linear attention (Gated DeltaNet), exported with the dynamic chunk.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/onnx/qwen3.5-4b/pcq_calibration.yaml
+model:
+  model_id: Qwen/Qwen3.5-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  adaptations:
+  - ExportableLinearAttention
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

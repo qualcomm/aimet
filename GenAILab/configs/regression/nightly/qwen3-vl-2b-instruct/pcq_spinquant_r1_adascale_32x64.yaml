@@ -1,0 +1,38 @@
+# Nightly regression: Qwen/Qwen3-VL-2B-Instruct, VLM, SpinQuant R1 on both chains → short AdaScale on the backbone → Calibration.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-vl-2b-instruct/pcq_spinquant_r1_adascale_32x64.yaml
+model:
+  model_id: Qwen/Qwen3-VL-2B-Instruct
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  image_size: [512, 512]
+  adaptations:
+  - FastExportable
+recipe:
+  backbone:
+  - name: SpinQuant
+    enable_r1: true
+  - name: AdaScale
+    num_batches: 32
+    num_iterations: 64
+    dataset:
+      name: Wikitext
+      split: train
+  - name: Calibration
+    dataset:
+      name: Interleaved
+      source_datasets:
+      - name: AOKVQA
+        split: train
+      - name: Wikitext
+        split: train
+  visual:
+  - name: SpinQuant
+    enable_r1: true
+  - name: Calibration
+    dataset:
+      name: AOKVQA
+      split: train
+metrics:
+- name: MMLU1000
+- name: PPL
+- name: MMMU

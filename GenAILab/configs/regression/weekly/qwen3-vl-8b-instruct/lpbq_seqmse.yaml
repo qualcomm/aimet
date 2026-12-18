@@ -1,0 +1,37 @@
+# Weekly regression: Qwen/Qwen3-VL-8B-Instruct, VLM, LPBQ backbone with SeqMSE.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-vl-8b-instruct/lpbq_seqmse.yaml
+model:
+  model_id: Qwen/Qwen3-VL-8B-Instruct
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  image_size: [512, 512]
+  adaptations:
+  - FastExportable
+precision:
+  blocks:
+    qtype: int4
+    granularity: LPBQ
+    block_size: 64
+recipe:
+  backbone:
+  - name: SeqMSE
+    dataset:
+      name: Wikitext
+      split: train
+  - name: Calibration
+    dataset:
+      name: Interleaved
+      source_datasets:
+      - name: AOKVQA
+        split: train
+      - name: Wikitext
+        split: train
+  visual:
+  - name: Calibration
+    dataset:
+      name: AOKVQA
+      split: train
+metrics:
+- name: MMLU1000
+- name: PPL
+- name: MMMU

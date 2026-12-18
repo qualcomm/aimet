@@ -1,0 +1,24 @@
+# Weekly regression: Qwen/Qwen3-4B, LPBQ with SeqMSE → Calibration in bfloat16; lpbq_seqmse changes only the dtype.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-4b/lpbq_seqmse_bf16.yaml
+model:
+  model_id: Qwen/Qwen3-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  dtype: bfloat16
+precision:
+  blocks:
+    qtype: int4
+    granularity: LPBQ
+    block_size: 64
+recipe:
+- name: SeqMSE
+  dataset:
+    name: Wikitext
+    split: train
+- name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

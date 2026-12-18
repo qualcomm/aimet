@@ -1,0 +1,22 @@
+# Nightly regression: Qwen/Qwen3-0.6B, SpinQuant R2 → short AdaScale → Calibration; onnx/qwen3-0.6b/pcq_spinquant_r2_r3_adascale_32x64 adds only R3.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/pcq_spinquant_r2_adascale_32x64.yaml
+model:
+  model_id: Qwen/Qwen3-0.6B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+recipe:
+- name: SpinQuant
+  enable_r2: true
+- name: AdaScale
+  num_batches: 32
+  num_iterations: 64
+  dataset:
+    name: Wikitext
+    split: train
+- name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

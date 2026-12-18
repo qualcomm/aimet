@@ -1,10 +1,9 @@
-# Nightly regression: Qwen/Qwen3-1.7B, AdaScale → Calibration.
-# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-1.7b/pcq_adascale_32x64_bf16.yaml
+# Nightly regression: Qwen/Qwen3-0.6B, short AdaScale → Calibration.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/pcq_adascale_32x64.yaml
 model:
-  model_id: Qwen/Qwen3-1.7B
+  model_id: Qwen/Qwen3-0.6B
   sequence_length: [2048, 128, 1]
   context_length: 4096
-  dtype: bfloat16
 recipe:
 - name: AdaScale
   num_batches: 32
@@ -17,4 +16,5 @@ recipe:
     name: Wikitext
     split: train
 metrics:
+- name: MMLU1000
 - name: PPL

@@ -1,0 +1,16 @@
+# Nightly regression: Qwen/Qwen3-0.6B, SpinQuant R1 → Calibration.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-0.6b/pcq_spinquant_r1.yaml
+model:
+  model_id: Qwen/Qwen3-0.6B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+recipe:
+- name: SpinQuant
+  enable_r1: true
+- name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

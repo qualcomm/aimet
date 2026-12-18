@@ -1,0 +1,14 @@
+# Nightly regression: Qwen/Qwen3-4B, W4A16 calibration in float32; pcq_calibration_bf16 changes only the dtype.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-4b/pcq_calibration.yaml
+model:
+  model_id: Qwen/Qwen3-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

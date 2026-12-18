@@ -1,0 +1,23 @@
+# Weekly regression: Qwen/Qwen3-4B, SpinQuant R1 → AdaScale → Calibration (the published recipe).
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-4b/pcq_spinquant_r1_adascale_128x512.yaml
+model:
+  model_id: Qwen/Qwen3-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+recipe:
+- name: SpinQuant
+  enable_r1: true
+- name: AdaScale
+  num_batches: 128
+  num_iterations: 512
+  dataset:
+    name: Wikitext
+    split: train
+- name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL
+- name: Grace

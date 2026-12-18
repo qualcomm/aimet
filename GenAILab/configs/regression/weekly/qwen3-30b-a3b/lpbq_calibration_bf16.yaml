@@ -1,0 +1,22 @@
+# Weekly regression: Qwen/Qwen3-30B-A3B, MoE in bfloat16 with LPBQ weights.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-30b-a3b/lpbq_calibration_bf16.yaml
+model:
+  model_id: Qwen/Qwen3-30B-A3B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  dtype: bfloat16
+  adaptations:
+  - ExportableMoE
+precision:
+  blocks:
+    qtype: int4
+    granularity: LPBQ
+    block_size: 64
+recipe:
+  name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

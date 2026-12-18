@@ -1,0 +1,22 @@
+# Nightly regression, ONNX only (torch's jit.trace of the linear-attention patch fails): Qwen/Qwen3.5-4B, linear attention, short AdaScale → Calibration.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/onnx/qwen3.5-4b/pcq_adascale_32x64.yaml
+model:
+  model_id: Qwen/Qwen3.5-4B
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  adaptations:
+  - ExportableLinearAttention
+recipe:
+- name: AdaScale
+  num_batches: 32
+  num_iterations: 64
+  dataset:
+    name: Wikitext
+    split: train
+- name: Calibration
+  dataset:
+    name: Wikitext
+    split: train
+metrics:
+- name: MMLU1000
+- name: PPL

@@ -1,0 +1,28 @@
+# Nightly regression: Qwen/Qwen3-VL-2B-Instruct, VLM, backbone and vision encoder calibrated separately.
+# Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/nightly/qwen3-vl-2b-instruct/pcq_calibration.yaml
+model:
+  model_id: Qwen/Qwen3-VL-2B-Instruct
+  sequence_length: [2048, 128, 1]
+  context_length: 4096
+  image_size: [512, 512]
+  adaptations:
+  - FastExportable
+recipe:
+  backbone:
+  - name: Calibration
+    dataset:
+      name: Interleaved
+      source_datasets:
+      - name: AOKVQA
+        split: train
+      - name: Wikitext
+        split: train
+  visual:
+  - name: Calibration
+    dataset:
+      name: AOKVQA
+      split: train
+metrics:
+- name: MMLU1000
+- name: PPL
+- name: MMMU
