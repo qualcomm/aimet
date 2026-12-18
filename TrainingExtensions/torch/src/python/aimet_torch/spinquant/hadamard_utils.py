@@ -13,7 +13,7 @@ def get_hadamard_matrix(size: int) -> torch.Tensor:
 
     Hadamard matrices with size of powers of two are obtained via scipy.linalg.hadamard.
     For sizes of non powers of two, only sizes which can be decomposed into factor * 2^n for any n>=0 are supported,
-    where factor is one of {12, 20, 28}.
+    where factor is one of {12, 20, 28, 140}.
     Such hadamard matrices are constructed by iteratively taking the Kronecker product of Hadamard size 2 ([1, 1], [1, -1]) starting with Hadamard size 'factor',
     doubling the size of the matrix each iteration until the matrix achieves size 'size'.
 

@@ -516,6 +516,106 @@ def test_apply_spinquant_qwen3_5_hybrid_is_lossless():
     assert torch.allclose(orig_logits, new_logits, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_spinquant_nemotron_h_hybrid_is_lossless(dtype):
+    nemotron_h = pytest.importorskip("transformers.models.nemotron_h")
+    torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # One block of each mixer; hidden_size 4480 = 2^5 * 140 needs the Paley H140
+    config = nemotron_h.NemotronHConfig(
+        vocab_size=64,
+        hidden_size=4480,
+        intermediate_size=96,
+        # Mamba2, MLP, attention; the pattern parses on every transformers with NemotronH
+        hybrid_override_pattern="M-*",
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        mamba_num_heads=8,
+        mamba_head_dim=8,
+        ssm_state_size=16,
+        n_groups=2,
+        chunk_size=8,
+        tie_word_embeddings=False,
+    )
+    model = nemotron_h.NemotronHForCausalLM(config).eval()
+    # Non-unit norm weights, so fusing them into the linears is checked
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight") or name.endswith("norm_f.weight"):
+                param.copy_(torch.rand_like(param) + 0.5)
+    model = model.to(device=device)
+
+    dummy_input = torch.randint(0, 64, (1, 24)).to(device)
+    with torch.no_grad():
+        fp32_logits = model(input_ids=dummy_input).logits
+        model = model.to(dtype=dtype)
+        orig_logits = model(input_ids=dummy_input).logits.float()
+    orig_embed = model.model.embeddings.weight.clone()
+
+    SpinQuant.apply_spinquant(model)
+
+    with torch.no_grad():
+        new_logits = model(input_ids=dummy_input).logits.float()
+
+    assert not torch.equal(orig_embed, model.model.embeddings.weight)
+    assert all(p.dtype == dtype for p in model.parameters())
+    if dtype == torch.float32:
+        assert torch.allclose(orig_logits, new_logits, atol=1e-4, rtol=1e-4)
+    else:
+        # Rotated weights round once to bfloat16, like the original ones, so the
+        # rotated model is about as far from float32 as the unrotated one
+        orig_error = (orig_logits - fp32_logits).abs().max()
+        assert (new_logits - fp32_logits).abs().max() < 2 * orig_error
+
+
+@pytest.mark.parametrize(
+    "pattern, enable_r2, error",
+    [
+        ("ME", False, NotImplementedError),  # MoE mixer
+        ("M*", True, RuntimeError),  # R2: the Mamba2 block has no v_proj
+    ],
+)
+def test_apply_spinquant_nemotron_h_refusal_leaves_model_unmodified(
+    pattern, enable_r2, error
+):
+    nemotron_h = pytest.importorskip("transformers.models.nemotron_h")
+    config = nemotron_h.NemotronHConfig(
+        vocab_size=64,
+        hidden_size=64,
+        hybrid_override_pattern=pattern,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        mamba_num_heads=8,
+        mamba_head_dim=8,
+        ssm_state_size=16,
+        n_groups=2,
+        chunk_size=8,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=32,
+        tie_word_embeddings=False,
+    )
+    model = nemotron_h.NemotronHForCausalLM(config).eval()
+    # Non-unit norm weights, so a norm fusion would change the model
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight") or name.endswith("norm_f.weight"):
+                param.copy_(torch.rand_like(param) + 0.5)
+    orig_state = copy.deepcopy(model.state_dict())
+
+    with pytest.raises(error):
+        SpinQuant.apply_spinquant(model, enable_r2=enable_r2)
+
+    state = model.state_dict()
+    assert state.keys() == orig_state.keys()
+    assert all(torch.equal(state[k], orig_state[k]) for k in state)
+    assert not any(isinstance(m, TransformationMixin) for m in model.modules())
+
+
 # Hadamard matrices of size 12 * 2^n are non-symmetric; 16 and 20 are symmetric.
 @pytest.mark.parametrize("vit_hidden_size", [12, 16, 20, 24])
 def test_apply_spinquant_to_visual_encoder_is_lossless(vit_hidden_size):

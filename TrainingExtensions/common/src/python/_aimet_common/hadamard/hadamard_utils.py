@@ -7,6 +7,7 @@ from .hadamard_matrices import (
     get_had12_data,
     get_had20_data,
     get_had28_data,
+    get_had140_data,
 )
 import numpy as np
 import scipy.linalg
@@ -16,6 +17,7 @@ SUPPORTED_FACTORS = {
     12: get_had12_data,  # Qwen2.5-1.5B (hidden_size=1536), Llama3.2-3B (hidden_size=3072), Phi-3-mini-4k (hidden_size=3072)
     20: get_had20_data,  # Qwen3 (hidden_size=2560), Qwen2.5-VL ViT (hidden_size=1280)
     28: get_had28_data,  # Qwen2/2.5-7B (hidden_size=3584)
+    140: get_had140_data,  # Nemotron-Nano-9B-v2 (hidden_size=4480)
 }
 # Powers of two: Llama3.2-1B, phi-1.5 (hidden_size=2048), qwen2.5VL language model (hidden_size=2048)
 

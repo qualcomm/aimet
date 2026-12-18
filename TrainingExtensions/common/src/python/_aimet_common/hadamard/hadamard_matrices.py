@@ -1327,3 +1327,20 @@ def get_had28_data():
             -1,
         ],
     ]
+
+
+def _paley_hadamard_data(q):
+    """Returns the (q + 1) x (q + 1) Hadamard matrix of Paley's first construction,
+    for a prime q = 3 mod 4: I + S, where S is the skew conference matrix built
+    from the quadratic residues mod q, so (I + S)(I + S)^T = (q + 1) I"""
+    squares = {(x * x) % q for x in range(1, q)}
+    chi = [0] + [1 if x in squares else -1 for x in range(1, q)]
+    S = [[0] + [1] * q] + [
+        [-1] + [chi[(j - i) % q] for j in range(q)] for i in range(q)
+    ]
+    return [[S[i][j] + (i == j) for j in range(q + 1)] for i in range(q + 1)]
+
+
+def get_had140_data():
+    """Returns 140x140 Hadamard matrix"""
+    return _paley_hadamard_data(139)

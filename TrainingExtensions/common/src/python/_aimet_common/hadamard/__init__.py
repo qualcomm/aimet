@@ -7,6 +7,7 @@ from .hadamard_matrices import (
     get_had12_data,
     get_had20_data,
     get_had28_data,
+    get_had140_data,
 )
 from .hadamard_utils import (
     is_power_of_two,
@@ -18,6 +19,7 @@ __all__ = [
     "get_had12_data",
     "get_had20_data",
     "get_had28_data",
+    "get_had140_data",
     "is_power_of_two",
     "get_hadamard_matrix",
     "SUPPORTED_FACTORS",

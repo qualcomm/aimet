@@ -376,6 +376,75 @@ class Qwen3_5BlockInterface(_SeparatedProjMLPInterface, _NormInterface):
         return ["q_proj", "k_proj", "v_proj", "o_proj"]
 
 
+def _mixer_layer(name):
+    """A property reading and writing the mixer's layer ``name``."""
+    return property(
+        lambda self: getattr(self.attn, name),
+        lambda self, value: setattr(self.attn, name, value),
+    )
+
+
+class NemotronHBlockInterface:
+    """A NemotronH block: one norm before one mixer, a Mamba2 mixer, attention or
+    an MLP. The mixer's input projections read the residual stream through the
+    norm, as ``qkv_layers``, and its output projection writes it back, as
+    ``o_proj``; there is no second norm or MLP after it."""
+
+    # Each mixer's (reading layers, writing layer), told apart by the writer
+    _MIXER_LAYERS = (
+        (["in_proj"], "out_proj"),  # Mamba2
+        (["q_proj", "k_proj", "v_proj"], "o_proj"),  # attention
+        (["up_proj"], "down_proj"),  # MLP
+    )
+    post_attention_norm = None
+    down_proj = None
+
+    in_proj = _mixer_layer("in_proj")
+    q_proj = _mixer_layer("q_proj")
+    k_proj = _mixer_layer("k_proj")
+    v_proj = _mixer_layer("v_proj")
+    up_proj = _mixer_layer("up_proj")
+
+    def __init__(self, block):
+        self.block = block
+        self.attn = block.mixer
+        layers = [l for l in self._MIXER_LAYERS if hasattr(self.attn, l[1])]
+        if not layers:
+            raise NotImplementedError(
+                f"NemotronH mixer {type(self.attn).__name__} is not supported."
+            )
+        self._readers, self._writer = layers[0]
+
+    @property
+    def input_norm(self):
+        return self.block.norm
+
+    @input_norm.setter
+    def input_norm(self, value):
+        self.block.norm = value
+
+    @property
+    def o_proj(self):
+        return getattr(self.attn, self._writer)
+
+    @o_proj.setter
+    def o_proj(self, value):
+        setattr(self.attn, self._writer, value)
+
+    def qkv_layers(self):
+        for name in self._readers:
+            yield getattr(self.attn, name)
+
+    def gate_up_layers(self):
+        yield from ()
+
+    def attention_layer_names(self):
+        return self._readers + ["o_proj"]
+
+    def mlp_layer_names(self):
+        return []
+
+
 class MergerInterface:
     """Base interface for VLM patch merger modules."""
 

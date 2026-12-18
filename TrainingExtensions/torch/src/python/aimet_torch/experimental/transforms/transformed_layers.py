@@ -119,9 +119,11 @@ class TransformationMixin(torch.nn.Module):
     def merge(self):
         transformed_weight, transformed_bias = self._compute_merged_params()
 
-        setattr(self, "weight", nn.Parameter(transformed_weight))
+        # Matrix merges can return transposed views, which some CPU BLAS paths
+        # (e.g. bfloat16 on AMD EPYC) multiply hundreds of times slower
+        setattr(self, "weight", nn.Parameter(transformed_weight.contiguous()))
         if transformed_bias is not None:
-            setattr(self, "bias", nn.Parameter(transformed_bias))
+            setattr(self, "bias", nn.Parameter(transformed_bias.contiguous()))
 
         self.right_hand_transforms = torch.nn.ModuleList(
             [

@@ -47,6 +47,14 @@ try:
 except ImportError:
     Qwen3_5TextModel = Qwen3_5DecoderLayer = Qwen3_5RMSNorm = None
 
+try:
+    from transformers.models.nemotron_h.modeling_nemotron_h import (
+        NemotronHModel,
+        NemotronHBlock,
+    )
+except ImportError:
+    NemotronHModel = NemotronHBlock = None
+
 
 from aimet_torch.spinquant.hadamard_utils import get_hadamard_matrix
 from aimet_torch.experimental.transforms.transformed_layers import TransformationMixin
@@ -64,6 +72,7 @@ from aimet_torch.experimental.transforms.transform_config import (
     Qwen2dot5VLBackboneBlockInterface,
     Qwen3VLBackboneBlockInterface,
     Qwen3_5BlockInterface,
+    NemotronHBlockInterface,
     MergerInterface,
     Qwen25VLMergerInterface,
     Qwen3VLMergerInterface,
@@ -148,6 +157,15 @@ class SpinQuant:
                 )
             }
         )
+    if NemotronHModel is not None and NemotronHBlock is not None:
+        model_config_dict.update(
+            {
+                NemotronHModel: SpinQuantConfig(
+                    block_type=NemotronHBlock,
+                    block_interface=NemotronHBlockInterface,
+                )
+            }
+        )
 
     @staticmethod
     def apply_spinquant(
@@ -172,6 +190,7 @@ class SpinQuant:
             - Qwen2, Qwen3
             - Phi3
             - Qwen2.5-VL (Vision-Language Model)
+            - NemotronH (R1 only)
 
         :param model: A HuggingFace transformer model (e.g., LlamaForCausalLM,
             Qwen2ForCausalLM). The model must have untied embed_tokens and lm_head
@@ -273,7 +292,38 @@ class SpinQuant:
 
             for layer in block_interface.gate_up_layers():
                 layer.add_left_hand_transform(r1_transform_inverse)
-            block_interface.down_proj.add_right_hand_transform(r1_transform)
+            # Single-mixer blocks (NemotronH) have no MLP after the mixer
+            if block_interface.down_proj is not None:
+                block_interface.down_proj.add_right_hand_transform(r1_transform)
+
+    @staticmethod
+    def _check_r2_supported(head_dim: int, blocks: List[BlockInterface]):
+        """
+        Raise if R2 cannot rotate every block, so a refused model is left unmodified.
+
+        :param head_dim: Per-head dimension. Must divide the v_proj output and o_proj
+            input sizes.
+        :param blocks: Decoder blocks.
+        """
+        for block_interface in blocks:
+            if not hasattr(block_interface, "v_proj"):
+                raise RuntimeError(
+                    "R2 rotation is only supported for blocks with separated Q/K/V "
+                    f"projections; block {type(block_interface).__name__} does not expose "
+                    "a 'v_proj' (fused-QKV or linear-attention blocks are not supported)."
+                )
+            v_out = block_interface.v_proj.weight.shape[0]
+            o_in = block_interface.o_proj.weight.shape[1]
+            if v_out % head_dim != 0:
+                raise ValueError(
+                    f"R2 rotation: v_proj output size {v_out} is not divisible by "
+                    f"head_dim={head_dim}."
+                )
+            if o_in % head_dim != 0:
+                raise ValueError(
+                    f"R2 rotation: o_proj input size {o_in} is not divisible by "
+                    f"head_dim={head_dim}."
+                )
 
     @staticmethod
     def _apply_r2_to_decoder_stack(
@@ -304,27 +354,6 @@ class SpinQuant:
         """
         matrix = get_hadamard_matrix(head_dim) / torch.sqrt(torch.tensor(head_dim))
         matrix = matrix.to(device=device, dtype=torch.float32)
-
-        # Validate every block up front so we never leave the model partially rotated.
-        for block_interface in blocks:
-            if not hasattr(block_interface, "v_proj"):
-                raise RuntimeError(
-                    "R2 rotation is only supported for blocks with separated Q/K/V "
-                    f"projections; block {type(block_interface).__name__} does not expose "
-                    "a 'v_proj' (fused-QKV or linear-attention blocks are not supported)."
-                )
-            v_out = block_interface.v_proj.weight.shape[0]
-            o_in = block_interface.o_proj.weight.shape[1]
-            if v_out % head_dim != 0:
-                raise ValueError(
-                    f"R2 rotation: v_proj output size {v_out} is not divisible by "
-                    f"head_dim={head_dim}."
-                )
-            if o_in % head_dim != 0:
-                raise ValueError(
-                    f"R2 rotation: o_proj input size {o_in} is not divisible by "
-                    f"head_dim={head_dim}."
-                )
 
         for block_interface in blocks:
             # v_proj writes into value space (right transform, uses R); o_proj reads
@@ -432,7 +461,12 @@ class SpinQuant:
         if not isinstance(layer, TransformationMixin):
             return layer  # Do nothing if it is not a transformed layer
 
+        # Merge in float32, the rotations' dtype, so a bfloat16 layer rounds once.
+        # The merged transforms leave the layer, so casting back leaves them as is
+        dtype = layer.weight.dtype
+        layer.float()
         layer.merge()
+        layer.to(dtype)
         if len(layer.right_hand_transforms) == len(layer.left_hand_transforms) == 0:
             return TransformationMixin.get_original_module(layer)
         return layer
@@ -613,29 +647,43 @@ class SpinQuant:
         :param enable_r2: If True, apply the R2 (per-head value/output) rotation.
         :raises RuntimeError: If embed_tokens and lm_head weights are tied.
         """
-        if decoder_model.embed_tokens.weight is lm_head.weight:
+        # NemotronH names these embeddings and norm_f
+        embed_tokens = decoder_model.get_input_embeddings()
+        final_norm = (
+            decoder_model.norm
+            if hasattr(decoder_model, "norm")
+            else decoder_model.norm_f
+        )
+        if embed_tokens.weight is lm_head.weight:
             raise RuntimeError(
                 "SpinQuant requires embed_tokens and lm_head weights to be untied. Ensure that "
                 "model.config.tie_word_embeddings or a similar relevant setting is set to False for the model."
             )
 
-        # Fuse RMS norm layers into linears
-        SpinQuant._fuse_norm_layer_into_linears(decoder_model.norm, [lm_head])
+        # Before any change, so a refused model is left unmodified
         blocks = SpinQuant._get_blocks(decoder_model)
+        if enable_r2:
+            head_dim = SpinQuant._get_head_dim(decoder_model)
+            SpinQuant._check_r2_supported(head_dim, blocks)
+
+        # Fuse RMS norm layers into linears
+        SpinQuant._fuse_norm_layer_into_linears(final_norm, [lm_head])
         for block_interface in blocks:
             SpinQuant._fuse_norm_layer_into_linears(
                 block_interface.input_norm,
                 list(block_interface.qkv_layers()),
             )
+            # Single-mixer blocks (NemotronH) have no second norm
+            if block_interface.post_attention_norm is None:
+                continue
             SpinQuant._fuse_norm_layer_into_linears(
                 block_interface.post_attention_norm,
                 list(block_interface.gate_up_layers()),
             )
 
         # Convert to transformed modules
-        decoder_model.embed_tokens = TransformationMixin.from_module(
-            decoder_model.embed_tokens
-        )
+        embed_tokens = TransformationMixin.from_module(embed_tokens)
+        decoder_model.set_input_embeddings(embed_tokens)
         lm_head_transformed = TransformationMixin.from_module(lm_head)
         # Update lm_head in-place by copying transformed state
         # We need to work with the transformed wrapper directly
@@ -643,17 +691,16 @@ class SpinQuant:
 
         device = lm_head.weight.device
         if enable_r1:
-            hidden_size = decoder_model.embed_tokens.weight.shape[-1]
+            hidden_size = embed_tokens.weight.shape[-1]
             SpinQuant._apply_r1_to_decoder_stack(
                 hidden_size=hidden_size,
-                embedding_layer=decoder_model.embed_tokens,
+                embedding_layer=embed_tokens,
                 lm_head=lm_head_transformed,
                 blocks=blocks,
                 device=device,
             )
 
         if enable_r2:
-            head_dim = SpinQuant._get_head_dim(decoder_model)
             SpinQuant._apply_r2_to_decoder_stack(
                 head_dim=head_dim,
                 blocks=blocks,
@@ -661,10 +708,8 @@ class SpinQuant:
             )
 
         # Merge transforms and revert
-        decoder_model.embed_tokens = (
-            SpinQuant._merge_transforms_and_recover_original_layer(
-                decoder_model.embed_tokens
-            )
+        decoder_model.set_input_embeddings(
+            SpinQuant._merge_transforms_and_recover_original_layer(embed_tokens)
         )
         merged_lm_head = SpinQuant._merge_transforms_and_recover_original_layer(
             lm_head_transformed

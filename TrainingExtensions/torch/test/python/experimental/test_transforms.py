@@ -168,6 +168,16 @@ def test_transformed_layer_merge():
     assert torch.allclose(orig_result, merged_result)
 
 
+def test_transformed_layer_merge_is_contiguous():
+    # Matrix merges compute transposed views; the merged weight must be stored
+    # contiguous, as a strided bfloat16 weight makes CPU matmuls crawl
+    linear = TransformationMixin.from_module(torch.nn.Linear(8, 4))
+    matrix = torch.linalg.qr(torch.randn(8, 8))[0]
+    linear.add_left_hand_transform(MatrixTransformOp(matrix))
+    linear.merge()
+    assert linear.weight.is_contiguous()
+
+
 def test_op_inverse():
     # Create a matrix transform op
     # Get its inverse

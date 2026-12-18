@@ -31,9 +31,9 @@ class TestGetHadamardMatrix:
             expected = np.eye(size)
             assert np.allclose(product, expected)  # R @ R.T = I
 
-    @pytest.mark.parametrize("size", [12, 20, 28])
+    @pytest.mark.parametrize("size", [12, 20, 28, 140])
     def test_base_factors(self, size):
-        """Base factor sizes (12, 20, 28)"""
+        """Base factor sizes (12, 20, 28, 140)"""
         H = get_hadamard_matrix(size)
         assert H.shape == (size, size)
         assert H.dtype == np.float32
@@ -57,6 +57,7 @@ class TestGetHadamardMatrix:
             80,  # 20 * 2^n for n=1,2
             56,
             112,  # 28 * 2^n for n=1,2
+            280,  # 140 * 2^n for n=1
         ],
     )
     def test_composite_sizes_factor_times_power_of_2(self, size):
@@ -83,6 +84,7 @@ class TestGetHadamardMatrix:
             2560,
             3072,
             3584,
+            4480,
         ]
         for size in test_sizes:
             H = get_hadamard_matrix(size)
@@ -102,7 +104,7 @@ class TestGetHadamardMatrix:
         """Test that unsupported sizes raise AssertionError"""
         # Supported sizes of the current implementation are:
         # 1. Powers of 2: 2^n where n >= 1
-        # 2. factor * 2^n where factor in {12, 20, 28} and n >= 0
+        # 2. factor * 2^n where factor in {12, 20, 28, 140} and n >= 0
         unsupported_sizes = [
             3,
             7,
