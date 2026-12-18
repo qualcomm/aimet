@@ -8,6 +8,45 @@
 Release notes
 #############
 
+2.47.0
+======
+
+* New Features
+    * ONNX
+        * Support hybrid (NemotronH) LLM stacks in ``analyze_llm_topology``, SpinQuant R1 and AdaScale (`64a6e1f`_, `1958cb9`_)
+        * Support SpinQuant R1 on mixture-of-experts models that run each expert under an ``If`` node (`d93a1be`_)
+        * Support ``SequentialMse`` on mixture-of-experts models that run each expert under an ``If`` node, optimizing weights inside ``If`` branches (`46211e1`_)
+
+    * Torch
+        * Support NemotronH in SpinQuant R1 and AdaScale, and add a size-140 Hadamard matrix so hidden sizes such as 4480 can be rotated (`144601f`_, `8a2fb8a`_)
+
+* Bug fixes and Improvements
+    * ONNX
+        * Respect disabled weight quantizers in AdaScale (`dd2ad13`_)
+        * Compute parameter encodings from a real input sample in SeqMSE and AdaScale, so models with structured inputs (e.g. vision models) no longer need a manual pre-computation step (`0fcf32e`_)
+        * Drop the ``onnxruntime-qnn`` dependency from the ``win_arm64`` wheel (`fddc122`_)
+        * Export back-to-back QDQ for ``Concat`` inputs to signal requantization (`9b232ad`_)
+
+    * Torch
+        * Cap ``torch`` below 2.16 in ``aimet-torch`` dependencies (`fe65de0`_)
+        * Fix OmniQuant bias scaling when restoring metadata (`7b2ed64`_)
+        * Fix per-module sample counts in grouped GPTVQ sampling (`040ab3c`_)
+
+.. _64a6e1f: https://github.com/qualcomm/aimet/commit/64a6e1f85927eaea66fb6c8b543884534fc25d3b
+.. _1958cb9: https://github.com/qualcomm/aimet/commit/1958cb90f6b12935a008b0843990bbb5f1736361
+.. _d93a1be: https://github.com/qualcomm/aimet/commit/d93a1beaf34eaeb95f93c4193c93098a5a1422a5
+.. _46211e1: https://github.com/qualcomm/aimet/commit/46211e1ffa32c079c73b33d4d27180d48dd8d0f0
+.. _dd2ad13: https://github.com/qualcomm/aimet/commit/dd2ad1355500285ea5708d30b7c1f47a86b04d5c
+.. _0fcf32e: https://github.com/qualcomm/aimet/commit/0fcf32e5fe277d4702b35f29f2c72586368e54fe
+.. _fddc122: https://github.com/qualcomm/aimet/commit/fddc122fefe5f850b1f4e75b9bd5030e81855c39
+.. _fe65de0: https://github.com/qualcomm/aimet/commit/fe65de0b7738dda61f8dd19a3c9c9195c4739834
+.. _7b2ed64: https://github.com/qualcomm/aimet/commit/7b2ed64963d37cac581fee9df37453bd44b6185d
+.. _040ab3c: https://github.com/qualcomm/aimet/commit/040ab3c2a8741d39c0652e78a3079ad59598402a
+.. _144601f: https://github.com/qualcomm/aimet/commit/144601f3f1f09dca18fbd6004b1e6b00f0c30a9d
+.. _8a2fb8a: https://github.com/qualcomm/aimet/commit/8a2fb8a4a15b9214b556acd48087a25a9af21dde
+.. _9b232ad: https://github.com/qualcomm/aimet/commit/9b232ad95fafdd032b0139c0585a9bb84c005de5
+
+
 2.46.0
 ======
 
