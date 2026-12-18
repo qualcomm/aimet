@@ -2,7 +2,9 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 
 -- Configs vs baseline: one row per regression config, its latest develop run
--- against the baseline the Compare filter picks. Worst first.
+-- against the baseline the Compare filter picks. Worst first. Accuracy lists
+-- the metrics whose change passed their floors, each marked ▲ (worse) or ▼
+-- (better); the Individual tab has each metric's history.
 --
 -- Variables (text): compare, 'best' or 'release', default 'best'; optional
 -- cadence ('nightly' / 'weekly'), variant ('torch' / 'onnx') and status (a
@@ -32,6 +34,7 @@ SELECT
   CASE WHEN missed_runs > 0 THEN '—'
        WHEN ram_base IS NULL THEN CONCAT(ROUND(ram_gb, 1), ' GB')
        ELSE CONCAT(ROUND(ram_base, 1), ' → ', ROUND(ram_gb, 1), ' GB') END         AS "RAM peak",
+  CASE WHEN missed_runs > 0 THEN '—' ELSE COALESCE(acc_change, '') END AS "Accuracy",
   baseline_label                                                   AS "Baseline",
   to_char((created_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD')                                AS "Last run",
   left(commit_sha, 7)                                              AS "Commit",

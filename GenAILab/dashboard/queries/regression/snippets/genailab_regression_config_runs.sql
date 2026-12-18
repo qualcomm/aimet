@@ -36,7 +36,7 @@ cfg_series AS (
          s.step_values, s.runtime_min, s.cuda_gb, s.ram_gb,
          s.base_n, s.rt_best, s.cuda_best, s.ram_best,
          s.rt_d_best, s.cuda_d_best, s.ram_d_best,
-         s.rt_sig_best, s.cuda_sig_best, s.ram_sig_best
+         s.rt_sig_best, s.cuda_sig_best, s.ram_sig_best, s.accuracy
   FROM cfg_runs r
   LEFT JOIN scored s ON s.run_id = r.run_id AND s.config_key = {{config}}
 )

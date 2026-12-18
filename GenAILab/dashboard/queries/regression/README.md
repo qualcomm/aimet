@@ -44,6 +44,25 @@ They were tuned by replaying this rule night by night over a month of real night
 
 Run-to-run noise is small, apart from occasional one-night runtime spikes of 15–30%. Most of the month's variation was real code changes.
 
+**Accuracy.** Each accuracy metric of a config is scored the same way, against its own past: its best recent level (best in the metric's direction) and its last-release result. A change counts only if it passes both floors:
+
+| Metric | Better | Relative | Absolute |
+|---|---|---|---|
+| PPL | lower | 1% | — |
+| MMLU1000, MMMU | higher | — | 1.5 points |
+| Grace | higher | — | 3 points |
+| WER, CER | lower | — | 0.5 points |
+
+- **The list is in the `metric_params` CTE** at the top of `genailab_regression_scored.sql`. A metric not listed there is ignored; to add one, add its row.
+- **A metric's series is its config, its name and its `scoring_version`.** A scoring change starts a new series, with no baseline yet, instead of looking like a regression.
+- **Against the last release,** a metric with no result there, or a different `scoring_version`, falls back to its best recent level and is marked provisional.
+- **Status:** a config is Regressed when its runtime, a memory peak **or** an accuracy metric got worse past its floors, and Improved when one got better and none got worse. The Accuracy column says which metrics moved, each marked ▲ (worse) or ▼ (better); the Individual tab charts each metric.
+- **The floors** were checked on the same month of real runs (below). PPL and MMLU1000 have history there; MMMU, Grace, WER and CER keep their first-guess floors until the regression suites have run them for a few weeks.
+
+**Accuracy floors.** Accuracy barely moves from night to night, unlike runtime: over the same month, torch PPL was identical in every run of every config, ONNX PPL moved by at most 1%, and the FP rows never moved. Replaying the rule:
+- **PPL at 1%** flagged 7 of 311 cells, with no one-night flags. All 7 were one real step: ONNX Qwen3-1.7B float16 AdaScale went up 1.0% on Nov 4 and stayed there until Nov 14. At 0.25%, one-night flags start.
+- **MMLU1000 at 1.5 points** flagged none of its 18 cells (weekly runs only). At 0.5 points, 2 one-night flags.
+
 **Missing and retired.** A config that has no row in the latest run of its cadence and variant is Missing. After 3 missed runs, it is retired and leaves the board. A whole job that never reports has no new rows at all, so it shows as Late in Latest runs.
 
 **Two comparisons at once.** The board snippet scores every config against both baselines, so the Aggregate tab can show both without a Compare filter. The Framework tab's cards pick one with the Compare against filter.
@@ -55,6 +74,7 @@ Run-to-run noise is small, apart from occasional one-night runtime spikes of 15�
 | `genailab_regression_scored.sql` | Question "GenAI Lab regression: scored" | — | The base query: one row per config per run: identity, labels, measurements, both baselines, the changes and whether they pass the floors. A question, not a snippet, because a snippet can hold at most 10,000 characters |
 | `snippets/genailab_regression_board.sql` | SQL snippet `genailab_regression_board` | — | Continues the WITH list: each config's latest develop run, scored against both baselines, one row per mode (`board_status`) |
 | `snippets/genailab_regression_config_runs.sql` | SQL snippet `genailab_regression_config_runs` | — | Continues the WITH list: one config's series over every run of its cadence (`cfg_series`). Uses the `config` variable |
+| `snippets/genailab_regression_accuracy_trend.sql` | SQL snippet `genailab_regression_accuracy_trend` | — | The final SELECT of the accuracy metric questions: one metric of the selected config over time, with its baselines. Reads the metric from the question's `trend_metric` CTE; returns no rows when the config has no such metric |
 | `snippets/genailab_regression_peak_memory.sql` | SQL snippet `genailab_regression_peak_memory` | — | The final SELECT of the two peak-memory questions: one config's CUDA or RAM peak by step, with its baselines. Reads the metric from the question's `peak_metric` CTE |
 | `latest_runs.sql` | Question "Latest runs", Table | Aggregate | One row per job, with its status counts against both baselines |
 | `last_release.sql` | Question "Last release", Table | Aggregate | |
@@ -70,8 +90,9 @@ Run-to-run noise is small, apart from occasional one-night runtime spikes of 15�
 | `cuda_peak_memory.sql` | Question "CUDA peak", Line | Individual | `genailab_regression_peak_memory` with metric `cuda` |
 | `ram_peak_memory.sql` | Question "RAM peak", Line | Individual | `genailab_regression_peak_memory` with metric `ram` |
 | `runs_for_config.sql` | Question, Table | Individual | |
+| `accuracy_ppl.sql`, `accuracy_mmlu1000.sql`, `accuracy_mmmu.sql`, `accuracy_grace.sql` | Questions "PPL", "MMLU1000", "MMMU", "Grace", Line | Individual | `genailab_regression_accuracy_trend` with that metric. WER and CER are scored but have no chart yet |
 
-Questions start with `WITH scored AS (SELECT * FROM {{#SCORED_ID-genailab-regression-scored}} AS s),`, followed by the board or config-runs snippet; the two peak-memory questions then add a `peak_metric` CTE and the peak-memory snippet. Metabase inlines the saved base question there as a subquery. `SCORED_ID` stands for that question's ID, the only Metabase ID the files need; the snippets are referenced by name.
+Questions start with `WITH scored AS (SELECT * FROM {{#SCORED_ID-genailab-regression-scored}} AS s),`, followed by the board or config-runs snippet; the two peak-memory questions then add a `peak_metric` CTE and the peak-memory snippet, and the accuracy metric questions a `trend_metric` CTE and the accuracy-trend snippet. Metabase inlines the saved base question there as a subquery. `SCORED_ID` stands for that question's ID, the only Metabase ID the files need; the snippets are referenced by name.
 
 **Don't put double curly braces in SQL comments.** Metabase expands `{{...}}` even inside a comment, and a snippet reference expanded into a `--` line breaks the query.
 
@@ -81,7 +102,7 @@ The dashboard has three tabs, each a level of detail: **Aggregate** (one row per
 
 1. **Base question.** Create `genailab_regression_scored.sql` as a native SQL question on the GenAI Lab database, named "GenAI Lab regression: scored". Save it in the dashboard's collection, so everyone who can see the dashboard can see it. It has no variables. Note its ID: the number in its URL, `/question/<ID>-...`.
    - **Don't archive it, move it out of that collection, or recreate it.** Every card reads it, and a recreated question gets a new ID that the other questions would need.
-2. **Snippets.** In the SQL editor's snippet sidebar, create the three snippets with exactly the names above. Paste each file's content.
+2. **Snippets.** In the SQL editor's snippet sidebar, create the four snippets with exactly the names above. Paste each file's content.
 3. **Questions.** Create each one as a native SQL question on the GenAI Lab database, pasting the file's content with `SCORED_ID` replaced by the base question's ID (for example `sed 's/SCORED_ID/123/' configs_vs_baseline.sql`). Set its variables to type Text:
    - `compare`: default `best`.
    - `cadence`, `variant` and `status`: no default. They sit inside `[[ ]]`, so they're optional.
@@ -94,13 +115,13 @@ The dashboard has three tabs, each a level of detail: **Aggregate** (one row per
    | Variant | the same three | `torch`, `onnx` |
    | Compare against | Configs vs baseline, Status counts | `best` (Best recent level), `release` (Last release); default `best` |
    | Status | Configs vs baseline only | `missing`, `regressed`, `improved`, `within_noise`, `provisional` |
-   | Config | Config summary, the 4 trend cards and Runs for config | Dropdown list, From another model or question: `config_options`. Value column `Config key`, label column `Config` |
+   | Config | Config summary, the 4 trend cards, Runs for config and the 4 accuracy cards | Dropdown list, From another model or question: `config_options`. Value column `Config key`, label column `Config` |
 
    Don't wire Config to the configs table, or the table shrinks to one row. Wire nothing on the Aggregate tab: it always shows every job.
 5. **Cards, tab by tab:**
    - **Aggregate:** Latest runs, Last release, Needs attention, Regressions per run.
    - **Framework:** Status counts, Configs vs baseline, Runtime change by run.
-   - **Individual:** Config summary, a heading card "Trend", the trend charts (runtime by step, runtime vs baseline, CUDA peak, RAM peak), Runs for config.
+   - **Individual:** Config summary, a heading card "Trend", the trend charts (runtime by step, runtime vs baseline, CUDA peak, RAM peak), a heading card "Accuracy", the 4 accuracy cards (PPL, MMLU1000, MMMU, Grace), Runs for config. On each accuracy card, turn on **Hide this card if there are no results**, so only the selected config's metrics show.
 6. **Click behaviour.** Metabase sets click behaviour per column, so give each table's clickable columns the same destination. "Go to the X tab" below means: Go to a custom destination → Dashboard → this dashboard → tab X, passing the listed values. Filters you don't pass are reset to their defaults, so Status is cleared and Compare against goes back to `best` unless passed.
    - **Latest runs**, columns Cadence through Run status: go to the Framework tab, with Cadence ← `Cadence`, Variant ← `Variant`.
    - **Latest runs**, each count column: a URL destination, since a dashboard link can't pass a fixed value. For Regressed: `/dashboard/<dashboard>?tab=<framework-tab>&cadence={{Cadence}}&variant={{Variant}}&compare_against=best&status=regressed`. Improved, Missing, Within noise and Provisional differ only in `status` (`improved`, `missing`, `within_noise`, `provisional`). Regressed vs release uses `compare_against=release&status=regressed`. `<dashboard>` and `<framework-tab>` are the IDs and slugs in the dashboard's URL on that tab (for example `7` and `10-framework-view`).
@@ -119,10 +140,12 @@ The dashboard has three tabs, each a level of detail: **Aggregate** (one row per
 
      A Δ is only filled in when the change passes both floors, so these four rules are all the tables need.
    - **Configs vs baseline:** a rule on Status, "contains ✕", that highlights the whole row.
+   - **Accuracy columns** (Configs vs baseline, Needs attention, Config summary): "contains ▲" light red, then "contains ▼" light blue. A cell where one metric got worse and another better contains ▲, so it is red, as for the status.
    - **Latest runs:** a rule on Run status that highlights the whole row when it contains "✕" or "⚠"; a rule on Regressed and Missing, "> 0", light red.
    - **Runs for config:** a whole-row rule for Runtime "contains ✕".
 9. **Charts.**
     - **Trend charts:** X axis `Run`. In the series settings, set Replace missing values to Nothing, so a missed run is a break in the line. Baseline is dashed and Release is dotted. Runtime by step: Stacking set to Stack.
+    - **Accuracy cards:** X axis `Run`, series `Series`; replace missing values with Nothing. Baseline is dashed and Release is dotted. With two scoring versions, each gets its own Value and Baseline series.
     - **Runtime change by run:** Y axis Percent; replace missing values with Nothing. A goal line at 0.1 marks the runtime floor.
     - **Regressions per run:** Stacking set to Stack.
 
@@ -130,8 +153,8 @@ The dashboard has three tabs, each a level of detail: **Aggregate** (one row per
 
 - **Not yet checked in a live Metabase:**
   - that a hidden column can still be passed by a click;
-  - that a URL destination pointing into Metabase opens in the same browser tab, and that a dashboard link resets the filters it doesn't pass;
   - that long Config and Recipe Details cells wrap or truncate sensibly.
+- **Public links:** the click destinations go to the dashboard's logged-in address, so they don't work on its public link.
 - **Not yet checked against the live database.**
   - The SQL ran against a local Postgres 14 copy of the table, holding the same month of rows built the way the ingest Lambda writes them.
   - It ran with `created_at` as both `timestamp` and `timestamptz`.

@@ -19,6 +19,7 @@ SELECT
   ROUND(rt_delta, 4)                                               AS "Runtime Δ",
   ROUND(cuda_delta, 4)                                             AS "CUDA Δ",
   ROUND(ram_delta, 4)                                              AS "RAM Δ",
+  CASE WHEN missed_runs > 0 THEN '—' ELSE COALESCE(acc_change, '') END AS "Accuracy",
   baseline_label                                                   AS "Baseline",
   to_char((created_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "Last run",
   left(commit_sha, 7)                                              AS "Commit",

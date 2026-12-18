@@ -9,7 +9,8 @@
 --
 -- board_status has two rows per config on the board, one per mode ('best' and
 -- 'release'): its latest develop run, scored against that mode's baseline,
--- with its status. A question that shows one comparison filters on mode. A
+-- with its status. A config is Regressed when runtime, a memory peak or an
+-- accuracy metric got worse past its floors. A question that shows one comparison filters on mode. A
 -- config that missed its cadence's latest run is Missing for 2 runs, then
 -- retired (dropped).
 
@@ -47,7 +48,12 @@ board AS (
     CASE WHEN p.missed_runs = 0 AND (CASE WHEN p.vs_release THEN p.ram_sig_rel  ELSE p.ram_sig_best  END)
          THEN CASE WHEN p.vs_release THEN p.ram_d_rel  ELSE p.ram_d_best  END END AS ram_delta,
     p.missed_runs = 0 AND NOT p.vs_release AND p.base_n BETWEEN 1 AND 2
-      OR p.missed_runs = 0 AND p.release_fallback                AS provisional
+      OR p.missed_runs = 0 AND p.release_fallback                AS provisional,
+    -- Accuracy against the release falls back per metric, in the base question
+    p.missed_runs = 0 AND CASE WHEN p.mode = 'release' THEN p.acc_worse_rel  ELSE p.acc_worse_best  END AS acc_worse,
+    p.missed_runs = 0 AND CASE WHEN p.mode = 'release' THEN p.acc_better_rel ELSE p.acc_better_best END AS acc_better,
+    CASE WHEN p.missed_runs = 0 THEN CASE WHEN p.mode = 'release' THEN p.acc_change_rel ELSE p.acc_change_best END END
+                                                                 AS acc_change
   FROM picked p
 ),
 status AS (
@@ -55,8 +61,8 @@ status AS (
     CASE
       WHEN b.missed_runs > 0 THEN 'missing'
       WHEN NOT b.vs_release AND b.base_n = 0 THEN 'first'
-      WHEN GREATEST(b.rt_delta, b.cuda_delta, b.ram_delta) > 0 THEN 'regressed'
-      WHEN LEAST(b.rt_delta, b.cuda_delta, b.ram_delta) < 0 THEN 'improved'
+      WHEN GREATEST(b.rt_delta, b.cuda_delta, b.ram_delta) > 0 OR b.acc_worse THEN 'regressed'
+      WHEN LEAST(b.rt_delta, b.cuda_delta, b.ram_delta) < 0 OR b.acc_better THEN 'improved'
       ELSE 'ok'
     END AS status
   FROM board b

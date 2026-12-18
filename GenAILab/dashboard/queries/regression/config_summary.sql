@@ -25,6 +25,8 @@ SELECT
   CASE WHEN b.missed_runs > 0 THEN '—' ELSE CONCAT(ROUND(b.runtime_min, 1), ' min') END AS "Runtime",
   CASE WHEN b.missed_runs > 0 THEN '—' ELSE CONCAT(ROUND(b.cuda_gb, 1), ' GB') END      AS "CUDA peak",
   CASE WHEN b.missed_runs > 0 THEN '—' ELSE CONCAT(ROUND(b.ram_gb, 1), ' GB') END       AS "RAM peak",
+  CASE WHEN b.missed_runs > 0 THEN '—' ELSE COALESCE(b.acc_change, '') END                AS "Accuracy vs best",
+  CASE WHEN r.missed_runs > 0 THEN '—' ELSE COALESCE(r.acc_change, '') END                AS "Accuracy vs release",
   to_char((b.created_at)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "Last run",
   left(b.commit_sha, 7)                                            AS "Commit",
   b.gpu_name                                                       AS "GPU",

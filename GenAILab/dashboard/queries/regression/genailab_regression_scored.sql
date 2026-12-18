@@ -10,8 +10,9 @@
 --
 -- One row per regression config per run, for the regression runs on develop
 -- (the board's history) and on release-* branches (the release comparison):
--- the config's identity and labels, its recipe runtime and memory peaks, and
--- both baselines. See README.md in this directory for the rules.
+-- the config's identity and labels, its recipe runtime and memory peaks, its
+-- accuracy metrics, and both baselines for each. See README.md in this
+-- directory for the rules.
 
 WITH params AS (
   -- Noise floors: a change counts only when it passes BOTH the relative and the
@@ -19,6 +20,17 @@ WITH params AS (
   SELECT 0.10::numeric AS rt_rel,   1.0::numeric AS rt_abs,    -- runtime: 10% and 1 minute
          0.05::numeric AS mem_rel,  1.0::numeric AS mem_abs,   -- CUDA/RAM peak: 5% and 1 GB
          INTERVAL '45 days' AS window_len
+),
+
+-- The accuracy metrics the board scores, which direction is better, and their
+-- noise floors (a change must pass both). A metric not listed here is ignored.
+metric_params (metric, higher_is_better, rel_floor, abs_floor) AS (
+  VALUES ('PPL',      false, 0.01, 0.0),   -- 1%
+         ('MMLU1000', true,  0.0,  1.5),   -- 1.5 points
+         ('MMMU',     true,  0.0,  1.5),
+         ('Grace',    true,  0.0,  3.0),
+         ('WER',      false, 0.0,  0.5),
+         ('CER',      false, 0.0,  0.5)
 ),
 
 rows AS (
@@ -35,7 +47,8 @@ rows AS (
     g.model_id,
     g.model_modifiers,
     g.precision,
-    g.components->'backbone'->'steps'                AS steps
+    g.components->'backbone'->'steps'                AS steps,
+    g.accuracy_results
   FROM genai_laboratory g
   WHERE g.environment->>'run_mode' IN ('regression_nightly', 'regression_weekly')
     AND (g.environment->>'branch' = 'develop' OR g.environment->>'branch' LIKE 'release-%')
@@ -160,6 +173,94 @@ release AS (
   ORDER BY release_key, created_at DESC
 ),
 
+-- Accuracy: one row per config, run and metric. A metric's series is its
+-- config, name and scoring_version, so a scoring change starts a new series.
+acc_long AS (
+  SELECT k.config_key, k.release_key, k.run_id, k.branch, k.created_at,
+         mp.metric, mp.higher_is_better, mp.rel_floor, mp.abs_floor,
+         (k.accuracy_results->mp.metric->>'result')::numeric                   AS value,
+         COALESCE((k.accuracy_results->mp.metric->>'scoring_version')::int, 1) AS scoring_version
+  FROM keyed k
+  JOIN metric_params mp ON jsonb_typeof(k.accuracy_results->mp.metric->'result') = 'number'
+),
+acc_dev AS (
+  SELECT a.*,
+    ROW_NUMBER() OVER w AS acc_rn,
+    CASE WHEN COUNT(*) OVER w3 = 3 THEN
+      a.value + LAG(a.value, 1) OVER w + LAG(a.value, 2) OVER w
+      - GREATEST(a.value, LAG(a.value, 1) OVER w, LAG(a.value, 2) OVER w)
+      - LEAST(a.value, LAG(a.value, 1) OVER w, LAG(a.value, 2) OVER w) END AS med3
+  FROM acc_long a
+  WHERE a.branch = 'develop'
+  WINDOW w  AS (PARTITION BY a.config_key, a.metric, a.scoring_version ORDER BY a.created_at),
+         w3 AS (PARTITION BY a.config_key, a.metric, a.scoring_version ORDER BY a.created_at
+                ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+),
+-- Best recent level, as for runtime, with "best" in the metric's direction
+acc_best AS (
+  SELECT j.*, b.base_n, b.best
+  FROM acc_dev j
+  CROSS JOIN params
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS base_n,
+           CASE WHEN COUNT(*) >= 3 THEN CASE WHEN j.higher_is_better THEN MAX(p.med3) ELSE MIN(p.med3) END
+                ELSE AVG(p.value) END AS best
+    FROM acc_dev p
+    WHERE p.config_key = j.config_key AND p.metric = j.metric AND p.scoring_version = j.scoring_version
+      AND p.acc_rn < j.acc_rn
+      AND p.created_at >= j.created_at - params.window_len
+  ) b ON TRUE
+),
+acc_release AS (
+  SELECT DISTINCT ON (release_key, metric, scoring_version) release_key, metric, scoring_version, value AS rel
+  FROM acc_long WHERE branch = (SELECT branch FROM release_branch)
+  ORDER BY release_key, metric, scoring_version, created_at DESC
+),
+-- Each change, signed so that worse is positive, and whether it passes both
+-- floors. Against the release, a metric with no release result falls back to
+-- its best recent level.
+acc_scored AS (
+  SELECT a.*, r.rel, COALESCE(r.rel, a.best) AS rel_or_best,
+    CASE WHEN a.higher_is_better THEN -1 ELSE 1 END * (a.value - a.best)                    AS worse_best,
+    CASE WHEN a.higher_is_better THEN -1 ELSE 1 END * (a.value - COALESCE(r.rel, a.best))   AS worse_rel,
+    abs(a.value - a.best) >= a.abs_floor
+      AND (a.rel_floor = 0 OR abs(a.value / NULLIF(a.best, 0) - 1) >= a.rel_floor)          AS sig_best,
+    abs(a.value - COALESCE(r.rel, a.best)) >= a.abs_floor
+      AND (a.rel_floor = 0 OR abs(a.value / NULLIF(COALESCE(r.rel, a.best), 0) - 1) >= a.rel_floor) AS sig_rel
+  FROM acc_best a
+  LEFT JOIN acc_release r USING (release_key, metric, scoring_version)
+),
+-- A change as text: relative for a metric with a relative floor (PPL), in
+-- points for the percentage metrics
+acc_text AS (
+  SELECT s.*,
+    CASE WHEN s.rel_floor > 0 THEN to_char((s.value / NULLIF(s.best, 0) - 1) * 100, 'FMSG990.0') || '%'
+         ELSE to_char(s.value - s.best, 'FMSG990.0') || ' pts' END                      AS change_best,
+    CASE WHEN s.rel_floor > 0 THEN to_char((s.value / NULLIF(s.rel_or_best, 0) - 1) * 100, 'FMSG990.0') || '%'
+         ELSE to_char(s.value - s.rel_or_best, 'FMSG990.0') || ' pts' END               AS change_rel
+  FROM acc_scored s
+),
+acc_summary AS (
+  SELECT config_key, run_id,
+    COALESCE(bool_or(sig_best AND worse_best > 0), false)                              AS acc_worse_best,
+    COALESCE(bool_or(sig_best AND worse_best < 0), false)                              AS acc_better_best,
+    COALESCE(bool_or(sig_rel AND worse_rel > 0), false)                                AS acc_worse_rel,
+    COALESCE(bool_or(sig_rel AND worse_rel < 0), false)                                AS acc_better_rel,
+    -- The metrics that moved, each marked ▲ worse or ▼ better, for colour rules
+    string_agg(CASE WHEN sig_best THEN CASE WHEN worse_best > 0 THEN '▲ ' ELSE '▼ ' END || metric || ' ' || change_best END,
+               ', ' ORDER BY metric)                                                    AS acc_change_best,
+    string_agg(CASE WHEN sig_rel  THEN CASE WHEN worse_rel > 0 THEN '▲ ' ELSE '▼ ' END || metric || ' ' || change_rel END,
+               ', ' ORDER BY metric)                                                    AS acc_change_rel,
+    jsonb_agg(jsonb_build_object(
+      'metric', metric, 'scoring_version', scoring_version, 'higher_is_better', higher_is_better,
+      'value', value, 'best', best, 'base_n', base_n, 'rel', rel,
+      'sig_best', COALESCE(sig_best, false), 'worse_best', worse_best, 'change_best', change_best,
+      'sig_rel', COALESCE(sig_rel, false), 'worse_rel', worse_rel, 'change_rel', change_rel)
+      ORDER BY metric)                                                                  AS accuracy
+  FROM acc_text
+  GROUP BY config_key, run_id
+),
+
 labelled AS (
   SELECT k.*,
     split_part(k.model_id, '/', -1)                                   AS model_short,
@@ -219,9 +320,16 @@ SELECT
   abs(l.ram_gb - b.ram_best) >= p.mem_abs AND abs(l.ram_gb / NULLIF(b.ram_best, 0) - 1) >= p.mem_rel           AS ram_sig_best,
   abs(l.runtime_min - rel.rt_rel) >= p.rt_abs AND abs(l.runtime_min / NULLIF(rel.rt_rel, 0) - 1) >= p.rt_rel   AS rt_sig_rel,
   abs(l.cuda_gb - rel.cuda_rel) >= p.mem_abs AND abs(l.cuda_gb / NULLIF(rel.cuda_rel, 0) - 1) >= p.mem_rel     AS cuda_sig_rel,
-  abs(l.ram_gb - rel.ram_rel) >= p.mem_abs AND abs(l.ram_gb / NULLIF(rel.ram_rel, 0) - 1) >= p.mem_rel         AS ram_sig_rel
+  abs(l.ram_gb - rel.ram_rel) >= p.mem_abs AND abs(l.ram_gb / NULLIF(rel.ram_rel, 0) - 1) >= p.mem_rel         AS ram_sig_rel,
+  -- Accuracy: per-metric detail (one object per metric), and whether any
+  -- metric got worse or better past its floors, against each baseline
+  acc.accuracy,
+  COALESCE(acc.acc_worse_best, false) AS acc_worse_best, COALESCE(acc.acc_better_best, false) AS acc_better_best,
+  COALESCE(acc.acc_worse_rel, false)  AS acc_worse_rel,  COALESCE(acc.acc_better_rel, false)  AS acc_better_rel,
+  acc.acc_change_best, acc.acc_change_rel
 FROM labelled l
 CROSS JOIN params p
 LEFT JOIN dev d     ON d.config_key = l.config_key AND d.run_id = l.run_id
 LEFT JOIN best b    ON b.config_key = l.config_key AND b.run_id = l.run_id
 LEFT JOIN release rel ON rel.release_key = l.release_key
+LEFT JOIN acc_summary acc ON acc.config_key = l.config_key AND acc.run_id = l.run_id
