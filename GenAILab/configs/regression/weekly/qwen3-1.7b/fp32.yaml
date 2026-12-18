@@ -2,9 +2,8 @@
 # Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-1.7b/fp32.yaml
 model:
   model_id: Qwen/Qwen3-1.7B
-  sequence_length: 2048
+  sequence_length: [2048, 128, 1]
   context_length: 4096
 metrics:
 - name: MMLU1000
-- name: TinyMMLU
 - name: PPL

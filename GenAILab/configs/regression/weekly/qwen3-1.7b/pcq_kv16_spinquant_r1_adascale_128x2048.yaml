@@ -2,7 +2,7 @@
 # Run: python -m GenAILab --framework onnx --config GenAILab/configs/regression/weekly/qwen3-1.7b/pcq_kv16_spinquant_r1_adascale_128x2048.yaml
 model:
   model_id: Qwen/Qwen3-1.7B
-  sequence_length: 2048
+  sequence_length: [2048, 128, 1]
   context_length: 4096
 precision:
   kv_cache: int16
@@ -21,5 +21,4 @@ recipe:
     split: train
 metrics:
 - name: MMLU1000
-- name: TinyMMLU
 - name: PPL
