@@ -2,16 +2,16 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Resolve the scorecard config file for a given variant and run mode.
+# Resolve the scorecard config file for the run modes that run as one job per
+# framework:
 #
-#   regression_nightly → every config in GenAILab/configs/regression/nightly/
-#   regression_weekly  → every config in GenAILab/configs/regression/weekly/
-#   acceptance         → every config in GenAILab/configs/acceptance/
-#   ad_hoc             → the base64 config, decoded to a staging file
+#   acceptance → every config in GenAILab/configs/acceptance/
+#   ad_hoc     → the base64 config, decoded to a staging file
 #
-# A suite folder holds one config per file (<model>/<config>.yaml); they are
-# joined, in sorted path order, into one multi-document staging file. Every
-# config is shared by both frameworks.
+# The acceptance folder holds one config per file (<model>/<config>.yaml); they
+# are joined, in sorted path order, into one multi-document staging file. Every
+# config is shared by both frameworks. The regression suites run one job per
+# config instead (scripts/all/plan_suite_items.py).
 #
 # Usage:
 #   scripts/all/resolve_genai_config.sh <variant> <run_mode> [b64_config]
@@ -46,12 +46,8 @@ case "$RUN_MODE" in
     cat "$STAGING_PATH"
     CONFIG_PATH="$STAGING_PATH"
     ;;
-  regression_nightly|regression_weekly|acceptance)
-    if [ "$RUN_MODE" = acceptance ]; then
-      SUITE_DIR="$CONFIG_DIR/acceptance"
-    else
-      SUITE_DIR="$CONFIG_DIR/regression/${RUN_MODE#regression_}"
-    fi
+  acceptance)
+    SUITE_DIR="$CONFIG_DIR/acceptance"
     mapfile -t FILES < <(find "$SUITE_DIR" -type f -name '*.yaml' 2>/dev/null | LC_ALL=C sort)
     if [ "${#FILES[@]}" -eq 0 ]; then
       echo "Error: no configs for run mode $RUN_MODE in $SUITE_DIR"
@@ -67,7 +63,7 @@ case "$RUN_MODE" in
     CONFIG_PATH="$STAGING_PATH"
     ;;
   *)
-    echo "Error: unknown run mode '$RUN_MODE'; expected regression_nightly, regression_weekly, acceptance or ad_hoc."
+    echo "Error: unknown run mode '$RUN_MODE'; expected acceptance or ad_hoc (the regression suites are planned per config)."
     exit 1
     ;;
 esac

@@ -139,28 +139,10 @@ runs:
     # -------------------------------------------------------------------
     # Run tests
     # -------------------------------------------------------------------
-    - name: Select models
-      id: select
-      shell: bash
-      env:
-        # Through env: models is free text from the dispatch form.
-        CONFIG: ${{ inputs.config }}
-        RUN_MODE: ${{ inputs.run-mode }}
-        MODELS: ${{ inputs.models }}
-      run: |
-        # The runner runs every document of the config it's given, so a
-        # regression run limited to some models gets a filtered copy.
-        CONFIG_PATH="$CONFIG"
-        if [[ "$RUN_MODE" == regression_* && "$(printf '%s' "$MODELS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" != "all" ]]; then
-          CONFIG_PATH="GenAILab/scorecard_config_selected.yaml"
-          .venv/bin/python scripts/all/filter_genai_config.py "$CONFIG" "$CONFIG_PATH" "$MODELS"
-        fi
-        echo "path=$CONFIG_PATH" >> "$GITHUB_OUTPUT"
-
     - name: Validate config
       shell: bash
       env:
-        CONFIG_PATH: ${{ steps.select.outputs.path }}
+        CONFIG_PATH: ${{ inputs.config }}
       run: |
         if [ ! -s "${CONFIG_PATH}" ]; then
           echo "Error: Config file '${CONFIG_PATH}' does not exist or is empty."
@@ -223,7 +205,7 @@ runs:
         HF_DATASETS_CACHE: ${{ steps.cache-dirs.outputs.hf-datasets }}
         INPUT_HUGGINGFACE_TOKEN: ${{ inputs.huggingface-token }}
         INPUT_VARIANT: ${{ inputs.variant }}
-        CONFIG_PATH: ${{ steps.select.outputs.path }}
+        CONFIG_PATH: ${{ inputs.config }}
       run: |
         source .venv/bin/activate
         export PYTHONPATH=$PYTHONPATH:$(pwd)
@@ -325,7 +307,7 @@ runs:
         python3 - << 'PY_EOF'
         import json, os
 
-        # Normalized like scripts/all/filter_genai_config.py reads it, so the
+        # Normalized like scorecard_ci.select_models reads it, so the
         # regression board can require models == "all" exactly.
         models = os.environ["MODELS"].strip().lower()
         if models != "all":
