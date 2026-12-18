@@ -2906,12 +2906,14 @@ _FROZEN_NO_OPS = {
     "data_type": lambda q: setattr(q, "data_type", QuantizationDataType.float),
     "use_symmetric_encodings": lambda q: setattr(q, "use_symmetric_encodings", True),
     "load_encodings": lambda q: q.load_encodings(create_encoding(-1e4, 1e4, 16, False)),
-    "update_quantizer_and_load_encodings": lambda q: q.update_quantizer_and_load_encodings(
-        create_encoding(-1e4, 1e4, 16, False),
-        True,
-        True,
-        True,
-        QuantizationDataType.int,
+    "update_quantizer_and_load_encodings": lambda q: (
+        q.update_quantizer_and_load_encodings(
+            create_encoding(-1e4, 1e4, 16, False),
+            True,
+            True,
+            True,
+            QuantizationDataType.int,
+        )
     ),
     "_load_encodings_dict": lambda q: q._load_encodings_dict(
         AffineEncoding(

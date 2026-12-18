@@ -122,6 +122,35 @@ class ConnectedGraph(AimetCommonConnectedGraph):
         """
         _rebind_static_tensors(self.model.graph, model.graph)
 
+    def _rebind_static_tensor(self, source: onnx_ir.Value):
+        """
+        Point the same-named static value of the connected graph's model at the tensor that
+        ``source`` holds now: an initializer, or the ``value`` of a Constant node.
+
+        The one-value form of :meth:`_reset_model`, for a caller that replaced one tensor of
+        the model the connected graph reads from. Does nothing if the connected graph has no
+        static value of that name, e.g. one inside a Loop body it does not represent.
+
+        :param source: Static value of the model the connected graph reads its tensors from
+        """
+        product = self._products.get(source.name)
+        if product is None:
+            return
+        value = product.value
+        if value is source or static_tensor(value) is None:
+            return
+        producer, source_producer = value.producer(), source.producer()
+        if (
+            producer is not None
+            and producer.op_type == "Constant"
+            and source_producer is not None
+            and source_producer.op_type == "Constant"
+            and "value" in source_producer.attributes
+        ):
+            producer.attributes["value"] = source_producer.attributes["value"]
+        if value.const_value is not None or value.is_initializer():
+            value.const_value = static_tensor(source)
+
     def op_of(self, node: Optional[onnx_ir.Node]) -> Optional[Op]:
         """
         Op of ``node``, or None if the connected graph does not represent it, e.g. a Constant

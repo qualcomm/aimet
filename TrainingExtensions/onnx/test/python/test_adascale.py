@@ -1237,7 +1237,7 @@ class TestAdascaleQuantizer:
                     scales_lr=5e-4,
                     num_iterations=100,
                 )
-                sim.model.model.CopyFrom(onnx_ir.to_proto(sim_model))
+                sim._reset_model(sim_model)  # pylint: disable=protected-access
 
             updated_weights = {}
             for initializer in sim.model.model.graph.initializer:
@@ -1370,7 +1370,7 @@ class TestAdascaleQuantizer:
             block_input_output_names=(input_names, ["y1"]),
             num_iterations=num_iterations,
         )
-        sim.model.model.CopyFrom(onnx_ir.to_proto(sim_model))
+        sim._reset_model(sim_model)  # pylint: disable=protected-access
         return sim, before, snapshot()
 
     def test_block_level_api_if_matches_flat(self):
@@ -1669,16 +1669,19 @@ class TestAdascaleQuantizer:
         sim._compute_param_encodings(dummy_input=inputs[0])
         AdaScale._apply_adascale(sim, inputs, [("x", "y1")], num_iterations=1)
 
-        initializers = {init.name: init for init in sim.model.model.graph.initializer}
+        value_map = onnx_ir.convenience.create_value_mapping(sim.ir_model.graph)
         params = [
             product
             for op in sim.connected_graph.get_all_ops().values()
             for product, _ in op.parameters.values()
-            if product.name in initializers
+            if product.name in value_map
         ]
         assert params
         for product in params:
-            assert product.tensor.raw is initializers[product.name]
+            # ConnectedGraph._reset_model() rebinds each Value's const_value to the sim's
+            # tensor by name (meta/connectedgraph.py:_rebind_static_tensors) rather than
+            # replacing the Value wrapper itself, so identity holds on const_value, not Value.
+            assert product.value.const_value is value_map[product.name].const_value
 
     def test_block_weight_read_by_both_branches_raises(self):
         """
@@ -1825,7 +1828,7 @@ class TestAdascaleQuantizer:
             block_input_output_names=(["x", "cond"], ["y"]),
             num_iterations=20,
         )
-        sim.model.model.CopyFrom(onnx_ir.to_proto(sim_model))
+        sim._reset_model(sim_model)  # pylint: disable=protected-access
         assert not np.array_equal(before, w_else())
 
     @pytest.mark.parallel

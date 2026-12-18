@@ -83,22 +83,26 @@ class SpinQuant(PreQuantizationTechnique):
 
 
 def _get_lm_head_node_names(quantsim: QuantizationSimModel) -> list[str]:
+    # Read the names from one snapshot of the sim's IR graph.
+    graph = quantsim.ir_model.graph
     lm_head_node_names = []
-    vocab_size = (
-        quantsim.model.model.graph.output[0].type.tensor_type.shape.dim[-1].dim_value
-    )
+    vocab_size = graph.outputs[0].shape[-1]
+    # A dynamic (symbolic or unknown) vocab dim cannot identify the LM head.
+    # Matching on it would be wrong (None matches any unknown dim), so no match.
+    if not isinstance(vocab_size, int):
+        return lm_head_node_names
     node_input_map = {
-        node.input[1]: node
-        for node in quantsim.model.model.graph.node
-        if node.op_type in ("Gemm", "MatMul", "Conv")
+        node.inputs[1].name: node
+        for node in graph
+        if node.op_type in ("Gemm", "MatMul", "Conv") and node.inputs[1] is not None
     }
-    for weight in quantsim.model.model.graph.initializer:
-        if vocab_size in weight.dims:
+    for value in graph.initializers.values():
+        shape = value.shape
+        if shape is not None and vocab_size in tuple(shape):
             for suffix in ("", "_updated", "_qdq"):
-                candidate_name = weight.name + suffix if suffix else weight.name
+                candidate_name = value.name + suffix if suffix else value.name
                 if candidate_name in node_input_map:
-                    node = node_input_map[candidate_name]
-                    lm_head_node_names.append(node.name)
+                    lm_head_node_names.append(node_input_map[candidate_name].name)
     return lm_head_node_names
 
 
@@ -177,8 +181,13 @@ class RemoveQuantization(QuantizationTechnique):
         dataloader: DataLoader,
         **kwargs,
     ):
-        # Remove all quantization nodes from the ONNX model.
-        quantsim._reset_model(quantsim.remove_quantizers(quantsim.model.model))
+        # Remove all quantization nodes from a clone of the sim's IR model.
+        # The clone shares tensor objects with the sim's model and no weights
+        # are copied; _remove_quantizers only rewires and deletes QcQuantizeOp nodes.
+        # pylint: disable=protected-access
+        quantsim._reset_model(
+            QuantizationSimModel._remove_quantizers(quantsim.ir_model.clone())
+        )
         quantsim._rebuild_session()
 
 
@@ -304,7 +313,6 @@ class SeqMSE(QuantizationTechnique):
         print("Starting Sequential MSE...")
         params = SeqMseParams(num_batches=num_iterations)
         seq_mse = SequentialMse(
-            model=quantsim.model,
             sim=quantsim,
             params=params,
             data_loader=inputs,

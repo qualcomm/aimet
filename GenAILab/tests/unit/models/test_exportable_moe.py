@@ -614,7 +614,7 @@ def test_is_onnx_sim_does_not_build_the_session():
     from GenAILab.qai_hub_lm.transforms.exportable_moe import _is_onnx_sim
 
     class LazySim:
-        model = type("ONNXModel", (), {"model": object()})()
+        ir_model = object()
 
         def _rebuild_session(self):
             pass
@@ -630,13 +630,31 @@ class TestForcedOnnxSim:
     """forced_expert_activation on an aimet-onnx sim: patches its in-memory graph."""
 
     class FakeSim:
-        """The three attributes the ONNX path reads; counts session rebuilds."""
+        """The attributes the ONNX path reads; counts session rebuilds and invalidations.
+
+        ``ir_model`` is built ONCE, here, exactly like the real sim's persistent ``ir_model``
+        attribute -- it is never re-derived from a backing proto on access. A test that wants to
+        mutate the graph after construction must mutate ``sim.ir_model`` directly (ir-native),
+        not ``sim.model.model`` (the proto): the production code under test writes only through
+        ``aimet_onnx.ir_utils.set_static_tensor`` on the ``onnx_ir.Value`` it already holds,
+        never back into a ``ModelProto``, so a later proto mutation would never be seen.
+
+        ``model`` (a proto) is kept only as the test's own scratch space for building graphs
+        with the ``onnx`` helper API before constructing the ``FakeSim``.
+        """
 
         def __init__(self, model):
+            import onnx_ir
+
             self.model = type("ONNXModel", (), {"model": model})()
+            self.ir_model = onnx_ir.from_proto(model)
             self.session = object()
             self.rebuilds = 0
+            self.invalidations = 0
             self.qc_quantize_op_dict = {}
+
+        def _invalidate_session(self):
+            self.invalidations += 1
 
         def _rebuild_session(self):
             self.rebuilds += 1
@@ -661,12 +679,12 @@ class TestForcedOnnxSim:
 
     @staticmethod
     def _value(sim):
-        from onnx import numpy_helper
-
-        init = next(
-            i for i in sim.model.model.graph.initializer if i.name == "force_all"
-        )
-        return float(numpy_helper.to_array(init)[0])
+        # Read through sim.ir_model -- the owner -- not sim.model (a disposable
+        # snapshot), so this test actually proves the write reached the owner
+        # (G7, c4c5-implementation-plan.md section 8) instead of merely a
+        # re-export of whatever the owner already held.
+        value = sim.ir_model.graph.initializers["force_all"]
+        return float(value.const_value.numpy()[0])
 
     def test_forces_and_restores(self):
         sim = self._sim()
@@ -730,13 +748,17 @@ class TestForcedOnnxSim:
         Then: It raises without writing either initializer
         """
         import numpy as np
-        from onnx import numpy_helper
+        import onnx_ir
 
         sim = self._sim()
-        graph = sim.model.model.graph
-        graph.initializer.append(
-            numpy_helper.from_array(np.zeros(2, np.float32), "layer1.force_all")
+        bad = onnx_ir.Value(
+            name="layer1.force_all",
+            type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
         )
+        bad.const_value = onnx_ir.tensor(
+            np.zeros(2, np.float32), name="layer1.force_all"
+        )
+        sim.ir_model.graph.register_initializer(bad)
         with pytest.raises(RuntimeError, match="expected \\[1\\]"):
             with forced_expert_activation(sim):
                 pass
@@ -765,18 +787,20 @@ class TestForcedOnnxSim:
 
     def test_looks_through_the_sims_force_all_quantizer(self):
         """aimet-onnx puts a QcQuantizeOp on force_all; only its readers count."""
-        onnx = pytest.importorskip("onnx")
+        import onnx_ir
+
         sim = self._sim()
-        graph = sim.model.model.graph
-        graph.node[0].input[1] = "force_all_updated"
-        graph.node.insert(
-            0,
-            onnx.helper.make_node("QcQuantizeOp", ["force_all"], ["force_all_updated"]),
-        )
+        max_node = sim.ir_model.graph[0]
+        force_all = sim.ir_model.graph.initializers["force_all"]
+        qcq_out = onnx_ir.Value(name="force_all_updated")
+        qcq = onnx_ir.node("QcQuantizeOp", inputs=[force_all], outputs=[qcq_out])
+        sim.ir_model.graph.insert_before(max_node, [qcq])
+        max_node.replace_input_with(1, qcq_out)
+
         with forced_expert_activation(sim):
             assert self._value(sim) == 1.0
 
-        graph.node[1].op_type = "Greater"
+        qcq.op_type = "Greater"
         with pytest.raises(RuntimeError, match="not only by"):
             with forced_expert_activation(sim):
                 pass
@@ -801,19 +825,172 @@ class TestForcedOnnxSim:
             graph, opset_imports=[onnx.helper.make_opsetid("", 20)]
         )
         sim = self.FakeSim(model)
-        init = sim.model.model.graph.initializer[0]
         with forced_expert_activation(sim):
-            assert init.data_type == elem
-            assert float(numpy_helper.to_array(init)[0]) == 1.0
+            value = sim.ir_model.graph.initializers["force_all"]
+            assert value.const_value.numpy().dtype == np_dtype
+            assert float(value.const_value.numpy()[0]) == 1.0
             # What ORT checked: both Max inputs share one type.
             onnx.shape_inference.infer_shapes(model, strict_mode=True)
-        assert init.data_type == elem
-        assert float(numpy_helper.to_array(init)[0]) == 0.0
+        value = sim.ir_model.graph.initializers["force_all"]
+        assert value.const_value.numpy().dtype == np_dtype
+        assert float(value.const_value.numpy()[0]) == 0.0
 
     def test_export_phase_rejected(self):
         with pytest.raises(ValueError, match="already exported"):
             with forced_expert_activation(self._sim(), phase="export"):
                 pass
+
+    def test_force_all_inside_if_branch_raises_no_keyerror(self):
+        """Regression for the by-name resolution bug: a force_all defined only inside an If
+        branch used to raise KeyError, because sim.set_param_value resolved by name through a
+        map that excludes subgraphs by default."""
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("onnxruntime")
+        import numpy as np
+        from onnx import helper, numpy_helper, TensorProto
+        from aimet_onnx.quantsim import QuantizationSimModel
+
+        then_graph = helper.make_graph(
+            [helper.make_node("Max", ["cond_in", "force_all"], ["then_out"])],
+            "then_graph",
+            [],
+            [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, [1])],
+            initializer=[
+                numpy_helper.from_array(np.array([0.0], np.float32), "force_all")
+            ],
+        )
+        else_graph = helper.make_graph(
+            [helper.make_node("Identity", ["cond_in"], ["then_out"])],
+            "else_graph",
+            [],
+            [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, [1])],
+        )
+        if_node = helper.make_node(
+            "If", ["cond"], ["y"], then_branch=then_graph, else_branch=else_graph
+        )
+        main_graph = helper.make_graph(
+            [if_node],
+            "main",
+            [
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, [1]),
+                helper.make_tensor_value_info("cond_in", TensorProto.FLOAT, [1]),
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+        )
+        model = helper.make_model(
+            main_graph, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        model.ir_version = 10
+        onnx.checker.check_model(model, full_check=False)
+        dummy_input = {
+            "cond": np.array([True]),
+            "cond_in": np.array([1.0], dtype=np.float32),
+        }
+        sim = QuantizationSimModel(
+            model, dummy_input=dummy_input, providers=["CPUExecutionProvider"]
+        )
+
+        from GenAILab.qai_hub_lm.transforms.exportable_moe import (
+            _force_all_initializers,
+        )
+
+        with forced_expert_activation(sim) as patched:
+            assert patched == ["force_all"]
+            values = _force_all_initializers(sim.ir_model)
+            assert len(values) == 1
+            force_all_value = values[0]
+            assert float(force_all_value.const_value.numpy()[0]) == 1.0
+        values = _force_all_initializers(sim.ir_model)
+        assert len(values) == 1
+        assert float(values[0].const_value.numpy()[0]) == 0.0
+
+    def test_force_all_duplicate_name_in_sibling_loop_bodies(self):
+        """Regression for the by-name collision bug: two sibling Loop bodies defining their
+        own force_all used to collapse to one entry in sim._value_map() (first name wins), so
+        only one sibling was ever patched while the other was silently left unforced."""
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("onnxruntime")
+        import numpy as np
+        from onnx import helper, numpy_helper, TensorProto
+        from aimet_onnx.quantsim import (
+            QuantizationSimModel,
+            _quantize_subgraphs_enabled,
+        )
+
+        def loop_body(tag):
+            return helper.make_graph(
+                [
+                    helper.make_node(
+                        "Max", [f"carry_in_{tag}", "force_all"], [f"carry_out_{tag}"]
+                    ),
+                    helper.make_node("Identity", ["cond_in"], ["cond_out"]),
+                ],
+                f"loop_body_{tag}",
+                [
+                    helper.make_tensor_value_info("iter_num", TensorProto.INT64, []),
+                    helper.make_tensor_value_info("cond_in", TensorProto.BOOL, []),
+                    helper.make_tensor_value_info(
+                        f"carry_in_{tag}", TensorProto.FLOAT, [1]
+                    ),
+                ],
+                [
+                    helper.make_tensor_value_info("cond_out", TensorProto.BOOL, []),
+                    helper.make_tensor_value_info(
+                        f"carry_out_{tag}", TensorProto.FLOAT, [1]
+                    ),
+                ],
+                initializer=[
+                    numpy_helper.from_array(np.array([0.0], np.float32), "force_all")
+                ],
+            )
+
+        loop_a = helper.make_node(
+            "Loop", ["trip_count", "cond", "carry_a"], ["out_a"], body=loop_body("a")
+        )
+        loop_b = helper.make_node(
+            "Loop", ["trip_count", "cond", "carry_b"], ["out_b"], body=loop_body("b")
+        )
+        main_graph = helper.make_graph(
+            [loop_a, loop_b, helper.make_node("Add", ["out_a", "out_b"], ["y"])],
+            "main",
+            [
+                helper.make_tensor_value_info("trip_count", TensorProto.INT64, []),
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("carry_a", TensorProto.FLOAT, [1]),
+                helper.make_tensor_value_info("carry_b", TensorProto.FLOAT, [1]),
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+        )
+        model = helper.make_model(
+            main_graph, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        model.ir_version = 10
+        onnx.checker.check_model(model, full_check=False)
+        dummy_input = {
+            "trip_count": np.array(1, dtype=np.int64),
+            "cond": np.array(True),
+            "carry_a": np.array([1.0], dtype=np.float32),
+            "carry_b": np.array([1.0], dtype=np.float32),
+        }
+        with _quantize_subgraphs_enabled(True):
+            sim = QuantizationSimModel(
+                model, dummy_input=dummy_input, providers=["CPUExecutionProvider"]
+            )
+            from GenAILab.qai_hub_lm.transforms.exportable_moe import (
+                _force_all_initializers,
+            )
+
+            with forced_expert_activation(sim):
+                values = [
+                    float(v.const_value.numpy()[0])
+                    for v in _force_all_initializers(sim.ir_model)
+                ]
+                assert values == [1.0, 1.0], values
+            values = [
+                float(v.const_value.numpy()[0])
+                for v in _force_all_initializers(sim.ir_model)
+            ]
+            assert values == [0.0, 0.0], values
 
 
 class TestOnnxExport:
@@ -920,11 +1097,13 @@ class TestOnnxExport:
         """Regression: deduplication merged force_all with a ``w > 0`` constant, so
         patching it rewrote the predicate to ``w > 1``. It must feed only Max.
         """
+        onnx_ir = pytest.importorskip("onnx_ir")
+
         from GenAILab.qai_hub_lm.transforms.exportable_moe import (
             _force_all_consumers,
         )
 
-        assert _force_all_consumers(exported["model"].graph) == {"Max"}
+        assert _force_all_consumers(onnx_ir.from_proto(exported["model"])) == {"Max"}
 
     def test_force_all_buffer_is_not_scalar(self, exported):
         """Shape [1] cannot be merged with a 0-d comparison constant."""
@@ -1197,8 +1376,8 @@ class TestReducedPrecision:
         assert adapted.force_all.dtype == dtype
 
     def test_bf16_export_keeps_a_patchable_force_all(self, tmp_path):
-        onnx = pytest.importorskip("onnx")
-        from onnx import numpy_helper
+        onnx_ir = pytest.importorskip("onnx_ir")
+        pytest.importorskip("onnx")
 
         from GenAILab.qai_hub_lm.transforms.exportable_moe import (
             _force_all_consumers,
@@ -1222,17 +1401,17 @@ class TestReducedPrecision:
                 dynamo=True,
             )
 
-        model = onnx.load(path)
-        inits = _force_all_initializers(model.graph)
+        model = onnx_ir.load(path)
+        inits = _force_all_initializers(model)
         assert inits, "force_all initializer was folded away"
-        assert {i.data_type for i in inits} == {onnx.TensorProto.BFLOAT16}
-        assert _force_all_consumers(model.graph) == {"Max"}
+        assert {i.dtype for i in inits} == {onnx_ir.DataType.BFLOAT16}
+        assert _force_all_consumers(model) == {"Max"}
 
         assert set_onnx_force_all(path, True) >= 1
-        patched = _force_all_initializers(onnx.load(path).graph)
-        assert {i.data_type for i in patched} == {onnx.TensorProto.BFLOAT16}
+        patched = _force_all_initializers(onnx_ir.load(path))
+        assert {i.dtype for i in patched} == {onnx_ir.DataType.BFLOAT16}
         assert all(
-            numpy_helper.to_array(i).astype("float32").item() == 1.0 for i in patched
+            init.const_value.numpy().astype("float32").item() == 1.0 for init in patched
         )
 
 

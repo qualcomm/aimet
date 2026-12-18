@@ -12,7 +12,7 @@ contain exactly ``k`` active norms per block plus one final active norm:
 Most architectures use k=2 (pre-attention norm + pre-FFN norm, e.g. Llama/Qwen).
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import onnx_ir
 
@@ -29,7 +29,7 @@ _logger = AimetLogger.get_area_logger(AimetLogger.LogAreas.LlmTopology)
 
 
 def get_decoder_block_boundaries(
-    model: ModelProto,
+    model: Union[ModelProto, onnx_ir.Model],
     *,
     expected_num_blocks: Optional[int] = None,
     active_norms_per_block: Optional[int] = None,

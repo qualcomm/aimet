@@ -427,7 +427,7 @@ def test_apply_seq_mse_for_conv(
     num_candidates = 20
     seq_params = SeqMseParams(num_candidates=num_candidates, num_batches=2)
     seq_params.loss_fn = loss_fn
-    seq_mse = SequentialMse(model, sim, seq_params, inputs)
+    seq_mse = SequentialMse(sim, seq_params, inputs)
 
     # Get the initial max tensor used to compute expected values.
     (layer,) = find_layers(sim.connected_graph.model.graph, [])
@@ -548,7 +548,7 @@ def test_apply_seq_mse_for_split(param_bw, loss_fn, enable_pcq, tmp_dir):
     if loss_fn != "mse":
         seq_params = SeqMseParams(num_batches=1)
         seq_params.loss_fn = loss_fn
-        seq_mse = SequentialMse(model, sim, seq_params, inputs)
+        seq_mse = SequentialMse(sim, seq_params, inputs)
         seq_mse.apply_seq_mse_algo()
     else:
         apply_seq_mse(sim, inputs[:1])
@@ -590,7 +590,7 @@ def _plain_seq_mse(model, tmp_dir):
         ),
     )
     inputs = [make_dummy_input(onnx_model) for _ in range(10)]
-    return SequentialMse(model, sim, SeqMseParams(num_batches=1), inputs)
+    return SequentialMse(sim, SeqMseParams(num_batches=1), inputs)
 
 
 def test_frontier_levels_for_split(tmp_dir):
@@ -707,7 +707,7 @@ def test_names_to_optimize_skips_control_flow_body_layers():
             quant_scheme=QuantScheme.post_training_tf,
             providers=["CPUExecutionProvider"],
         )
-    seq_mse = SequentialMse(model, sim, SeqMseParams(num_batches=1), [inputs])
+    seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), [inputs])
 
     assert "W_body" in seq_mse.sim.qc_quantize_op_dict
     plan = seq_mse._frontier_plan()
@@ -740,7 +740,7 @@ def test_apply_seq_mse_for_residual_model(param_bw, loss_fn, enable_pcq, tmp_dir
     if loss_fn != "mse":
         seq_params = SeqMseParams(num_batches=2)
         seq_params.loss_fn = loss_fn
-        seq_mse = SequentialMse(model, sim, seq_params, inputs)
+        seq_mse = SequentialMse(sim, seq_params, inputs)
         seq_mse.apply_seq_mse_algo()
     else:
         apply_seq_mse(sim, inputs[:1])
@@ -819,7 +819,7 @@ def test_disable_subgraph_quantizers():
     sim.compute_encodings(lambda sess: sess.run(None, make_dummy_input(model)))
     seq_params = SeqMseParams(num_batches=2)
     dataloader = [make_dummy_input(model) for _ in range(2)]
-    seq_mse = SequentialMse(model, sim, seq_params, dataloader)
+    seq_mse = SequentialMse(sim, seq_params, dataloader)
 
     enabled = {q for q in sim.qc_quantize_op_dict.values() if q.enabled}
     assert enabled
@@ -847,7 +847,7 @@ def test_scan_reading_outer_activation(quantize_subgraphs):
             default_param_bw=4,
         )
     inputs = [make_dummy_input(model) for _ in range(2)]
-    seq_mse = SequentialMse(model, sim, SeqMseParams(num_batches=2), inputs)
+    seq_mse = SequentialMse(sim, SeqMseParams(num_batches=2), inputs)
 
     """
     When: The Scan body reads a top-level activation that is not an input of the Scan node
@@ -907,7 +907,7 @@ def test_if_steps_are_planned_with_their_branches():
     model = models_for_tests.predicated_experts_model()
     sim = _if_sim(model)
     seq_mse = SequentialMse(
-        model, sim, SeqMseParams(num_batches=1), _expert_samples(1, lambda i: True)
+        sim, SeqMseParams(num_batches=1), _expert_samples(1, lambda i: True)
     )
     plan = seq_mse._frontier_plan()
 
@@ -944,7 +944,7 @@ def test_if_branch_is_optimized_on_the_samples_that_take_it(loss_fn, monkeypatch
 
     def run(sim, samples):
         params = SeqMseParams(num_batches=None, num_candidates=8, loss_fn=loss_fn)
-        SequentialMse(None, sim, params, samples).apply_seq_mse_algo()
+        SequentialMse(sim, params, samples).apply_seq_mse_algo()
 
     samples = _expert_samples(6, lambda i: i % 2 == 0)
     sim = _if_sim(models_for_tests.predicated_experts_model())
@@ -986,7 +986,7 @@ def test_if_branch_weight_the_first_sample_skips(nodes_to_exclude, loss_fn):
     ]
     sim = _if_sim(models_for_tests.weighted_if_model())
     params = SeqMseParams(num_batches=None, num_candidates=4, loss_fn=loss_fn)
-    SequentialMse(None, sim, params, samples, nodes_to_exclude).apply_seq_mse_algo()
+    SequentialMse(sim, params, samples, nodes_to_exclude).apply_seq_mse_algo()
     assert sim.qc_quantize_op_dict["w_top"].is_encoding_frozen()
     assert sim.qc_quantize_op_dict["w_else"].is_encoding_frozen() == (
         not nodes_to_exclude
@@ -1084,7 +1084,7 @@ def test_seq_mse_with_large_split_length_input():
     When: Split's split_sizes input exceeds onnx_ir's default external data threshold of 256 bytes
     Then: It stays inline in the split graph, so ORT can infer Split's output shapes
     """
-    seq_mse = SequentialMse(model, sim, SeqMseParams(num_batches=2), inputs)
+    seq_mse = SequentialMse(sim, SeqMseParams(num_batches=2), inputs)
     subgraph_path = seq_mse._split_onnx_graph(["input"], ["concat_out"])
     subgraph = onnx.load_model(subgraph_path, load_external_data=False)
     (split_sizes,) = (
@@ -1212,7 +1212,7 @@ def test_seq_mse_skips_weightless_dynamic_matmul(tmp_dir):
         }
     ]
 
-    seq_mse = SequentialMse(model, sim, SeqMseParams(num_batches=1), inputs)
+    seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), inputs)
 
     """
     When: A model contains a weightless dynamic MatMul (activation x model-input.
@@ -1416,7 +1416,7 @@ def test_seq_mse_with_bfloat16_model(io_dtype, block_size, loss_fn):
                 strict=True,
             )
         params = SeqMseParams(num_batches=None, num_candidates=8, loss_fn=loss_fn)
-        SequentialMse(None, sim, params, inputs).apply_seq_mse_algo()
+        SequentialMse(sim, params, inputs).apply_seq_mse_algo()
         return sim
 
     bf16_inputs = (
@@ -1773,7 +1773,7 @@ def test_bq_lpbq_single_layer(
     num_candidates = 20
     seq_mse_params = SeqMseParams(num_batches=None, num_candidates=num_candidates)
     seq_mse = SequentialMse(
-        None, sim, seq_mse_params, [make_dummy_input(model.model) for _ in range(3)]
+        sim, seq_mse_params, [make_dummy_input(model.model) for _ in range(3)]
     )
 
     (layer,) = find_layers(sim.connected_graph.model.graph, [])
@@ -2006,7 +2006,7 @@ def test_lpbq_seq_mse_chunked_matches_full(monkeypatch):
 
     # normal path (no sequential chunking, seq_len=100)
     sim_full = _make_sim()
-    SequentialMse(None, sim_full, params, inputs).apply_seq_mse_algo()
+    SequentialMse(sim_full, params, inputs).apply_seq_mse_algo()
 
     # force chunk_size=1
     monkeypatch.setattr(
@@ -2015,7 +2015,7 @@ def test_lpbq_seq_mse_chunked_matches_full(monkeypatch):
         lambda *args, **kwargs: 1,
     )
     sim_chunked = _make_sim()
-    SequentialMse(None, sim_chunked, params, inputs).apply_seq_mse_algo()
+    SequentialMse(sim_chunked, params, inputs).apply_seq_mse_algo()
 
     # Encoding max must be identical between both runs
     for name in sim_full.qc_quantize_op_dict:
@@ -2114,7 +2114,7 @@ class TestFrontierLevels:
         )
         for quantizer in sim.qc_quantize_op_dict.values():
             quantizer.enabled = False
-        seq_mse = SequentialMse(model, sim, SeqMseParams(num_batches=1), [cached_data])
+        seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), [cached_data])
         _assert_sampled_match_one_shot(seq_mse)
 
     @pytest.mark.parametrize(
@@ -2143,7 +2143,7 @@ class TestFrontierLevels:
             providers=["CPUExecutionProvider"],
         )
         seq_mse = SequentialMse(
-            model, sim, SeqMseParams(num_batches=1), [make_dummy_input(model.model)]
+            sim, SeqMseParams(num_batches=1), [make_dummy_input(model.model)]
         )
         assert [sorted(name for name, _, _ in level) for level in _levels(seq_mse)] == (
             expected
@@ -2161,7 +2161,6 @@ class TestFrontierLevels:
             providers=["CPUExecutionProvider"],
         )
         seq_mse = SequentialMse(
-            model,
             sim,
             SeqMseParams(num_batches=1),
             [make_dummy_input(model.model)],
@@ -2773,7 +2772,7 @@ def _seq_mse_for(model, inputs, providers=("CPUExecutionProvider",)):
         quant_scheme=QuantScheme.post_training_tf,
         providers=list(providers),
     )
-    return SequentialMse(model, sim, SeqMseParams(num_batches=1), [inputs])
+    return SequentialMse(sim, SeqMseParams(num_batches=1), [inputs])
 
 
 def _levels_and_frontier(seq_mse):
@@ -2873,9 +2872,7 @@ class TestFrontierDecoder:
         )
         for quantizer in sim.qc_quantize_op_dict.values():
             quantizer.enabled = False
-        seq_mse = SequentialMse(
-            model, sim, SeqMseParams(num_batches=1), [_decoder_inputs()]
-        )
+        seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), [_decoder_inputs()])
         _assert_sampled_match_one_shot(seq_mse)
 
 
@@ -3095,9 +3092,7 @@ class TestResidualAddBoundaryHF:
         )
         for quantizer in sim.qc_quantize_op_dict.values():
             quantizer.enabled = False
-        seq_mse = SequentialMse(
-            copy.deepcopy(onnx_model), sim, SeqMseParams(num_batches=1), [inputs]
-        )
+        seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), [inputs])
         _assert_sampled_match_one_shot(
             seq_mse, atol=1e-5 if dtype == torch.float32 else 1e-2
         )
@@ -3323,7 +3318,7 @@ def _frontier_sim_and_inputs(case, num_samples=2):
 
 def _frontier_seq_mse(model, sim, inputs, **kwargs):
     params = SeqMseParams(num_batches=len(inputs), num_candidates=4)
-    return SequentialMse(model, sim, params, inputs, **kwargs)
+    return SequentialMse(sim, params, inputs, **kwargs)
 
 
 class TestFrontierSampling:
@@ -3406,3 +3401,47 @@ class TestFrontierSampling:
         inputs = [{"hidden": _decoder_inputs()["hidden"]}]
         with pytest.raises(ValueError, match="must be present in the dataloader"):
             _frontier_seq_mse(model, sim, inputs)
+
+
+def test_seq_mse_keeps_large_initializers_external():
+    """
+    Given: A sim whose ir_model has a 2 MiB initializer, which is an ExternalTensor
+    When: SequentialMse is constructed and a subgraph is split out of it
+    Then: The seq_mse model's large initializer is still an ExternalTensor (no reload
+          materialized it), and so is the sim's own copy
+    """
+    np.random.seed(0)
+    w = np.random.randn(512, 1024).astype(np.float32)  # 2 MiB
+    x_info = onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 512])
+    y_info = onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 1024])
+    matmul = onnx.helper.make_node("MatMul", ["x", "W"], ["y"], name="matmul")
+    graph = onnx.helper.make_graph(
+        [matmul],
+        "large_init_matmul",
+        inputs=[x_info],
+        outputs=[y_info],
+        initializer=[onnx.numpy_helper.from_array(w, name="W")],
+    )
+    model = models_for_tests.make_model(graph)
+    onnx.checker.check_model(model)
+
+    sim = QuantizationSimModel(
+        copy.deepcopy(model),
+        quant_scheme=QuantScheme.post_training_tf,
+        providers=["CPUExecutionProvider"],
+    )
+    assert isinstance(
+        sim.ir_model.graph.initializers["W"].const_value, onnx_ir.ExternalTensor
+    )
+
+    inputs = [{"x": np.random.randn(1, 512).astype(np.float32)}]
+    seq_mse = SequentialMse(sim, SeqMseParams(num_batches=1), inputs)
+    seq_mse._split_onnx_graph(["x"], ["y"])
+
+    assert isinstance(
+        seq_mse._ir_model.graph.initializers["W"].const_value, onnx_ir.ExternalTensor
+    )
+    assert isinstance(
+        sim.ir_model.graph.initializers["W"].const_value, onnx_ir.ExternalTensor
+    )
+    assert np.array_equal(sim.ir_model.graph.initializers["W"].const_value.numpy(), w)

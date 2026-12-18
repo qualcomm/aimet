@@ -14,9 +14,9 @@ from packaging import version
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.quantsim import QuantizationSimModel
 from aimet_onnx.utils import (
+    create_input_dict,
     add_hook_to_get_activation,
     remove_activation_hooks,
-    create_input_dict,
     OrtInferenceSession,
     _run_session_to_numpy,
 )
@@ -88,13 +88,16 @@ class ActivationSampler:
         self.fp32_sess, self.fp32_handle = self.create_session(
             self._fp32_model, self._fp_act_name
         )
-        self.qsim_sess, self.qsim_handle = self.create_session(
-            self._quant_sim.model.model, self._quant_act_name
+        # pylint: disable=protected-access
+        self.qsim_sess = self._quant_sim._build_session_with_outputs(
+            [self._quant_act_name]
         )
 
     def create_session(self, model: onnx.ModelProto, activation: str):
         """
-        Helper to create a session using both module's input and output tensor names
+        Helper to create a session using both module's input and output tensor names.
+        Used only for the fp32 model. Quantsim sessions are built via
+        QuantizationSimModel._build_session_with_outputs.
 
         :param model: ONNX ModelProto to create a session
         :param activation: activation to add a hook to
@@ -114,7 +117,9 @@ class ActivationSampler:
         Remove all the additional model outputs added to the graph and restore its original state
         """
         remove_activation_hooks(self._fp32_model, self.fp32_handle)
-        remove_activation_hooks(self._quant_sim.model.model, self.qsim_handle)
+        # qsim_sess's extra output lives only on its own private clone (see
+        # QuantizationSimModel._build_session_with_outputs); self._quant_sim's real model was
+        # never mutated, so there is nothing to remove here.
 
     @staticmethod
     def run_session(
@@ -151,7 +156,7 @@ class ActivationSampler:
         for batch_index in range(len(dataset)):
             model_inputs = next(iterator)
             inp_data, out_data = self.sample_acts(
-                create_input_dict(self._quant_sim.model.model, model_inputs)
+                create_input_dict(self._quant_sim.ir_model, model_inputs)
             )
 
             all_inp_data.append(inp_data)

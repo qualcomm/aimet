@@ -67,6 +67,7 @@ from aimet_onnx.quantsim import (
     clamp_activation_encodings,
     set_grouped_blockwise_quantization_for_weights,
     _INT32_MINIMUM_SCALE,
+    _get_all_constants_ir,
     set_lpbq_for_params,
     set_param_type,
     _ENCODING_LOADERS,
@@ -343,12 +344,14 @@ class TestQuantSim:
         """A sim of a topologically sorted model"""
         model = build_dummy_model()
         sim = QuantizationSimModel(model, path=tmp_dir)
-        graph = sim.model.graph()
-        other_nodes = [node for node in graph.node if node.op_type != "QcQuantizeOp"]
+        other_nodes = [
+            node for node in sim.ir_model.graph if node.op_type != "QcQuantizeOp"
+        ]
 
-        # Flatten output "6" has no quantizer. The new quantizer is appended after its consumer Gemm
+        # Flatten output "6" has no quantizer. The new quantizer is placed right after its producer "flatten"
         sim._insert_quantizer("6", is_param=False)
-        assert graph.node[-1].name == "QcQuantizeOp_6"
+        names = [node.name for node in list(sim.ir_model.graph)]
+        assert names[names.index("flatten") + 1] == "QcQuantizeOp_6"
         sim._rebuild_session()
 
         """
@@ -356,14 +359,14 @@ class TestQuantSim:
         Then: 1) The quantizer is moved right after the producer of its input
               2) The other nodes are the same objects, in the same order
         """
-        assert [node.name for node in graph.node[-4:]] == [
+        assert [node.name for node in list(sim.ir_model.graph)[-4:]] == [
             "flatten",
             "QcQuantizeOp_6",
             "fc",
             "QcQuantizeOp_output",
         ]
         sorted_other_nodes = [
-            node for node in graph.node if node.op_type != "QcQuantizeOp"
+            node for node in sim.ir_model.graph if node.op_type != "QcQuantizeOp"
         ]
         assert len(sorted_other_nodes) == len(other_nodes)
         assert all(a is b for a, b in zip(sorted_other_nodes, other_nodes))
@@ -1724,10 +1727,7 @@ class TestQuantSim:
         )
 
         # Clear all quantizers from the sim
-        for node in list(sim_2.model.graph().node):
-            if node.op_type == "QcQuantizeOp":
-                sim_2.model.graph().node.remove(node)
-                sim_2.model.replace_input_of_all_nodes(node.output[0], node.input[0])
+        QuantizationSimModel._remove_quantizers(sim_2._model)
         sim_2.qc_quantize_op_dict = {}
 
         # Loading encodings with strict=False should re-load all the quantizers
@@ -7062,18 +7062,6 @@ class TestEncodingPropagation:
         model = model_factory()
         input = np.random.randn(*input_shape).astype(np.float32)
 
-        def _update_bias(initializer):
-            bias_tensor = onnx.numpy_helper.to_array(
-                initializer
-            ).copy()  # Make it writable
-            bias_tensor[:] = (
-                100  # Ensures that we exceed int32 range for all bias values.
-            )
-            updated_tensor = onnx.numpy_helper.from_array(
-                bias_tensor, name=initializer.name
-            )
-            initializer.CopyFrom(updated_tensor)
-
         dummy_tensor = {"input": input}
 
         sim = QuantizationSimModel(
@@ -7112,10 +7100,12 @@ class TestEncodingPropagation:
         for _, (__, bias) in linear_ops_with_bias.items():
             if bias is None:
                 continue
-            for ini in sim.model.model.graph.initializer:
-                if ini.name == bias.name:
-                    print(f"Updated bias: {bias.name}")
-                    _update_bias(ini)
+            current = sim.ir_model.graph.initializers[bias.name].const_value.numpy()
+            new_bias = np.full_like(
+                current, 100
+            )  # Ensures that we exceed int32 range for all bias values.
+            print(f"Updated bias: {bias.name}")
+            sim.set_param_value(bias.name, new_bias)
 
         adj_weight_scale = sim._adjust_weight_scales_against_overflow
         sim._adjust_weight_scales_against_overflow = lambda: None
@@ -7764,26 +7754,16 @@ def test_statistical_bias_scale_fp16_bias_no_overflow():
 
     bias_name = "batchnorm.bias"
     bias_fp32 = np.array([1.0, 10.0, 100.0, 1000.0], dtype=np.float32)
-    fp16_ini = onnx.numpy_helper.from_array(
-        bias_fp32.astype(np.float16), name=bias_name
-    )
 
-    bias_present_in_initializer = False
-    for ini in sim.model.model.graph.initializer:
-        if ini.name == bias_name:
-            ini.CopyFrom(fp16_ini)
-            bias_present_in_initializer = True
-            break
-
-    if not bias_present_in_initializer:
-        pytest.fail(f"initializer {bias_name!r} not found")
+    sim.set_param_value(bias_name, bias_fp32.astype(np.float32))
 
     bn_op = next(
         op
         for op in sim.connected_graph.get_all_ops().values()
         if op.type == "BatchNormalization"
     )
-    scale = sim._get_statistical_bias_scale(bn_op)
+    constants = _get_all_constants_ir(sim._model.graph)
+    scale = sim._get_statistical_bias_scale(bn_op, constants)
 
     floor = sim._get_bias_scale_floor(bias_name)
     expected = np.maximum(np.abs(bias_fp32.astype(np.float64)) / 2**31, floor).max()
@@ -7805,13 +7785,7 @@ def test_statistical_bias_scale_fp16_export_dtype_representable():
     bias_name = "batchnorm.bias"
     # tiny bias values → statistical scale = abs(bias)/2**31 is far below fp16.tiny
     tiny_bias = np.array([1e-9, 1e-10, 0.0, 1e-12], dtype=np.float32)
-    fp32_ini = onnx.numpy_helper.from_array(tiny_bias, name=bias_name)
-    for ini in sim.model.model.graph.initializer:
-        if ini.name == bias_name:
-            ini.CopyFrom(fp32_ini)
-            break
-    else:
-        pytest.fail(f"initializer {bias_name!r} not found")
+    sim.set_param_value(bias_name, tiny_bias)
 
     # Simulate fp16 export dtype for this bias
     sim.activation_dtypes[bias_name] = np.float16
@@ -7821,7 +7795,8 @@ def test_statistical_bias_scale_fp16_export_dtype_representable():
         for op in sim.connected_graph.get_all_ops().values()
         if op.type == "BatchNormalization"
     )
-    scale = sim._get_statistical_bias_scale(bn_op)
+    constants = _get_all_constants_ir(sim._model.graph)
+    scale = sim._get_statistical_bias_scale(bn_op, constants)
 
     fp16_tiny = float(np.finfo(np.float16).tiny)
     assert scale >= fp16_tiny
@@ -8656,11 +8631,8 @@ def test_model_not_modified(fuse_supergroups):
         op for op in sim.connected_graph.get_all_ops().values() if op.type == "MatMul"
     )
     ((weight, _),) = matmul.parameters.values()
-    weight = weight.value.const_value
-    sim.model.model.graph.initializer[0].raw_data = np.zeros(
-        (6, 6), np.float32
-    ).tobytes()
-    assert not weight.numpy().any()
+    owner_weight = sim.ir_model.graph.initializers[weight.value.name]
+    assert weight.value.const_value is owner_weight.const_value
 
 
 def test_encodings_to_onnx_qdq_blockwise(tmp_dir):
@@ -12573,3 +12545,65 @@ def test_load_2_0_0_symmetric_into_asymmetric_stays_symmetric(
         qtzr = int8_sim.qc_quantize_op_dict[name]
         assert qtzr.use_symmetric_encodings, name
         assert qtzr.bitwidth == 16, name
+
+
+def test_to_onnx_qdq_leaves_sim_params_unchanged(tmp_dir):
+    """
+    Given: A calibrated sim
+    When: to_onnx_qdq() is called, then the sim is exported
+    Then: The sim's params, the connected graph's params, and the exported float model's
+          params all still hold the original float values
+    """
+    model = single_residual_model().model
+    sim = QuantizationSimModel(copy.deepcopy(model), providers=CPU_PROVIDERS)
+    dummy_input = {"input": np.random.rand(1, 3, 32, 32).astype(np.float32)}
+    sim.compute_encodings([dummy_input])
+    initializers = sim.ir_model.graph.initializers
+    names = [name for name in sim.param_names if name in initializers]
+    products = sim.connected_graph.get_all_products()
+    before = {name: initializers[name].const_value.numpy().copy() for name in names}
+
+    sim.to_onnx_qdq()
+
+    for name in names:
+        assert np.array_equal(initializers[name].const_value.numpy(), before[name]), (
+            name
+        )
+        assert np.array_equal(products[name].value.const_value.numpy(), before[name]), (
+            name
+        )
+
+    sim.export(tmp_dir, "float_model")
+    exported = onnx.load(os.path.join(tmp_dir, "float_model.onnx"))
+    exported_params = {
+        init.name: onnx.numpy_helper.to_array(init, base_dir=tmp_dir)
+        for init in exported.graph.initializer
+    }
+    for name in names:
+        assert np.array_equal(exported_params[name], before[name]), name
+
+
+def test_set_param_value_is_seen_by_connected_graph():
+    """
+    Given: A sim
+    When: A weight is written with set_param_value
+    Then: The connected graph's product for that weight reads the new value
+    """
+    model = single_residual_model().model
+    sim = QuantizationSimModel(copy.deepcopy(model), providers=CPU_PROVIDERS)
+    conv = next(op for op in sim.connected_graph.ordered_ops if op.type == "Conv")
+    weight = next(
+        product
+        for product, param_type in conv.parameters.values()
+        if param_type == "weight"
+    )
+    current = sim.ir_model.graph.initializers[weight.name].const_value.numpy()
+    new_value = np.full_like(current, 0.5)
+
+    sim.set_param_value(weight.name, new_value)
+
+    assert np.array_equal(weight.tensor.numpy(), new_value)
+    assert (
+        weight.value.const_value
+        is sim.ir_model.graph.initializers[weight.name].const_value
+    )

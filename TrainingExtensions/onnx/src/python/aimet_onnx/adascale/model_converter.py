@@ -164,7 +164,7 @@ def get_pt_block(
     ir_utils.remove_aimet_quantizers(subgraph_model)
     inline_all_supergroups(subgraph_model)
     onnx_ir.passes.common.TopologicalSortPass().call(subgraph_model)
-    onnx_ir.external_data.load_to_model(subgraph_model)
+    ir_utils.load_to_model(subgraph_model)
     param_map = _get_onnx_block_info(subgraph_model)
     with _retarget_fp16_casts_to_bf16(subgraph_model):
         pt_block = convert_model(onnx_ir.to_proto(subgraph_model))

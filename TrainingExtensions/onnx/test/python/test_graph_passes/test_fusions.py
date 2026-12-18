@@ -369,7 +369,9 @@ class TestMatmulAddFusion:
         "model_factory, expected_matches",
         [
             (
-                lambda path: models_for_tests.model_with_transposed_and_non_transposed_gemm(),
+                lambda path: (
+                    models_for_tests.model_with_transposed_and_non_transposed_gemm()
+                ),
                 2,
             ),
             (lambda path: models_for_tests.matmul_bias_add_model(bias_first=True), 1),

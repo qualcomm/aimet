@@ -112,7 +112,7 @@ def _seq_mse(model, inputs, granularity, loss_fn, providers=("CPUExecutionProvid
     params = SeqMseParams(
         num_batches=None, num_candidates=NUM_CANDIDATES, loss_fn=loss_fn
     )
-    return SequentialMse(None, sim, params, inputs)
+    return SequentialMse(sim, params, inputs)
 
 
 def _weight_encodings(sim):

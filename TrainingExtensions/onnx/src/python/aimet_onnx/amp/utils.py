@@ -12,9 +12,10 @@ from aimet_onnx.common.amp.utils import CANDIDATE_WITH_DTYPE, get_effective_bitw
 from aimet_onnx.common.cost_calculator import CostCalculator
 from aimet_onnx.meta.connectedgraph import ConnectedGraph, WEIGHT_INDEX
 from aimet_onnx.amp.quantizer_groups import QuantizerGroup
+from aimet_onnx import ir_utils
 from aimet_onnx import utils
 from aimet_onnx.quantsim import QuantizationSimModel
-from aimet_onnx.utils import OrtInferenceSession, _run_session_to_numpy
+from aimet_onnx.utils import _run_session_to_numpy
 
 
 def get_activation_shapes(sim: QuantizationSimModel) -> Dict[str, Any]:
@@ -24,25 +25,14 @@ def get_activation_shapes(sim: QuantizationSimModel) -> Dict[str, Any]:
     :param sim: QuantizationSim model
     :return Dict of activation shapes where key is activation name and value is shape
     """
-    activations = utils.get_graph_intermediate_activations(sim.model.graph())
-    hooks = []
-    for name in activations:
-        hooks.append(utils.add_hook_to_get_activation(sim.model.model, name))
-    dummy_input = utils.make_dummy_input(sim.model.model)
-    # The sim's providers, not just CPU: ORT's CPU EP lacks many bfloat16 kernels.
     # pylint: disable=protected-access
-    sess = OrtInferenceSession(
-        sim.model.model,
-        sim.providers,
-        sim._ort_session_options,
-        save_as_external_data=sim._use_external_data,
-    )
-    outputs = _run_session_to_numpy(sess, dummy_input)
-    activation_shapes = {}
-    for idx, node in enumerate(sim.model.graph().output):
-        act_name = node.name
-        activation_shapes[act_name] = outputs[idx].shape
-    utils.remove_activation_hooks(sim.model.model, hooks)
+    activations = utils.get_graph_intermediate_activations(sim.ir_model.graph)
+    dummy_input = ir_utils.make_dummy_input(sim.ir_model)
+    with sim._session_with_outputs(activations) as sess:
+        outputs = _run_session_to_numpy(sess, dummy_input)
+        activation_shapes = {
+            out.name: outputs[idx].shape for idx, out in enumerate(sess.get_outputs())
+        }
     return activation_shapes
 
 
@@ -81,17 +71,17 @@ def find_layer_database_for_mac_calculation(
     }
 
     op_database = {}
-    for node in sim.model.model.graph.node:
-        if node.name in allowed_ops and node.output[0] in activation_shapes:
+    for node in sim.ir_model.graph:
+        if node.name in allowed_ops and node.outputs[0].name in activation_shapes:
             layer = Layer()
-            layer.output_shape = activation_shapes[node.output[0]]
+            layer.output_shape = activation_shapes[node.outputs[0].name]
             if len(layer.output_shape) == 2:
                 # Append 1, 1 to Linear layer's shape
                 layer.output_shape = list(layer.output_shape) + [1, 1]
             # If _get_weight_shape returns None, weight index is an activation
             layer.weight_shape = (
                 _get_weight_shape(ops[node.name])
-                or activation_shapes[node.input[WEIGHT_INDEX]]
+                or activation_shapes[node.inputs[WEIGHT_INDEX].name]
             )
             op_database[node.name] = layer
 
@@ -309,21 +299,31 @@ def get_quantizer_to_op_type_dict(sim: QuantizationSimModel) -> Dict:
     :return: Dict with quantizer as key and op_type as value
     """
     quantizer_to_op_type = {}
-    for input_tensor in sim.model.model.graph.input:
-        for node in sim.model.model.graph.node:
-            quantized_name = input_tensor.name + "_updated"
-            if quantized_name in node.input:
-                quantizer_to_op_type[input_tensor.name] = [node.op_type]
+    graph = sim.ir_model.graph
+    for graph_input in graph.inputs:
+        for node in graph:
+            quantized_name = graph_input.name + "_updated"
+            if any(_value_name(value) == quantized_name for value in node.inputs):
+                quantizer_to_op_type[graph_input.name] = [node.op_type]
 
-    for node in sim.model.model.graph.node:
-        for input_tensor_name in node.input:
+    for node in graph:
+        for value in node.inputs:
+            input_tensor_name = _value_name(value)
             if "qdq" in input_tensor_name:
                 product_name = utils.get_product_name_from_quantized_name(
                     input_tensor_name
                 )
                 if product_name in sim.qc_quantize_op_dict:
                     quantizer_to_op_type[product_name] = [node.op_type]
-        for output_tensor in node.output:
+        for value in node.outputs:
+            output_tensor = _value_name(value)
             if output_tensor in sim.qc_quantize_op_dict:
                 quantizer_to_op_type[output_tensor] = [node.op_type]
     return quantizer_to_op_type
+
+
+def _value_name(value) -> str:
+    """Return the name of an IR value, or "" for an absent optional input (None)."""
+    if value is None or value.name is None:
+        return ""
+    return value.name

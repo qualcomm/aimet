@@ -107,7 +107,7 @@ def apply_seq_mse(
         nodes_to_exclude (Optional[List[str]]): List of supported node name(s) to exclude from sequential MSE optimization
     """
     seq_mse_params = SeqMseParams(num_batches=None, num_candidates=num_candidates)
-    seq_mse = SequentialMse(None, sim, seq_mse_params, inputs, nodes_to_exclude)
+    seq_mse = SequentialMse(sim, seq_mse_params, inputs, nodes_to_exclude)
     seq_mse.apply_seq_mse_algo()
 
 
@@ -141,7 +141,6 @@ class SequentialMse:
 
     def __init__(
         self,
-        model: onnx.ModelProto,
         sim: QuantizationSimModel,
         params: SeqMseParams,
         data_loader: Collection[Dict[str, np.ndarray]],
@@ -150,7 +149,6 @@ class SequentialMse:
         """
         Initialize the sequential mse object
 
-        :param model: float model
         :param sim: QuantizationSimModel object
         :param params: Sequential MSE parameters
         :param data_loader: The set of input samples to use during optimization
@@ -164,14 +162,18 @@ class SequentialMse:
 
         data_loader = itertools.islice(data_loader, params.num_batches)
 
-        # Save the model once with external data and load it lazily, so that subgraphs can be
-        # extracted without loading weights.
+        # Split subgraphs are written to this directory (see _split_onnx_graph).
         self._model_dir = tempfile.TemporaryDirectory()
-        model_path = os.path.join(self._model_dir.name, "model.onnx")
 
-        # onnx_ir.save leaves sim.model.model unchanged.
+        # Save the clone once here (streaming, not RAM-materializing — see memory-bloat catalog line 78)
+        # so every initializer ends up referencing ONE file owned by this instance
+        # (self._model_dir, never the sim's own external-weights file). This lets
+        # _split_onnx_graph save subgraphs without external_data=, writing only structure/
+        # pointers instead of re-serializing weight bytes on every one of the
+        # once-per-frontier-level calls.
+        model_path = os.path.join(self._model_dir.name, "model.onnx")
         onnx_ir.save(
-            onnx_ir.from_proto(sim.model.model),
+            sim.ir_model.clone(),
             model_path,
             external_data="model.onnx.data",
             # Prevents Split's split_sizes input from being externalized
@@ -185,7 +187,7 @@ class SequentialMse:
             _sim_nodes(sim), nodes_to_exclude
         )
         self._inputs = _collect_inputs(
-            data_loader, [inp.name for inp in sim.model.model.graph.input]
+            data_loader, [inp.name for inp in sim.ir_model.graph.inputs]
         )
 
     @deprecated("Use aimet_onnx.apply_seq_mse instead")
@@ -206,7 +208,8 @@ class SequentialMse:
         :param params: Sequential MSE parameters
         :param data_loader: The set of input samples to use during optimization
         """
-        seq_mse = SequentialMse(model, sim, params, data_loader)
+        # pylint: disable=unused-argument
+        seq_mse = SequentialMse(sim, params, data_loader)
         seq_mse.apply_seq_mse_algo()
 
     def apply_seq_mse_algo(self):
@@ -1127,8 +1130,9 @@ class SequentialMse:
         ) as f:
             subgraph_path = f.name
 
-        # self._ir_model's initializers reference model.onnx.data, so saving without
-        # external_data= writes only those references; keep splits in this directory.
+        # self._ir_model's initializers reference model.onnx.data (written once in __init__),
+        # so saving without external_data= writes only those references; keep splits in this
+        # directory.
         onnx_ir.save(split, subgraph_path)
         return subgraph_path
 

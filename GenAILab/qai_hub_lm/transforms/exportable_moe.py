@@ -448,79 +448,80 @@ def _is_onnx_sim(obj) -> bool:
     return (
         hasattr(obj, "_rebuild_session")
         and inspect.getattr_static(obj, "session", None) is not None
-        and hasattr(getattr(obj, "model", None), "model")
+        and hasattr(obj, "ir_model")
     )
 
 
-@contextlib.contextmanager
-def _forced_onnx_sim(sim, value: bool) -> Iterator[list]:
-    """Set the ``force_all`` initializer(s) in an aimet-onnx sim's graph to ``value``.
+def _force_all_initializers(model) -> list:
+    """Every ``force_all`` initializer (an ``onnx_ir`` Value) in ``model``, subgraphs included.
 
-    The sim builds its ORT session (and AdaScale/SeqMSE their sub-sessions) from
-    the in-memory graph, so patching ``sim.model.model`` and rebuilding the
-    session is enough; the model on disk is untouched. Restored, and the session
-    rebuilt again, on exit. A graph without ``force_all`` (non-MoE, or exported
-    before ``force_all`` existed) is left alone.
-
-    :yield: names of the patched initializers (empty when nothing changed).
+    ``model`` is an ``onnx_ir.Model`` (e.g. ``sim.ir_model``).
     """
-    model = sim.model.model
-    if not _force_all_initializers(model.graph):
-        yield []
-        return
-    _disable_force_all_quantizers(sim)
-    previous = _patch_force_all(model, value, where="the sim's graph")
-    if all(was == value for was in previous.values()):
-        yield list(previous)
-        return
-    try:
-        # Inside the try: if ORT rejects the patched graph, it is still restored
-        sim._rebuild_session()
-        yield list(previous)
-    finally:
-        _restore_force_all(model, previous)
-        sim._rebuild_session()
+    return [
+        value
+        for graph in model.graphs()
+        for name, value in graph.initializers.items()
+        if "force_all" in name
+    ]
 
 
-def _disable_force_all_quantizers(sim) -> None:
-    """Turn off the sim's quantizers on ``force_all``, for good.
+def _force_all_consumers(model) -> set[str]:
+    """Op types that read a ``force_all`` initializer in ``model``, subgraphs included.
 
-    aimet-onnx quantizes it like any activation, and calibrating it while it is 0
-    gives a range of about ``[0, 0]``: forcing then clamps 1.0 to almost 0, every
-    expert still runs, but unrouted experts see their input scaled to almost 0 --
-    wrong statistics that the output (weighted by 0) never shows. A 0/1 switch has
-    nothing to quantize, and on target the whole predicate chain is deleted
-    (``exportable_moe_graph_passes.md``, P1).
+    An aimet ``QcQuantizeOp`` on ``force_all`` is looked through: what matters is what
+    reads the value, and the quantizer passes a 0/1 constant through unchanged.
     """
-    for init in _force_all_initializers(sim.model.model.graph):
-        quantizer = sim.qc_quantize_op_dict.get(init.name)
-        if quantizer is not None:
-            quantizer.enabled = False
+    queue = list(_force_all_initializers(model))
+    seen: set = set()
+    consumers: set[str] = set()
+    while queue:
+        value = queue.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        for node in value.consumers():
+            if node.op_type == "QcQuantizeOp":
+                queue.extend(node.outputs)
+            else:
+                consumers.add(node.op_type)
+    return consumers
 
 
-def _force_all_initializers(graph) -> list:
-    """Every ``force_all`` initializer in ``graph``, subgraphs included."""
-    found = [init for init in graph.initializer if "force_all" in init.name]
-    for node in graph.node:
-        for attr in node.attribute:
-            if attr.g.ByteSize():
-                found += _force_all_initializers(attr.g)
-            for sub in attr.graphs:
-                found += _force_all_initializers(sub)
-    return found
+def _write_force_all(pairs: list[tuple], value: bool | None) -> None:
+    """Write ``value`` to every ``(initializer, previous)`` pair, or, if ``value``
+    is None, each pair's own previous value."""
+    import numpy as np
+
+    from aimet_onnx import ir_utils
+
+    for init, was in pairs:
+        write = was if value is None else value
+        ir_utils.set_static_tensor(
+            init,
+            np.array([1.0 if write else 0.0], dtype=init.const_value.numpy().dtype),
+        )
 
 
-def _patch_force_all(model, value: bool, *, where: str) -> dict[str, bool]:
-    """Set every ``force_all`` initializer in ``model`` to ``value``, in place.
+def _patch_force_all(model, value: bool, *, where: str) -> list[tuple]:
+    """Set every ``force_all`` initializer in ``model`` to ``value``, writing directly
+    through the ``onnx_ir.Value`` the subgraph walk already found.
 
-    :return: each patched initializer's name and its previous value.
+    Unlike :meth:`QuantizationSimModel.set_param_value`, this never resolves by name: an
+    If/Loop body can define its own ``force_all``, reusing a sibling body's name or the
+    top-level graph's, and the sim's name->Value map excludes subgraphs by default. A
+    by-name write then either raises ``KeyError`` or silently patches the wrong sibling's
+    Value (first name wins). ``force_all``'s value is read only by ORT execution (its
+    ``Max`` consumer) and by ``sim.qc_quantize_op_dict``, never through the sim's
+    ``ConnectedGraph``, so unlike ``set_param_value`` this does not rebind anything in the
+    connected graph.
+
+    :return: ``(initializer, previous value)`` pairs, one per patched ``onnx_ir.Value``, in
+        the order :func:`_force_all_initializers` found them. Pass this list, unchanged, to
+        :func:`_restore_force_all` to undo the patch.
     """
-    import onnx
-    from onnx import numpy_helper
-
     # If ONNX merged force_all with another constant of the same value, patching
     # it would rewrite that operator instead, skipping every expert silently.
-    illegal = sorted(_force_all_consumers(model.graph) - {"Max"})
+    illegal = sorted(_force_all_consumers(model) - {"Max"})
     if illegal:
         raise RuntimeError(
             f"'force_all' in {where} is consumed by {illegal}, not only by "
@@ -532,68 +533,84 @@ def _patch_force_all(model, value: bool, *, where: str) -> dict[str, bool]:
 
     # Every initializer is checked before any is written, so a bad one leaves the
     # graph untouched rather than partly patched.
-    inits = _force_all_initializers(model.graph)
+    inits = _force_all_initializers(model)
     for init in inits:
-        if list(init.dims) != [1]:
+        shape = list(init.shape) if init.shape is not None else None
+        if shape != [1]:
             raise RuntimeError(
-                f"Initializer '{init.name}' has dims {list(init.dims)}, "
+                f"Initializer '{init.name}' has shape {shape}, "
                 f"expected [1]. Refusing to patch an unexpected tensor."
             )
-    previous = {}
-    for init in inits:
-        # The file patcher loads without external data; a [1] tensor is always
-        # inline in a real export, so a missing value only means "unknown".
-        has_data = init.data_location != onnx.TensorProto.EXTERNAL
-        previous[init.name] = (
-            bool(numpy_helper.to_array(init).reshape(-1)[0]) if has_data else None
-        )
-    for init in inits:
-        _set_force_all_value(init, value)
+    previous = [(init, bool(init.const_value.numpy().reshape(-1)[0])) for init in inits]
+    _write_force_all(previous, value)
     return previous
 
 
-def _set_force_all_value(init, value: bool) -> None:
-    """Write ``value`` into the ``[1]`` initializer ``init``, keeping its dtype.
+def _restore_force_all(previous: list[tuple]) -> None:
+    """Undo :func:`_patch_force_all`, writing back through the exact ``onnx_ir.Value``
+    objects it patched (never by name -- see that function's docstring)."""
+    _write_force_all(previous, None)
 
-    The dtype is the model's: a bf16 export casts the ``force_all`` buffer along
-    with the weights, and its ``Max`` takes the other input in that dtype too, so
-    writing float32 makes ORT reject the graph ("Type parameter (T) of Optype
-    (Max) bound to different types").
+
+@contextlib.contextmanager
+def _forced_onnx_sim(sim, value: bool) -> Iterator[list]:
+    """Set the ``force_all`` initializer(s) in an aimet-onnx sim's graph to ``value``.
+
+    The sim builds its ORT session (and AdaScale/SeqMSE their sub-sessions) from
+    the in-memory graph, so patching through ``sim.ir_model`` and rebuilding the
+    session is enough; the model on disk is untouched. ``sim.model`` is a disposable
+    export, so mutating it would silently patch a throwaway copy that the sim's own
+    session never sees. Restored, and the session rebuilt again, on exit. A graph
+    without ``force_all`` (non-MoE, or exported before ``force_all`` existed) is left
+    alone.
+
+    :yield: names of the patched initializers (empty when nothing changed).
     """
-    import numpy as np
-    import onnx
+    if not _force_all_initializers(sim.ir_model):
+        yield []
+        return
+    _disable_force_all_quantizers(sim)
+    previous = _patch_force_all(sim.ir_model, value, where="the sim's graph")
+    names = [init.name for init, _ in previous]
+    if all(was == value for _, was in previous):
+        yield names
+        return
+    try:
+        # Inside the try: if ORT rejects the patched graph, it is still restored
+        sim._rebuild_session()
+        yield names
+    finally:
+        _restore_force_all(previous)
+        sim._rebuild_session()
 
-    np_dtype = onnx.helper.tensor_dtype_to_np_dtype(init.data_type)
-    # Inline raw data, dropping any external reference.
-    init.ClearField("external_data")
-    init.data_location = onnx.TensorProto.DEFAULT
-    for field in ("float_data", "int32_data", "int64_data", "double_data"):
-        init.ClearField(field)
-    init.raw_data = np.array([1.0 if value else 0.0], dtype=np_dtype).tobytes()
 
+def _disable_force_all_quantizers(sim) -> None:
+    """Turn off the sim's quantizers on ``force_all``, for good.
 
-def _restore_force_all(model, previous: dict[str, bool]) -> None:
-    """Undo :func:`_patch_force_all`, initializer by initializer."""
-    for init in _force_all_initializers(model.graph):
-        was = previous.get(init.name)
-        # None ("unknown") only comes from a file loaded without external data,
-        # and the file patcher never restores.
-        if was is not None:
-            _set_force_all_value(init, was)
+    aimet-onnx quantizes it like any activation, and calibrating it while it is 0
+    gives a range of about ``[0, 0]``: forcing then clamps 1.0 to almost 0, every
+    expert still runs, but unrouted experts see their input scaled to almost 0 --
+    wrong statistics that the output (weighted by 0) never shows. A 0/1 switch has
+    nothing to quantize, and on target the whole predicate chain is deleted.
+    """
+    for init in _force_all_initializers(sim.ir_model):
+        quantizer = sim.qc_quantize_op_dict.get(init.name)
+        if quantizer is not None:
+            quantizer.enabled = False
 
 
 def set_onnx_force_all(model_path: str, value: bool) -> int:
     """Flip the exported graph's ``force_all`` initializer(s) in place.
 
-    External data is deliberately not loaded: a real export keeps weights in a
-    sidecar, and re-saving them inline to change 4 bytes would rewrite gigabytes
-    and breach protobuf's 2GB ceiling.
+    The model is loaded and saved through ``onnx_ir``: external weight data is not
+    read into memory, and it is not rewritten either, so the cost is independent of
+    the model's weight size.
 
     :return: number of initializers updated.
     """
-    import onnx
+    import onnx_ir
 
-    model = onnx.load(model_path, load_external_data=False)
+    model = onnx_ir.load(model_path)
     updated = len(_patch_force_all(model, value, where=model_path))
     if not updated:
         raise RuntimeError(
@@ -601,42 +618,8 @@ def set_onnx_force_all(model_path: str, value: bool) -> int:
             f"constant-folded during export; re-export with folding disabled or "
             f"plumb force_all as a graph input instead."
         )
-
-    onnx.save(model, model_path)
+    onnx_ir.save(model, model_path, external_data=None)
     return updated
-
-
-def _force_all_consumers(graph) -> set[str]:
-    """Op types that read a ``force_all`` initializer, subgraphs included.
-
-    An aimet ``QcQuantizeOp`` on ``force_all`` (an aimet-onnx sim inserts one) is
-    looked through: what matters is what reads the value, and the quantizer
-    passes a 0/1 constant through unchanged.
-    """
-    names = {init.name for init in _force_all_initializers(graph)}
-    consumers: set[str] = set()
-    while names:
-        found, names = _readers(graph, names), set()
-        for node in found:
-            if node.op_type == "QcQuantizeOp":
-                names.update(node.output)
-            else:
-                consumers.add(node.op_type)
-    return consumers
-
-
-def _readers(graph, names: set[str]) -> list:
-    """Nodes in ``graph`` (subgraphs included) that read any tensor in ``names``."""
-    found = []
-    for node in graph.node:
-        if any(name in names for name in node.input):
-            found.append(node)
-        for attr in node.attribute:
-            if attr.g.ByteSize():
-                found += _readers(attr.g, names)
-            for sub in attr.graphs:
-                found += _readers(sub, names)
-    return found
 
 
 def unquantized_subgraph_ops(graph, op_types=("MatMul", "Gemm", "Conv")) -> int:
@@ -671,8 +654,14 @@ def assert_experts_quantized(quantsim) -> None:
     than fall back to ``dense``: the graph is right, the quantizer needs to catch
     up. No-op for graphs without control flow.
     """
-    model = getattr(quantsim, "model", quantsim)
-    graph = getattr(getattr(model, "model", model), "graph", None)
+    ir_model = getattr(quantsim, "ir_model", None)
+    if ir_model is not None:
+        import onnx_ir
+
+        graph = onnx_ir.to_proto(ir_model).graph
+    else:
+        model = getattr(quantsim, "model", quantsim)
+        graph = getattr(getattr(model, "model", model), "graph", None)
     if graph is None:
         return
     unquantized = unquantized_subgraph_ops(graph)
@@ -772,7 +761,7 @@ def expert_predicates_on_cpu(sim) -> Iterator[list[str]]:
     if not _is_onnx_sim(sim):
         yield []
         return
-    graph = sim.model.model.graph
+    graph = sim.ir_model.graph
     tagged = _tag_expert_predicates(graph)
     if not tagged:
         yield []
@@ -811,160 +800,166 @@ def _tag_expert_predicates(graph) -> list[str]:
     """
     import collections
 
-    producer = {name: i for i, node in enumerate(graph.node) for name in node.output}
-    readers = collections.Counter(name for node in graph.node for name in node.input)
     # force_all, looking through what passes it on unchanged: aimet quantizes it
     # like any activation (disabled, see _disable_force_all_quantizers)
-    force_all = {init.name for init in graph.initializer if "force_all" in init.name}
-    pass_through = [n for n in graph.node if n.op_type in ("QcQuantizeOp", "Cast")]
+    force_all = {
+        value for name, value in graph.initializers.items() if "force_all" in name
+    }
+    pass_through = [n for n in graph if n.op_type in ("QcQuantizeOp", "Cast")]
     while True:
-        found = {n.output[0] for n in pass_through if n.input[0] in force_all}
+        found = {n.outputs[0] for n in pass_through if n.inputs[0] in force_all}
         if found <= force_all:
             break
         force_all |= found
 
-    chosen: set[int] = set()
-    for node in graph.node:
+    readers = collections.Counter()
+    for node in graph:
+        for value in node.inputs:
+            if value is not None:
+                readers[value] += 1
+
+    chosen: set = set()
+    for node in graph:
         if node.op_type != "If":
             continue
-        chain, pending = set(), [node.input[0]]
+        chain: set = set()
+        pending = [node.inputs[0]]
         while pending:
-            i = producer.get(pending.pop())
-            if i is None or i in chain or i in chosen:
+            value = pending.pop()
+            if value is None:
                 continue
-            candidate = graph.node[i]
+            candidate = value.producer()
+            if candidate is None or candidate in chain or candidate in chosen:
+                continue
             if candidate.op_type not in _PREDICATE_OPS:
                 continue
-            if readers[candidate.output[0]] > 1 and candidate.op_type != "Slice":
+            if readers[candidate.outputs[0]] > 1 and candidate.op_type != "Slice":
                 continue
-            if any(m.key == _LAYER_ANNOTATION for m in candidate.metadata_props):
+            if _LAYER_ANNOTATION in candidate.metadata_props:
                 continue
-            chain.add(i)
-            pending.extend(name for name in candidate.input if name)
+            chain.add(candidate)
+            pending.extend(candidate.inputs)
         # Only a PredicatedExperts condition: its mask is max(|sign(w)|, force_all)
         if any(
-            graph.node[i].op_type == "Max"
-            and any(name in force_all for name in graph.node[i].input)
-            for i in chain
+            n.op_type == "Max" and any(v in force_all for v in n.inputs) for n in chain
         ):
             chosen |= chain
 
-    for i in sorted(chosen):
-        entry = graph.node[i].metadata_props.add()
-        entry.key, entry.value = _LAYER_ANNOTATION, _PREDICATE_TAG
-    return [graph.node[i].name for i in sorted(chosen)]
+    order = {node: i for i, node in enumerate(graph)}
+    ordered = sorted(chosen, key=order.__getitem__)
+    for node in ordered:
+        node.metadata_props[_LAYER_ANNOTATION] = _PREDICATE_TAG
+    return [node.name for node in ordered]
 
 
-def _elem_types(graph) -> dict[str, int]:
-    """Element type of every tensor in ``graph`` that its value infos, Casts and
-    aimet quantizers (which keep their input's type) determine."""
-    types = {
-        info.name: info.type.tensor_type.elem_type
-        for info in (*graph.input, *graph.output, *graph.value_info)
-    }
-    types.update((init.name, init.data_type) for init in graph.initializer)
-    for node in graph.node:  # topologically sorted
-        if node.op_type == "Cast":
-            to = next(a.i for a in node.attribute if a.name == "to")
-            types[node.output[0]] = to
-        elif node.op_type == "QcQuantizeOp" and node.input[0] in types:
-            types.setdefault(node.output[0], types[node.input[0]])
-    return types
+def _elem_type(value):
+    """Element type of ``value``: its own declared type, or -- for a tensor the
+    exporter left undeclared -- what an upstream Cast or aimet quantizer (which
+    keeps its input's type) determines."""
+    if value.dtype is not None:
+        return value.dtype
+    producer = value.producer()
+    if producer is None:
+        return None
+    if producer.op_type == "Cast":
+        import onnx_ir
+
+        to = producer.attributes.get("to")
+        return onnx_ir.DataType(to.as_int()) if to is not None else None
+    if producer.op_type == "QcQuantizeOp":
+        return _elem_type(producer.inputs[0])
+    return None
 
 
 def _compute_in_float_where_cpu_lacks_bf16(graph, tagged: set[str]) -> None:
     """Wrap each tagged bf16 node the CPU EP cannot run in Casts to and from float32.
 
-    The Casts are tagged too, and named under :data:`_PREDICATE_TAG` so that
-    :func:`_restore_expert_predicates` can find and remove them. The graph's own
-    nodes stay the same objects (the sim caches references to them): the Casts
-    are appended, then sorted into place, as the sim sorts its quantizers.
+    The Casts are tagged too, under :data:`_PREDICATE_TAG`, so
+    :func:`_restore_expert_predicates` can find and remove them. ``node`` stays the
+    same object the sim caches a reference to; only its inputs, and the uses of its
+    output, are redirected to the inserted Casts.
     """
-    import onnx
-    from onnx import helper
+    import onnx_ir
 
-    bf16, fp32 = onnx.TensorProto.BFLOAT16, onnx.TensorProto.FLOAT
-    types = _elem_types(graph)
-    order = []  # (node, Casts before it, Casts after it)
-    for node in graph.node:
-        if (
-            node.name not in tagged
-            or node.op_type not in _NO_CPU_BF16_KERNEL
-            or not any(types.get(name) == bf16 for name in node.input)
-        ):
-            order.append((node, [], []))
+    bf16, fp32 = onnx_ir.DataType.BFLOAT16, onnx_ir.DataType.FLOAT
+    for node in list(graph):
+        if node.name not in tagged or node.op_type not in _NO_CPU_BF16_KERNEL:
+            continue
+        if not any(_elem_type(v) == bf16 for v in node.inputs if v is not None):
             continue
         prefix = f"{_PREDICATE_TAG}/{node.name}"
-        before = []
-        for i, name in enumerate(node.input):
-            if types.get(name) == bf16:
-                before.append(
-                    helper.make_node(
-                        "Cast", [name], [f"{prefix}/in{i}"], f"{prefix}/in{i}", to=fp32
-                    )
-                )
-                node.input[i] = f"{prefix}/in{i}"
-        after = helper.make_node(
-            "Cast", [f"{prefix}/out"], [node.output[0]], f"{prefix}/out", to=bf16
-        )
-        node.output[0] = f"{prefix}/out"
-        order.append((node, before, [after]))
+        for i, value in enumerate(node.inputs):
+            if value is None or _elem_type(value) != bf16:
+                continue
+            cast_out = onnx_ir.Value(
+                name=f"{prefix}/in{i}", type=onnx_ir.TensorType(fp32)
+            )
+            cast = onnx_ir.node(
+                "Cast",
+                inputs=[value],
+                attributes={"to": fp32},
+                name=f"{prefix}/in{i}",
+                outputs=[cast_out],
+                metadata_props={_LAYER_ANNOTATION: _PREDICATE_TAG},
+            )
+            graph.insert_before(node, cast)
+            node.replace_input_with(i, cast_out)
 
-    added = [cast for _, before, after in order for cast in (*before, *after)]
-    if not added:
-        return
-    for cast in added:
-        entry = cast.metadata_props.add()
-        entry.key, entry.value = _LAYER_ANNOTATION, _PREDICATE_TAG
-    graph.node.extend(added)
-    # The graph holds copies of the appended Casts. Keyed by identity, as the
-    # sim's own sort is.
-    copy_of = {id(cast): copy_ for cast, copy_ in zip(added, graph.node[-len(added) :])}
-    position = {}
-    for node, before, after in order:
-        for item in (*before, node, *after):
-            position[id(copy_of.get(id(item), item))] = len(position)
-    graph.node.sort(key=lambda node: position[id(node)])
+        original_output = node.outputs[0]
+        original_name = original_output.name
+        original_type = original_output.type
+        downstream = list(original_output.uses())
+        is_graph_output = original_output.is_graph_output()
+        original_output.name = f"{prefix}/out"
+        original_output.type = onnx_ir.TensorType(fp32)
+        new_output = onnx_ir.Value(name=original_name, type=onnx_ir.TensorType(bf16))
+        after = onnx_ir.node(
+            "Cast",
+            inputs=[original_output],
+            attributes={"to": bf16},
+            name=f"{prefix}/out",
+            outputs=[new_output],
+            metadata_props={
+                _LAYER_ANNOTATION: _PREDICATE_TAG,
+                # The node's own declared output type, if any, to put back on restore
+                "orig_dtype": str(original_type.dtype.value) if original_type else "",
+            },
+        )
+        graph.insert_after(node, after)
+        for consumer, index in downstream:
+            consumer.replace_input_with(index, new_output)
+        if is_graph_output:
+            for i, out in enumerate(graph.outputs):
+                if out is original_output:
+                    graph.outputs[i] = new_output
 
 
 def _restore_expert_predicates(graph) -> None:
     """Undo :func:`_tag_expert_predicates` and the float32 Casts, wherever the
-    nodes are now.
+    nodes are now."""
+    import onnx_ir
 
-    By name and value rather than by position: a session rebuild re-sorts the
-    sim's nodes in place.
-    """
     prefix = f"{_PREDICATE_TAG}/"
-    added = [n for n in graph.node if n.name.startswith(prefix)]
-    if added:
-        # An input Cast's output: read what it read. The output Cast's input:
-        # write what it wrote.
-        reads = {n.output[0]: n.input[0] for n in added if not n.name.endswith("/out")}
-        writes = {n.input[0]: n.output[0] for n in added if n.name.endswith("/out")}
-        for node in graph.node:
-            for i, name in enumerate(node.input):
-                node.input[i] = reads.get(name, name)
-            for i, name in enumerate(node.output):
-                node.output[i] = writes.get(name, name)
-        # The Casts to the end, everything else in its order; then drop them
-        nodes = list(graph.node)
-        position = {id(node): i for i, node in enumerate(nodes)}
-        graph.node.sort(
-            key=lambda node: (node.name.startswith(prefix), position[id(node)])
+    added = [n for n in graph if n.name and n.name.startswith(prefix)]
+    for cast in added:
+        source, produced = cast.inputs[0], cast.outputs[0]
+        if cast.name.endswith("/out"):
+            # The output Cast took over the node's original name and type; give
+            # them back before redirecting that name's consumers away from the Cast.
+            source.name = produced.name
+            orig_dtype = cast.metadata_props.get("orig_dtype", "")
+            source.type = (
+                onnx_ir.TensorType(onnx_ir.DataType(int(orig_dtype)))
+                if orig_dtype
+                else None
+            )
+        onnx_ir.convenience.replace_all_uses_with(
+            produced, source, replace_graph_outputs=True
         )
-        del graph.node[len(graph.node) - len(added) :]
-    for node in graph.node:
-        kept = [
-            (m.key, m.value)
-            for m in node.metadata_props
-            if (m.key, m.value) != (_LAYER_ANNOTATION, _PREDICATE_TAG)
-        ]
-        if len(kept) == len(node.metadata_props):
-            continue
-        del node.metadata_props[:]
-        for key, value in kept:
-            entry = node.metadata_props.add()
-            entry.key, entry.value = key, value
+    for cast in added:
+        cast.graph.remove(cast, safe=True)
+    for node in graph:
+        node.metadata_props.pop(_LAYER_ANNOTATION, None)
 
 
 def _assign_tag_to_cpu(session_options) -> None:

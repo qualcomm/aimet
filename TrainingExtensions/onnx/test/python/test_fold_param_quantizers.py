@@ -325,6 +325,41 @@ class TestFoldParamQuantizers:
         assert len(sim._folded_param_quantizers) > 1
         assert max_alive == 1
 
+    def test_set_param_value_constant_weight_is_seen_by_connected_graph(self):
+        """
+        Given: A sim whose MatMul weight is produced by a Constant node
+        When: The weight is written with set_param_value
+        Then: The connected graph's product for that weight reads the new value
+        """
+        model = _constant_weight_matmul_model()
+        sim = QuantizationSimModel(model)
+        product = sim.connected_graph.get_all_products()["weight"]
+        new_value = np.full((8, 6), 0.25, dtype=np.float32)
+
+        sim.set_param_value("weight", new_value)
+
+        assert np.array_equal(product.tensor.numpy(), new_value)
+
+    def test_fold_materializes_folded_params(self):
+        """
+        Given: A calibrated sim
+        When: Param quantizers are folded
+        Then: Every folded initializer holds a concrete tensor, not a LazyTensor, and the
+              connected graph reads the same tensor object
+        """
+        sim, _, _ = _make_calibrated_sim()
+
+        sim.fold_param_quantizers()
+
+        initializers = sim.ir_model.graph.initializers
+        products = sim.connected_graph.get_all_products()
+        folded = [name for name in sim._folded_param_quantizers if name in initializers]
+        assert folded
+        for name in folded:
+            tensor = initializers[name].const_value
+            assert not isinstance(tensor, onnx_ir.LazyTensor), name
+            assert products[name].value.const_value is tensor, name
+
     def test_fold_clears_typed_data_fields(self):
         """
         Given: A weight stored in a typed field (float_data) rather than raw_data
@@ -359,17 +394,18 @@ class TestFoldParamQuantizers:
         """
         sim, _, _ = _make_calibrated_sim()
         weight_name = "fc_w"
-        init = next(
-            i for i in sim.model.model.graph.initializer if i.name == weight_name
-        )
+        proto = sim.model.model
+        init = next(i for i in proto.graph.initializer if i.name == weight_name)
         values = numpy_helper.to_array(init).flatten().tolist()
-        sim.model.model.graph.initializer.remove(init)
-        sim.model.model.graph.node.insert(
+        proto.graph.initializer.remove(init)
+        proto.graph.node.insert(
             0,
             helper.make_node(
                 "Constant", [], [weight_name], name="w_const", value_floats=values
             ),
         )
+        # sim.model is a copy, so the edited proto is written back into the sim
+        sim.model = proto
 
         with pytest.raises(RuntimeError, match="only the 'value' \\(tensor\\) form"):
             sim.fold_param_quantizers()
@@ -409,12 +445,9 @@ class TestFoldParamQuantizers:
         ConnectedGraph) must point into that new proto, not the old one.
         """
         sim, _, _ = _make_calibrated_sim()
-        old_proto = sim.model.model
 
         sim.fold_param_quantizers()
 
-        new_proto = sim.model.model
-        assert new_proto is not old_proto
         folded = set(sim._folded_param_quantizers)
         producers = (value.producer() for value in sim._value_map().values())
         assert not any(
@@ -423,9 +456,9 @@ class TestFoldParamQuantizers:
             and node.inputs[0].name in folded
             for node in producers
         )
-        initializers = {init.name: init for init in new_proto.graph.initializer}
+        initializers = sim.ir_model.graph.initializers
         assert all(
-            value.const_value.raw is initializers[name]
+            value.const_value is initializers[name].const_value
             for name, value in sim.connected_graph.model.graph.initializers.items()
         )
 

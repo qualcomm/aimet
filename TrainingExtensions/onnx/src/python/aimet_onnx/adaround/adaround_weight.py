@@ -16,6 +16,7 @@ from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.adaround.adaround_tensor_quantizer import AdaroundTensorQuantizer
 from aimet_onnx.quantsim import QuantizationSimModel
 from aimet_onnx.meta.utils import get_module_act_func_pair
+from aimet_onnx import ir_utils
 from aimet_onnx import utils
 from aimet_onnx.utils import find_shared_param_names
 from aimet_onnx.adaround.adaround_optimizer import AdaroundOptimizer
@@ -73,7 +74,10 @@ class Adaround:
 
         module_act_func_pair = get_module_act_func_pair(sim.connected_graph)
 
-        fp32_model = QuantizationSimModel.remove_quantizers(sim.model.model)
+        # pylint: disable=protected-access
+        fp32_model = ir_utils.to_proto(
+            QuantizationSimModel._remove_quantizers(sim.ir_model.clone())
+        )
 
         with (
             utils.disable_quantizers(sim, set(sim.activation_names))
@@ -193,9 +197,9 @@ class Adaround:
     @staticmethod
     def _get_quantized_layer_input_tensor_name(sim):
         quantized_layer_to_input_tensor_name = {}
-        for node in sim.model.model.graph.node:
+        for node in sim.ir_model.graph:
             if node.op_type in AdaroundSupportedModules:
-                quantized_layer_to_input_tensor_name[node.name] = node.input[0]
+                quantized_layer_to_input_tensor_name[node.name] = node.inputs[0].name
         return quantized_layer_to_input_tensor_name
 
 

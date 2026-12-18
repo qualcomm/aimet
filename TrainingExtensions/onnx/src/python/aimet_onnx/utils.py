@@ -417,21 +417,31 @@ def remove_activation_hooks(
         model.graph.output.remove(hook)
 
 
-def get_graph_intermediate_activations(graph: GraphProto) -> List[str]:
+def get_graph_intermediate_activations(
+    graph: Union[GraphProto, onnx_ir.Graph],
+) -> List[str]:
     """
     Returns the names of all activations within a graph that are used as the input to another node
-    :param graph: The graph for which to retrieve the activations
+
+    A ``GraphProto`` is read through a no-copy ``onnx_ir`` view. An ``onnx_ir.Graph`` is read
+    as-is.
+
+    :param graph: The graph for which to retrieve the activations (GraphProto or onnx_ir.Graph)
     :return: A list containing the names of all found activations
     """
-    param_names = []
-    for param in graph.initializer:
-        if param.name not in param_names and param.name:
-            param_names.append(param.name)
+    if isinstance(graph, GraphProto):
+        graph = onnx_ir.from_proto(graph)
+    param_names = set(graph.initializers.keys())
     activation_names = []
-    for node in graph.node:
-        for name in node.input:
-            if name not in activation_names and name not in param_names and name:
-                activation_names.append(name)
+    seen = set()
+    for node in graph:
+        for value in node.inputs:
+            if value is None or not value.name:
+                continue
+            if value.name in param_names or value.name in seen:
+                continue
+            seen.add(value.name)
+            activation_names.append(value.name)
     return activation_names
 
 
@@ -569,31 +579,32 @@ class CachedDataset:
 
 
 def create_input_dict(
-    model: ModelProto,
+    model: Union[ModelProto, onnx_ir.Model],
     input_batch: Union[Dict, np.ndarray, List[np.ndarray], Tuple[np.ndarray]],
 ) -> Dict:
     """
     Creates input dictionary (input name to input value map) for session.run
 
-    :param model: ONNX model
+    A ``ModelProto`` is read through a no-copy ``onnx_ir`` view. An ``onnx_ir.Model`` is read
+    as-is.
+
+    :param model: ONNX model (ModelProto or onnx_ir.Model)
     :param input_batch: either a dict, single numpy array, list or tuple of numpy array
     :return: input dictionary
     """
     if isinstance(input_batch, dict):
         return input_batch
 
-    input_names = [input.name for input in model.graph.input]
+    if isinstance(model, ModelProto):
+        model = onnx_ir.from_proto(model)
+    input_names = [value.name for value in model.graph.inputs]
 
     # single input
     if isinstance(input_batch, (np.ndarray, torch.Tensor)):
         input_batch_list = [input_batch]
 
-    # list of multiple inputs
-    elif isinstance(input_batch, list):
-        input_batch_list = input_batch
-
-    # tuple of multiple inputs
-    elif isinstance(input_batch, tuple):
+    # list or tuple of multiple inputs
+    elif isinstance(input_batch, (list, tuple)):
         input_batch_list = list(input_batch)
 
     else:

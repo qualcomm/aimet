@@ -667,9 +667,11 @@ class TestSubgraphQuantizerInsertion:
         """
         # Topo sort sim model graph
         sim._sort_quantizer_nodes()
+        # sim.model is a fresh ModelProto copy, so re-read the graphs after the sort
+        sorted_graphs = list(_iterate_graphs_recursive(sim.model.model.graph))
 
         # 1)
-        top, body = ([node.name for node in graph.node] for graph in graphs)
+        top, body = ([node.name for node in graph.node] for graph in sorted_graphs)
         assert top == [
             "QcQuantizeOp_xs",
             "QcQuantizeOp_init0",

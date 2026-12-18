@@ -109,7 +109,7 @@ class AdaroundOptimizer:
             fp32_model,
         )
         inp_data, out_data = act_sampler.sample_acts(
-            create_input_dict(quant_model.model.model, model_inputs)
+            create_input_dict(quant_model.ir_model, model_inputs)
         )
 
         if len(inp_data) == 0:
@@ -165,7 +165,7 @@ class AdaroundOptimizer:
             else:
                 model_inputs = cached_dataset[np.random.randint(len(cached_dataset))]
                 inp_data, orig_out_data = act_sampler.sample_acts(
-                    create_input_dict(quant_model.model.model, model_inputs)
+                    create_input_dict(quant_model.ir_model, model_inputs)
                 )
                 inp_data, orig_out_data = (
                     _numpy_to_torch(inp_data[iteration % len(inp_data)]).to(
@@ -209,9 +209,10 @@ class AdaroundOptimizer:
                 )
 
         adarounded_weights = adaround_quantizer.adaround_weights(weights, True)
-        weights = _torch_to_numpy(adarounded_weights.detach().cpu()).tobytes()
         weight_name = module.params["weight"].name
-        update_sim_weight(quant_model.model, weights, weight_name)
+        quant_model.set_param_value(
+            weight_name, _torch_to_numpy(adarounded_weights.detach().cpu())
+        )
         act_sampler.restore_graph()
 
     @staticmethod
@@ -430,20 +431,3 @@ def enable_grad(tensor: torch.Tensor):
     """
     if tensor.is_leaf:
         tensor.requires_grad = True
-
-
-def update_sim_weight(
-    quant_model: onnx.ModelProto, weights: onnx.TensorProto, weight_name: str
-):
-    """
-    Updates weights in sim for a given name
-
-    :param quant_model: Quantized model
-    :param weights: Weight tensor
-    :param weight_name: Name of the weight to be updated
-    """
-    for tensor in quant_model.model.graph.initializer:
-        if tensor.name == weight_name:
-            tensor.raw_data = weights
-            return
-    logger.info("Could not find %s in QuantSim model", weight_name)

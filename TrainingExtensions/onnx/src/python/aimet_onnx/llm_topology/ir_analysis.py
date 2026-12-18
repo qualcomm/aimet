@@ -4,9 +4,12 @@
 """onnx_ir primitives shared by the LLM decoder-stack analyzers.
 
 Every analyzer in this package works on an *analysis IR model*: a private
-:class:`onnx_ir.Model` derived from the caller's ``ModelProto`` by
+:class:`onnx_ir.Model` derived from the caller's graph — a ``ModelProto`` or
+an :class:`onnx_ir.Model`, either the float graph or a ``QuantizationSimModel``
+graph with ``QcQuantizeOp``\\ s still attached — by
 
-1. converting the proto into onnx_ir — the caller's proto is never mutated;
+1. converting/cloning into a private onnx_ir copy — the caller's model is
+   never mutated;
 2. stripping quantizer nodes, so a ``QuantizationSimModel`` graph presents the
    same topology and the same tensor names as the float graph it was built
    from; and
@@ -19,16 +22,17 @@ interleaves ``QcQuantizeOp`` between every producer and consumer, which
 (a) prevents the RMSNorm fusion from matching at all, (b) hides every static
 weight behind a quantizer, so no linear looks weighted, and (c) renames every
 *consumed* tensor from ``T`` to ``T_updated`` while leaving ``T`` on the
-producer. Callers such as adascale pass ``sim.model.model`` and then feed the
-returned tensor names back to the *quantizer-free* float graph, so the
-un-suffixed names are the contract.
+producer. Callers such as adascale pass the sim graph itself (``sim.ir_model``,
+quantizers still attached) and rely on step 2 above to strip them inside this
+module; the un-suffixed names this module returns are then fed back to that
+same sim graph, so the un-suffixed names are the contract.
 
 Unlike ConnectedGraph ``Product``\\ s, an :class:`onnx_ir.Value` already knows
 its producer and its consumers, so the analyzers here need no producer/consumer
 side tables — only topological indices, which node objects do not carry.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import onnx_ir
 
@@ -77,18 +81,23 @@ WEIGHT_INDEX = 1
 BIAS_INDEX = 2
 
 
-def build_analysis_ir(model: ModelProto) -> onnx_ir.Model:
+def build_analysis_ir(model: Union[ModelProto, onnx_ir.Model]) -> onnx_ir.Model:
     """Return a private, quantizer-free, RMSNorm-fused onnx_ir view of ``model``.
 
-    ``model`` is not mutated: :func:`onnx_ir.from_proto` builds a separate
-    object graph, and every step below touches only that copy. Tensor *data* is
-    shared by reference (no weight copies), and nothing here rewrites weights.
+    ``model`` is not mutated: a ``ModelProto`` is converted via
+    :func:`onnx_ir.from_proto` and an :class:`onnx_ir.Model` is copied via
+    :meth:`onnx_ir.Model.clone`, either way building a separate object graph
+    that every step below touches exclusively. Tensor *data* is shared by
+    reference (no weight copies), and nothing here rewrites weights.
 
-    :param model: ONNX ModelProto to analyze. May be a float export or a
-        ``QuantizationSimModel`` graph.
+    :param model: ``ModelProto`` or :class:`onnx_ir.Model` to analyze. May be
+        a float graph or a ``QuantizationSimModel`` graph (``sim.ir_model``,
+        quantizers still attached).
     :return: The analysis IR model, topologically sorted.
     """
-    ir_model = onnx_ir.from_proto(model)
+    ir_model = (
+        model.clone() if isinstance(model, onnx_ir.Model) else onnx_ir.from_proto(model)
+    )
 
     # Sorted up front so every index built below is a topological index, and
     # again after fusion because the rewriter splices in replacement nodes.

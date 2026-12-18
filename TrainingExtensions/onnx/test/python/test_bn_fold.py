@@ -634,15 +634,19 @@ class TestBatchNormFold:
             models_for_tests.shared_stat_batchnorm_model,
             models_for_tests.batchnorm_model_constants,
             lambda: models_for_tests.standalone_batchnorm((1, 3, 32, 32)),
-            lambda: _convert_to_onnx_no_fold(
-                BNAfterConv(), torch.randn(2, 10, 24, 24)
-            ).model,
-            lambda: _convert_to_onnx_no_fold(
-                BNBeforeLinear(), torch.randn(32, 10)
-            ).model,
-            lambda: _convert_to_onnx_no_fold(
-                torchvision.models.resnet18(), torch.randn(2, 3, 224, 224)
-            ).model,
+            lambda: (
+                _convert_to_onnx_no_fold(
+                    BNAfterConv(), torch.randn(2, 10, 24, 24)
+                ).model
+            ),
+            lambda: (
+                _convert_to_onnx_no_fold(BNBeforeLinear(), torch.randn(32, 10)).model
+            ),
+            lambda: (
+                _convert_to_onnx_no_fold(
+                    torchvision.models.resnet18(), torch.randn(2, 3, 224, 224)
+                ).model
+            ),
         ],
     )
     def test_has_unfolded_batchnorm(self, model_factory):

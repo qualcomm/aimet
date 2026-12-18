@@ -26,7 +26,6 @@ Storage layout:
 
 from __future__ import annotations
 
-import copy
 import functools
 import hashlib
 import json
@@ -36,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import onnx
+import onnx_ir
 import torch
 
 from GenAILab.bench.profiler import (
@@ -503,18 +503,13 @@ class RecipeCache:
     # ---- ONNX serialization -------------------------------------------------
 
     def _save_onnx(self, state_dir: Path, sim_component):
-        # Deep copy to avoid mutating the live model proto — onnx.save_model
-        # with save_as_external_data=True strips inline tensor data and replaces
-        # it with file references, which would break the running session.
-        model_copy = copy.deepcopy(sim_component.model.model)
-        onnx.save_model(
-            model_copy,
+        # onnx_ir.save leaves the input model unchanged, so the live IR model is
+        # saved directly, without a clone or a proto copy.
+        onnx_ir.save(
+            sim_component.ir_model,
             str(state_dir / "model.onnx"),
-            save_as_external_data=True,
-            all_tensors_to_one_file=True,
-            location="model.data",
+            external_data="model.data",
         )
-        del model_copy
 
         # Save full encodings (param + activation)
         sim_component.export(str(state_dir), "model", export_model=False)
@@ -545,18 +540,17 @@ class RecipeCache:
         from aimet_onnx.quantsim import load_encodings_to_sim
 
         if cached_model is not None:
-            # Copy initializers (weight tensors) from the cached proto into
-            # into the live proto. Replacing the entire proto would bring
-            # stale QcQuantizeOp quant_info C++ pointers, causing a segfault.
-            cached_inits = {init.name: init for init in cached_model.graph.initializer}
-
-            for i, init in enumerate(sim_component.model.model.graph.initializer):
-                if init.name in cached_inits:
-                    sim_component.model.model.graph.initializer[i].CopyFrom(
-                        cached_inits[init.name]
+            # Write cached initializer values into the live model through the
+            # sanctioned write path (sim.set_param_value).
+            # Only overwrite initializers that the live graph already has.
+            live_names = sim_component.ir_model.graph.initializers
+            for init in cached_model.graph.initializer:
+                if init.name in live_names:
+                    sim_component.set_param_value(
+                        init.name, onnx.numpy_helper.to_array(init)
                     )
 
-            del cached_model, cached_inits
+            del cached_model
             sim_component._rebuild_session()
 
         if encodings is not None:

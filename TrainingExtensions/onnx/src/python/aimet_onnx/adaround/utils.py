@@ -7,6 +7,7 @@
 from typing import Dict
 from collections import defaultdict
 import onnx
+import onnx_ir
 import torch
 from packaging import version
 
@@ -59,7 +60,7 @@ class ModelData:
                 self.module_to_info[op.name].transposed_params = op.transposed_params
             for param, param_type in op.parameters.values():
                 self.module_to_info[op.name].params[param_type] = param
-        for node in self.quant_sim.model.nodes():
+        for node in onnx_ir.to_proto(self.quant_sim.ir_model).graph.node:
             if node.name in self.module_to_info:
                 module_info = self.module_to_info[node.name]
                 if module_info.type in AdaroundSupportedModules:

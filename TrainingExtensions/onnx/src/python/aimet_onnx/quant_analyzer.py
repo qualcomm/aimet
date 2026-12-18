@@ -664,6 +664,7 @@ class QuantAnalyzer:
         os.makedirs(results_dir, exist_ok=True)
 
         mse_loss_dict = {}
+        quant_model = ONNXModel(sim._get_model_proto())  # pylint: disable=protected-access
         for op_node in self._onnx_model.nodes():
             if op_node.op_type == "Constant":
                 continue
@@ -671,7 +672,7 @@ class QuantAnalyzer:
             if op_output in sim.qc_quantize_op_dict:
                 quantized_op_output = op_output + "_updated"
                 loss = self._compute_mse_loss(
-                    op_output, quantized_op_output, self._onnx_model, sim.model
+                    op_output, quantized_op_output, self._onnx_model, quant_model
                 )
                 mse_loss_dict[op_node.name] = loss
 
@@ -766,7 +767,12 @@ def analyze_per_layer_sensitivity(
         Dictionary mapping onnx node name to the sim's eval score with only that node's quantizers enable
     """
 
-    quant_analyzer = QuantAnalyzer(sim.model, None, lambda: None, eval_fn)
+    quant_analyzer = QuantAnalyzer(
+        ONNXModel(sim._get_model_proto()),  # pylint: disable=protected-access
+        None,
+        lambda: None,
+        eval_fn,
+    )
     if filename:
         abs_path = Path(filename).resolve()
         results_dir, fname = abs_path.parent, abs_path.name

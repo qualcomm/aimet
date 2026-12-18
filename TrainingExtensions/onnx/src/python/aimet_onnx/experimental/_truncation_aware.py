@@ -146,7 +146,7 @@ def create_truncation_aware_session(
         if op.type in _LINEAR_OPS
     }
 
-    model = onnx_ir.from_proto(sim.model.model)
+    model = sim.ir_model.clone()
     TopologicalSortPass()(model)
     output_ranks = _infer_output_ranks(model)
     value_map = onnx_ir.convenience.create_value_mapping(model.graph)

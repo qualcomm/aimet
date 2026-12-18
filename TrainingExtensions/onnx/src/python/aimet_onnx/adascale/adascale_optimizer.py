@@ -99,7 +99,7 @@ def _mse_loss_fn(
 # Temporary flag: sample block inputs with BlockwiseSampler, which advances a cache one block
 # at a time, instead of re-running every earlier block per block.
 # TODO: default to True once PPL parity with the full-prefix sampler is shown.
-_BLOCKWISE_SAMPLING = False
+_BLOCKWISE_SAMPLING = True
 
 # Temporary flag: run the batched weight QDQ through torch.compile. About 4x faster on a
 # mixture-of-experts block's expert weights, but not bit-identical to the eager QDQ: a handful of
@@ -576,6 +576,7 @@ class AdaScale:
         *,
         topology: Optional[LlmTopology] = None,
         loss_fn: Optional[_LossFn] = None,
+        unload_block_weights: bool = False,
     ):
         """
         :param sim: Quantization Sim model
@@ -594,6 +595,8 @@ class AdaScale:
             in a future release.
         :param loss_fn: Loss function with signature ``loss_fn(fp_out, quant_out, data_idx)`` returning a scalar
             loss tensor. ``data_idx`` is the index of the current input in ``inputs`` order. Defaults to MSE loss if None.
+        :param unload_block_weights: If True, externalize each just-trained block's weights to
+            disk right after training it, to keep host memory from accumulating across blocks.
 
         Example usage:
             >>> model = DummyModel()
@@ -629,7 +632,7 @@ class AdaScale:
                 UserWarning,
                 stacklevel=2,
             )
-            blocks_end_points = get_decoder_block_boundaries(sim.model.model)
+            blocks_end_points = get_decoder_block_boundaries(sim.ir_model)
         else:
             blocks_end_points = _block_boundaries_from_topology(topology)
 
@@ -641,6 +644,7 @@ class AdaScale:
             loss_fn=loss_fn,
             beta_gamma_lr=adascale_model_config.beta_gamma_lr,
             scales_lr=adascale_model_config.scales_lr,
+            unload_block_weights=unload_block_weights,
         )
 
     @classmethod
@@ -654,6 +658,7 @@ class AdaScale:
         loss_fn: Optional[_LossFn] = None,
         beta_gamma_lr: float = 1e-3,
         scales_lr: float = 5e-4,
+        unload_block_weights: bool = False,
     ):
         if _COMPILE_WEIGHT_QDQ:
             # Compile for this model's weight shapes, not those of models optimized earlier
@@ -672,8 +677,9 @@ class AdaScale:
             with tempfile.TemporaryDirectory() as tempdir:
                 unquantized_path = os.path.join(tempdir, "unquantized_model.onnx")
                 sim_path = os.path.join(tempdir, "sim_model.onnx")
-                # Deep copy the model to ensure original weights are maintained
-                sim_model: onnx_ir.Model = onnx_ir.from_proto(sim.model.model)
+                # Structural copy: the sort below and the weight write-back (which rebinds each
+                # Value's const_value rather than writing into the tensor) leave sim.ir_model as is
+                sim_model: onnx_ir.Model = sim.ir_model.clone()
                 onnx_ir.passes.common.TopologicalSortPass().call(sim_model)
                 # On a raise, the sim keeps the blocks optimized so far: their weights match
                 # the encodings they froze
@@ -799,7 +805,7 @@ class AdaScale:
                                 [end_residuals[idx]],
                             )
 
-                            AdaScale.optimize_adascale_block(
+                            updated = AdaScale.optimize_adascale_block(
                                 sim_model,
                                 sim.qc_quantize_op_dict,
                                 fp_inputs,
@@ -813,6 +819,10 @@ class AdaScale:
                                 _report=report,
                                 _progress_desc=f"{label} training",
                             )
+                            if unload_block_weights:
+                                sim._unload_model_weights(  # pylint: disable=protected-access
+                                    sim_model, weight_names=updated
+                                )
                             del fp_inputs, qsim_inputs
                             gc.collect()
                             torch.cuda.empty_cache()
@@ -845,16 +855,12 @@ class AdaScale:
                 finally:
                     # Host memory peaks here, after the last block: hand the trained model back
                     # with as few full copies of the weights alive as possible. Drop the
-                    # samplers (and their cached activations) and the unquantized clone, drop
-                    # the trained onnx_ir model once converted, and replace the sim's proto
-                    # rather than CopyFrom into it, which would keep the old one alive too.
+                    # samplers (and their cached activations) and the unquantized clone, then
+                    # hand the trained onnx_ir model to the sim directly.
                     qt_sampler = fp_sampler = unquantized_model = None
                     gc.collect()
-                    trained_proto = onnx_ir.to_proto(sim_model)
+                    sim._reset_model(sim_model)  # pylint: disable=protected-access
                     sim_model = None
-                    gc.collect()
-                    sim._reset_model(trained_proto)  # pylint: disable=protected-access
-                    del trained_proto
                     gc.collect()
                     sim._rebuild_session()  # pylint: disable=protected-access
 
@@ -924,7 +930,7 @@ class AdaScale:
         loss_fn: Optional[_LossFn] = None,
         _report: Optional[_BlockReport] = None,
         _progress_desc: str = "AdaScale training",
-    ):
+    ) -> List[str]:
         """
         :param sim: QuantizationSimModel object created using the fp32 model
         :param fp_inputs: List of input tensors to the block
@@ -937,6 +943,7 @@ class AdaScale:
         :param loss_fn: Loss function with signature ``loss_fn(fp_out, quant_out, data_idx)`` returning a scalar
             loss tensor, where ``data_idx`` is the index of the current input in ``fp_inputs``/``quantized_inputs``.
             Defaults to MSE loss if None.
+        :return: Names of the ONNX initializers (in ``sim_model``) that were updated.
 
         This API performs adascale on the block through the following steps:
             - Using the block input and output tensor names, get the onnx block
@@ -1231,6 +1238,7 @@ class AdaScale:
             fp_inputs,
             quantized_inputs,
         )
+        return updated
 
     @staticmethod
     @contextlib.contextmanager

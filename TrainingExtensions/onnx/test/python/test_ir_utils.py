@@ -1,6 +1,8 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import os
+
 import pytest
 import onnx
 import onnx_ir
@@ -84,6 +86,114 @@ def test_set_static_tensor_constant_after_constants_scan():
     proto = onnx_ir.to_proto(model)
     (const_node,) = [n for n in proto.graph.node if n.op_type == "Constant"]
     assert np.array_equal(onnx.numpy_helper.to_array(const_node.attribute[0].t), [7, 7])
+
+
+def test_set_static_tensor_typed_field_initializer():
+    """
+    Given: An initializer whose data is in a typed field (float_data), not raw_data
+    When: set_static_tensor overwrites it
+    Then: Reads through the Value see the new data
+    """
+    weight = onnx.helper.make_tensor("w", onnx.TensorProto.FLOAT, [2], [1.0, 2.0])
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["w"], ["y"])],
+        "g",
+        [],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2])],
+        [weight],
+    )
+    model = onnx_ir.from_proto(onnx.helper.make_model(graph))
+    value = model.graph.initializers["w"]
+
+    ir_utils.set_static_tensor(value, np.array([7.0, 7.0], dtype=np.float32))
+
+    assert np.array_equal(value.const_value.numpy(), [7.0, 7.0])
+
+
+def test_set_static_tensor_int4_initializer():
+    """
+    Given: An INT4 initializer (a packed tensor, whose numpy() is a fresh unpacked copy)
+    When: set_static_tensor overwrites it with an INT4 tensor
+    Then: Reads through the Value see the new data
+    """
+    weight = onnx.helper.make_tensor("w", onnx.TensorProto.INT4, [4], [1, 2, 3, 4])
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["w"], ["y"])],
+        "g",
+        [],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.INT4, [4])],
+        [weight],
+    )
+    model = onnx_ir.from_proto(onnx.helper.make_model(graph))
+    value = model.graph.initializers["w"]
+    int4 = onnx_ir.DataType.INT4
+    replacement = onnx_ir.tensor(np.full(4, 5, dtype=int4.numpy()), dtype=int4)
+
+    ir_utils.set_static_tensor(value, replacement)
+
+    assert np.array_equal(value.const_value.numpy().astype(np.int8), [5, 5, 5, 5])
+
+
+def test_set_static_tensor_on_clone_leaves_source_unchanged():
+    """
+    Given: A model whose initializer is backed by a writable numpy array, and a clone of it
+           (Model.clone() shares tensor objects with its source)
+    When: set_static_tensor overwrites the initializer of the clone
+    Then: The source model and the array it was built from keep their data
+    """
+    array = np.array([1.0, 2.0], dtype=np.float32)
+    weight = onnx.numpy_helper.from_array(array, "w")
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["w"], ["y"])],
+        "g",
+        [],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2])],
+        [weight],
+    )
+    model = onnx_ir.from_proto(onnx.helper.make_model(graph))
+    model.graph.initializers["w"].const_value = onnx_ir.tensor(array, name="w")
+    clone = model.clone()
+
+    ir_utils.set_static_tensor(
+        clone.graph.initializers["w"], np.array([9.0, 9.0], dtype=np.float32)
+    )
+
+    assert np.array_equal(clone.graph.initializers["w"].const_value.numpy(), [9.0, 9.0])
+    assert np.array_equal(model.graph.initializers["w"].const_value.numpy(), [1.0, 2.0])
+    assert np.array_equal(array, [1.0, 2.0])
+
+
+def test_set_static_tensor_stores_lazy_tensor_unread():
+    """
+    Given: An initializer backed by a writable numpy array
+    When: set_static_tensor is given an onnx_ir.LazyTensor
+    Then: The Value holds that LazyTensor, and its function has not been called
+    """
+    weight = onnx.numpy_helper.from_array(np.ones(2, dtype=np.float32), "w")
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Identity", ["w"], ["y"])],
+        "g",
+        [],
+        [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2])],
+        [weight],
+    )
+    model = onnx_ir.from_proto(onnx.helper.make_model(graph))
+    value = model.graph.initializers["w"]
+    value.const_value = onnx_ir.tensor(np.ones(2, dtype=np.float32), name="w")
+    calls = []
+
+    def evaluate():
+        calls.append(1)
+        return onnx_ir.tensor(np.full(2, 3, dtype=np.float32))
+
+    lazy = onnx_ir.LazyTensor(
+        evaluate, dtype=onnx_ir.DataType.FLOAT, shape=onnx_ir.Shape([2]), name="w"
+    )
+
+    ir_utils.set_static_tensor(value, lazy)
+
+    assert value.const_value is lazy
+    assert not calls
 
 
 def test_static_shape_of_initializer():
@@ -237,3 +347,188 @@ def test_has_declared_types():
 
     value.dtype = None
     assert not ir_utils.has_declared_types(model, shapes=False)
+
+
+def _model_with_initializers(arrays: dict) -> onnx_ir.Model:
+    initializers = [
+        onnx_ir.Value(
+            name=name,
+            type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
+            shape=onnx_ir.Shape(arr.shape),
+            const_value=onnx_ir.tensor(arr, name=name),
+        )
+        for name, arr in arrays.items()
+    ]
+    graph = onnx_ir.Graph(
+        [], [], nodes=[], initializers=initializers, opset_imports={"": 17}
+    )
+    return onnx_ir.Model(graph, ir_version=9)
+
+
+def test_own_initializers_splits_large_and_small(tmp_path):
+    """
+    Given: A model with one initializer above 1 MiB and one below it
+    When: own_initializers is called with a real directory
+    Then: The large initializer is an ExternalTensor above the threshold, the small one
+          stays in memory with correct data, and the returned weights file exists
+    """
+    big = np.arange(512 * 1024, dtype=np.float32).reshape(512, 1024)  # 2 MiB
+    small = np.arange(4, dtype=np.float32)
+    model = _model_with_initializers({"big": big, "small": small})
+
+    path = ir_utils.own_initializers(model, str(tmp_path))
+
+    inits = model.graph.initializers
+    assert isinstance(inits["big"].const_value, onnx_ir.ExternalTensor)
+    assert inits["big"].const_value.nbytes > 1024**2
+    assert not isinstance(inits["small"].const_value, onnx_ir.ExternalTensor)
+    assert np.array_equal(inits["small"].const_value.numpy(), small)
+    assert np.array_equal(inits["big"].const_value.numpy(), big)
+    assert path is not None and os.path.isfile(path)
+    assert os.path.dirname(path) == str(tmp_path)
+
+
+def test_own_initializers_without_directory_uses_temp_dir():
+    """
+    Given: A model with one initializer above 1 MiB
+    When: own_initializers is called with directory=None
+    Then: It succeeds, returns a path inside a directory that exists on disk, and the
+          large initializer is an ExternalTensor
+    """
+    big = np.ones((512, 1024), dtype=np.float32)
+    model = _model_with_initializers({"big": big})
+
+    path = ir_utils.own_initializers(model, None)
+
+    assert path is not None
+    assert os.path.isdir(os.path.dirname(path))
+    assert isinstance(
+        model.graph.initializers["big"].const_value, onnx_ir.ExternalTensor
+    )
+
+
+def test_own_initializers_with_weight_names_touches_only_named_ones(tmp_path):
+    """
+    Given: A model with two large initializers
+    When: own_initializers is called with weight_names naming only one of them
+    Then: Only the named one becomes an ExternalTensor; the other large initializer's
+          const_value object is left exactly as it was (not even copied), unlike the
+          default (weight_names=None) path, which touches every initializer in the model
+    """
+    big_a = np.arange(512 * 1024, dtype=np.float32).reshape(512, 1024)  # 2 MiB
+    big_b = np.ones((512, 1024), dtype=np.float32)  # 2 MiB
+    model = _model_with_initializers({"big_a": big_a, "big_b": big_b})
+    original_big_b_const_value = model.graph.initializers["big_b"].const_value
+
+    path = ir_utils.own_initializers(model, str(tmp_path), weight_names=["big_a"])
+
+    inits = model.graph.initializers
+    assert isinstance(inits["big_a"].const_value, onnx_ir.ExternalTensor)
+    assert np.array_equal(inits["big_a"].const_value.numpy(), big_a)
+    assert inits["big_b"].const_value is original_big_b_const_value
+    assert not isinstance(inits["big_b"].const_value, onnx_ir.ExternalTensor)
+    assert path is not None and os.path.isfile(path)
+    assert os.path.dirname(path) == str(tmp_path)
+
+
+def test_to_proto_is_self_contained_and_non_destructive(tmp_path):
+    """
+    Given: A model whose initializer is an ExternalTensor backed by a real file
+    When: ir_utils.to_proto is called on it
+    Then: The proto serialized and reloaded from a different directory carries the raw
+          data without any external-data reference, and the original model's tensor is
+          still a valid ExternalTensor with the same values
+    """
+    data_dir = tmp_path / "weights"
+    data_dir.mkdir()
+    arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+    (data_dir / "w.data").write_bytes(arr.tobytes())
+    ext = onnx_ir.ExternalTensor(
+        "w.data",
+        0,
+        arr.nbytes,
+        onnx_ir.DataType.FLOAT,
+        shape=onnx_ir.Shape(arr.shape),
+        name="w",
+        base_dir=str(data_dir),
+    )
+    value = onnx_ir.Value(
+        name="w",
+        type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
+        shape=onnx_ir.Shape(arr.shape),
+        const_value=ext,
+    )
+    graph = onnx_ir.Graph(
+        [], [], nodes=[], initializers=[value], opset_imports={"": 17}
+    )
+    model = onnx_ir.Model(graph, ir_version=9)
+
+    proto = ir_utils.to_proto(model)
+
+    # Serialize and reload from a different directory: no external reference may remain
+    out_path = tmp_path / "out" / "model.onnx"
+    out_path.parent.mkdir()
+    onnx.save_model(proto, str(out_path))
+    reloaded = onnx.load(str(out_path))
+    (init,) = [t for t in reloaded.graph.initializer if t.name == "w"]
+    assert init.data_location != onnx.TensorProto.EXTERNAL
+    assert len(init.external_data) == 0
+    assert np.array_equal(onnx.numpy_helper.to_array(init), arr)
+
+    # The original model is untouched and its tensor still readable
+    assert isinstance(model.graph.initializers["w"].const_value, onnx_ir.ExternalTensor)
+    assert np.array_equal(model.graph.initializers["w"].const_value.numpy(), arr)
+
+
+def test_load_to_model_releases_source_external_tensor_mmap(tmp_path):
+    """
+    Given: A model whose initializer is an ExternalTensor backed by a real file, cloned
+           the way per-block subgraph extraction does (the clone shares tensor objects
+           with the source, per onnx_ir.Model.clone())
+    When: ir_utils.load_to_model materializes the clone's initializers in place
+    Then: The copy is correct, and the *source* ExternalTensor's mmap is released (not
+          left open) -- otherwise every clone/subgraph extraction that touches an
+          initializer leaks one full-file mmap for the rest of the process (e.g. once
+          per AdaScale block). The release does not corrupt the source: reading it
+          again afterward transparently reopens the same file and returns the same data.
+    """
+    data_dir = tmp_path / "weights"
+    data_dir.mkdir()
+    arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+    (data_dir / "w.data").write_bytes(arr.tobytes())
+    ext = onnx_ir.ExternalTensor(
+        "w.data",
+        0,
+        arr.nbytes,
+        onnx_ir.DataType.FLOAT,
+        shape=onnx_ir.Shape(arr.shape),
+        name="w",
+        base_dir=str(data_dir),
+    )
+    value = onnx_ir.Value(
+        name="w",
+        type=onnx_ir.TensorType(onnx_ir.DataType.FLOAT),
+        shape=onnx_ir.Shape(arr.shape),
+        const_value=ext,
+    )
+    graph = onnx_ir.Graph(
+        [], [], nodes=[], initializers=[value], opset_imports={"": 17}
+    )
+    model = onnx_ir.Model(graph, ir_version=9)
+    clone = model.clone()
+    source_tensor = model.graph.initializers["w"].const_value
+
+    # Touch it once before cloning/materializing so the mmap actually opens.
+    source_tensor.numpy()
+    assert source_tensor.raw is not None
+
+    ir_utils.load_to_model(clone)
+
+    assert np.array_equal(clone.graph.initializers["w"].const_value.numpy(), arr)
+    assert source_tensor.raw is None
+
+    # Releasing the clone's (shared) tensor does not corrupt the source: it only
+    # drops the cached mmap/array, and reading it again transparently reloads
+    # from the same file and returns the same data.
+    assert np.array_equal(source_tensor.numpy(), arr)
+    assert source_tensor.raw is not None

@@ -13,7 +13,6 @@ workflows. All functions take ``lora_tensors``, the
 
 import numpy as np
 import onnx
-from onnx import numpy_helper
 from aimet_onnx.common.defs import QuantizationDataType, qtype
 from aimet_onnx.common.utils import AimetLogger
 from aimet_onnx.peft.peft_utils import LoraTensorNames
@@ -116,13 +115,13 @@ def set_lora_scale_range(
             f"scale_min ({scale_min}) must be smaller than scale_max ({scale_max})"
         )
 
-    initializers = {i.name: i for i in sim.model.model.graph.initializer}
+    initializers = sim.ir_model.graph.initializers
     count = 0
     for name in lora_tensors.scales:
         if name not in sim.qc_quantize_op_dict:
             continue
         if name in initializers:  # a graph input (LoRA v1) has no value to check
-            value = numpy_helper.to_array(initializers[name])
+            value = initializers[name].const_value.numpy()
 
             low, high = np.asarray([scale_min, scale_max]).astype(value.dtype)
             if value.min() < low or value.max() > high:
@@ -345,7 +344,7 @@ def get_lora_node_names_for_exclusion(
     names), suitable for passing as ``nodes_to_exclude`` to SeqMSE and
     AdaScale.
 
-    :param model: ONNX ModelProto (raw or from QuantSim ``sim.model.model``).
+    :param model: ONNX ModelProto (raw or from ``onnx_ir.to_proto(sim.ir_model)``).
     :param lora_tensors: LoRA tensor names from ``get_lora_tensor_names``
     :return: List of ONNX node names in LoRA branches.
     """

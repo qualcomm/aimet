@@ -101,9 +101,11 @@ class LayerNormalization(SupergroupGraphPass):
                 qtzr.use_symmetric_encodings = True
 
             self._callbacks.append(
-                lambda name, qtzr: set_symmetric(qtzr)
-                if name == weight.name and qtzr and qtzr.bitwidth == 16
-                else None
+                lambda name, qtzr: (
+                    set_symmetric(qtzr)
+                    if name == weight.name and qtzr and qtzr.bitwidth == 16
+                    else None
+                )
             )
         else:
             return all_ops

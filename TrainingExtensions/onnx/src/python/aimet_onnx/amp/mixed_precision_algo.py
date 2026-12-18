@@ -460,7 +460,7 @@ class GreedyMixedPrecisionAlgo(MixedPrecisionAlgo):
         path = os.path.join(results_dir, "encodings_with_param.encodings")
         # pylint: disable=protected-access
         self._sim._export_encodings(
-            onnx_ir.from_proto(self._sim.model.model), path, quantsim.encoding_version
+            self._sim.ir_model.clone(), path, quantsim.encoding_version
         )
 
     def _export_activation_encodings(self, path: str):
@@ -475,7 +475,7 @@ class GreedyMixedPrecisionAlgo(MixedPrecisionAlgo):
         path = os.path.join(results_dir, "encodings_with_act.encodings")
         # pylint: disable=protected-access
         self._sim._export_encodings(
-            onnx_ir.from_proto(self._sim.model.model), path, quantsim.encoding_version
+            self._sim.ir_model.clone(), path, quantsim.encoding_version
         )
 
     def _load_param_encodings(self, path: str):

@@ -139,10 +139,7 @@ class TestTruncationSimulation:
             _CHANNELS,
             dtype=np.int64,
         )
-        bias = sim.model.get_initializer("bias")
-        bias.CopyFrom(
-            numpy_helper.from_array((bias_int32 * acc_scale).astype(np.float32), "bias")
-        )
+        sim.set_param_value("bias", (bias_int32 * acc_scale).astype(np.float32))
 
         session = create_truncation_aware_session(sim, truncation_bits=truncation_bits)
 

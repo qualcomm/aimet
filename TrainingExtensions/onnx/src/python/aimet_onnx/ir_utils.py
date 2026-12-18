@@ -4,9 +4,13 @@
 """ONNX-ir related utility functions"""
 
 import itertools
+import os
+import tempfile
+import uuid
 from typing import Collection, Dict, List, Optional, Tuple
 
 import numpy as np
+import onnx
 import onnx_ir
 
 from aimet_onnx.common.onnx._utils import _iterate_graphs_recursive_ir
@@ -61,12 +65,19 @@ def is_static(value: Optional[onnx_ir.Value]) -> bool:
 def set_static_tensor(
     value: onnx_ir.Value, array: np.ndarray | onnx_ir.TensorProtocol
 ) -> None:
-    """Overwrite the constant tensor behind ``value`` with ``array``, in place.
+    """Replace the constant tensor behind ``value`` with ``array``.
 
     The write-side mirror of :func:`static_tensor`: it covers the same two forms,
     an initializer and the output of a ``Constant`` node, so a caller that read a
     weight through ``static_tensor`` can write it back without caring which form
     holds it.
+
+    The new tensor is bound to ``value`` (or to its ``Constant`` node); the previous
+    tensor object is never written to. ``Model.clone()`` shares tensor objects between
+    a model and its clone, so this is what keeps a write to a clone out of the model it
+    was cloned from. The flip side: any other Value that held the previous tensor (e.g.
+    a ConnectedGraph built on a clone) keeps reading it until it is rebound, see
+    :meth:`QuantizationSimModel.set_param_value`.
 
     Shape and dtype must be preserved. A transform that changes either has
     rewritten the tensor's contract with every consumer (and with the graph's
@@ -74,7 +85,7 @@ def set_static_tensor(
 
     :param value: The static Value to overwrite.
     :param array: Replacement data, same shape and dtype as the current tensor. A tensor
-        (e.g. an ``onnx_ir.LazyTensor``) is stored as is.
+        (e.g. an ``onnx_ir.LazyTensor``) is stored as is, without being read.
     :raises ValueError: If ``value`` is not static, if shape or dtype differ, or
         if the producing ``Constant`` node carries its data in an attribute form
         other than ``value`` (e.g. ``value_floats``).
@@ -121,6 +132,151 @@ def set_static_tensor(
         return
 
     value.const_value = replacement
+
+
+def release_external_tensor(tensor: onnx_ir.TensorProtocol) -> None:
+    """Release ``tensor``'s memory-mapped file, if it is an ``onnx_ir.ExternalTensor``.
+
+    The external-data file is reopened and re-mapped lazily if the tensor is ever read
+    again, so this is safe to call any time after the last read of ``tensor.numpy()`` a
+    caller needs. ``tensor`` itself is never invalidated. Call this after any one-off
+    read of a shared ``ExternalTensor`` (e.g. one also held by a long-lived sim model);
+    without it, that read leaves its own full-file mmap open on the shared tensor for
+    the rest of the process, which adds up fast when done once per weight in a loop.
+    A plain ``onnx_ir.Tensor`` (or anything else) is left alone.
+    """
+    if isinstance(tensor, onnx_ir.ExternalTensor):
+        try:
+            tensor.release()
+        except BufferError:
+            # Some other live view (e.g. another copy made from the same tensor) still
+            # references the mapping; it is released once that view goes away.
+            pass
+
+
+def materialize_initializer_copy(value: onnx_ir.Value) -> None:
+    """Replace ``value.const_value`` with an owned in-memory copy.
+
+    The original tensor object itself is never invalidated, so this is safe to call on
+    a value whose tensor is shared with another live model or clone. See
+    :func:`release_external_tensor` for why this also releases an ``ExternalTensor``'s
+    mmap once the copy is made (e.g. AdaScale's per-block subgraph extraction is what
+    first surfaced the leak this guards against). A value that already holds a plain
+    ``onnx_ir.Tensor`` (or no tensor at all) is left alone.
+
+    :param value: Initializer Value to materialize, mutated in place.
+    """
+    tensor = value.const_value
+    if tensor is None or isinstance(tensor, onnx_ir.Tensor):
+        return
+    value.const_value = onnx_ir.tensor(np.array(tensor.numpy()).copy(), name=value.name)
+    release_external_tensor(tensor)
+
+
+def load_to_model(model: onnx_ir.Model) -> None:
+    """Materialize every initializer of every graph (including subgraphs) in place.
+
+    A value whose tensor is shared with another live model or clone is unaffected:
+    see :func:`materialize_initializer_copy`.
+
+    :param model: Model whose initializers are materialized in place.
+    """
+    for graph in model.graphs():
+        for value in graph.initializers.values():
+            materialize_initializer_copy(value)
+
+
+def to_proto(model: onnx_ir.Model) -> onnx.ModelProto:
+    """Return a self-contained ``ModelProto`` for ``model``.
+
+    Clones ``model`` and materializes every initializer of every graph (including
+    subgraphs) into memory on the clone before serializing it. The result carries real
+    data even when the initializers of ``model`` are ``ExternalTensor`` (memory-mapped),
+    and ``model`` itself is not modified.
+
+    :param model: Model to serialize.
+    :return: Self-contained ``onnx.ModelProto``.
+    """
+    clone = model.clone()
+    load_to_model(clone)
+    return onnx_ir.to_proto(clone)
+
+
+def own_initializers(
+    model: onnx_ir.Model,
+    directory: str | None,
+    size_threshold_bytes: int = 1024**2,
+    weight_names: Optional[Collection[str]] = None,
+) -> str | None:
+    """Make every initializer of ``model`` (all graphs and subgraphs) owned by the model.
+
+    Always makes a full copy of every initializer, even one ``model`` already owns outright:
+    this is a deepcopy of the parameters, not a cheap ownership transfer. Initializers at or
+    above ``size_threshold_bytes`` become ``ExternalTensor`` backed by a freshly named file in
+    ``directory``. Smaller ones become owned in-memory tensors. If ``directory`` is falsy, a
+    new temporary directory is created internally.
+
+    If ``weight_names`` is given, only those initializers are touched; every other initializer
+    of ``model`` is left exactly as it was (not even copied).
+
+    :param model: Model whose initializers are rebound in place.
+    :param directory: Directory to write the weights file into, or None/empty to use a new
+        temporary directory.
+    :param size_threshold_bytes: Initializers larger than this are externalized.
+    :param weight_names: If given, only externalize initializers (in any graph or subgraph of
+        ``model``) with one of these names, leaving every other initializer untouched. Names
+        not found, or found but below ``size_threshold_bytes``, are skipped.
+    :return: Path of the written weights file, or None if no initializer was externalized.
+    """
+    if not directory:
+        directory = tempfile.mkdtemp(prefix="aimet_sim_weights_")
+    filename = f"_aimet_sim_weights_{uuid.uuid4().hex[:8]}.data"
+    os.makedirs(directory, exist_ok=True)
+
+    if weight_names is not None:
+        names = set(weight_names)
+        values = [
+            value
+            for graph in model.graphs()
+            for value in graph.initializers.values()
+            if value.name in names
+            and value.const_value is not None
+            and value.const_value.nbytes >= size_threshold_bytes
+        ]
+        if not values:
+            return None
+
+        external_tensors = onnx_ir.external_data.convert_tensors_to_external(
+            [value.const_value for value in values],
+            base_dir=directory,
+            relative_path=filename,
+        )
+        for value, external_tensor in zip(values, external_tensors, strict=True):
+            value.const_value = external_tensor
+
+        return os.path.join(directory, filename)
+
+    onnx_ir.external_data.unload_from_model(
+        model,
+        directory,
+        filename,
+        size_threshold_bytes=size_threshold_bytes,
+        max_workers=min(4, os.cpu_count() or 1),
+    )
+
+    wrote_file = False
+    for graph in model.graphs():
+        for value in graph.initializers.values():
+            if value.const_value is None:
+                continue
+            if isinstance(value.const_value, onnx_ir.ExternalTensor):
+                wrote_file = True
+                continue
+            # Small tensors that unload_from_model left behind may be stale
+            # TensorProtoTensor objects; give them an owned in-memory copy.
+            materialize_initializer_copy(value)
+
+    return os.path.join(directory, filename) if wrote_file else None
 
 
 def static_shape(value: onnx_ir.Value) -> Optional[Tuple[int, ...]]:
