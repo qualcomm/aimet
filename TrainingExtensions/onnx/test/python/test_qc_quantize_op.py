@@ -3639,6 +3639,54 @@ def test_set_qspec_per_tensor_matches_reference():
     assert np.array_equal(actual, expected)
 
 
+def test_qc_quantize_op_rejects_untrusted_quant_info_handles():
+    """
+    QcQuantizeOp must reject forged, zero, missing, or unregistered quant_info
+    handles with an ONNX Runtime error rather than dereferencing an arbitrary pointer.
+    """
+    import gc
+
+    # Forged arbitrary address (e.g. from a crafted ONNX model file)
+    for bad_handle in (0x4141414141414141, 0, -1):
+        bad_node = helper.make_node(
+            op_name,
+            inputs=["input"],
+            outputs=["output"],
+            domain=op_domain,
+            quant_info=bad_handle,
+        )
+        bad_model = create_model_from_node(bad_node, (1, 4))
+        with pytest.raises(Exception):
+            build_session(bad_model, ["CPUExecutionProvider"])
+
+    # Missing quant_info attribute
+    missing_node = helper.make_node(
+        op_name,
+        inputs=["input"],
+        outputs=["output"],
+        domain=op_domain,
+    )
+    missing_model = create_model_from_node(missing_node, (1, 4))
+    with pytest.raises(Exception):
+        build_session(missing_model, ["CPUExecutionProvider"])
+
+    # Unregistered handle after QcQuantizeInfo is garbage-collected
+    transient = libquant_info.QcQuantizeInfo()
+    stale_handle = libpymo.PtrToInt64(transient)
+    del transient
+    gc.collect()
+    stale_node = helper.make_node(
+        op_name,
+        inputs=["input"],
+        outputs=["output"],
+        domain=op_domain,
+        quant_info=stale_handle,
+    )
+    stale_model = create_model_from_node(stale_node, (1, 4))
+    with pytest.raises(Exception):
+        build_session(stale_model, ["CPUExecutionProvider"])
+
+
 def test_set_qspec_per_channel_output():
     input_shape = (32, 32)
     input_tensor = np.random.randn(*input_shape).astype(np.float32)

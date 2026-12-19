@@ -170,21 +170,24 @@ cdef class BlockTensorQuantizer:
 
 cdef class QcQuantizeInfo:
     """Python wrapper for QcQuantizeInfo."""
-    cdef cpp.CppQcQuantizeInfo* _ptr
+    cdef cpp.QcQuantizeInfoPtr _ptr
+    cdef int64_t _handle
     cdef object _tensor_quantizer  # Python reference to keep alive
 
     def __cinit__(self):
-        self._ptr = new cpp.CppQcQuantizeInfo()
+        self._ptr = make_shared[cpp.CppQcQuantizeInfo]()
+        self._handle = cpp.registerQcQuantizeInfo(self._ptr)
         self._tensor_quantizer = None
 
     def __dealloc__(self):
-        if self._ptr != NULL:
-            del self._ptr
-            self._ptr = NULL
+        if self._handle != 0:
+            cpp.unregisterQcQuantizeInfo(self._handle)
+            self._handle = 0
+        self._ptr.reset()
 
     def _get_ptr_as_int64(self) -> int:
-        """Get pointer value as int64 for passing to custom ops."""
-        return <int64_t><void*>self._ptr
+        """Get opaque registry handle as int64 for passing to custom ops."""
+        return self._handle
 
     @property
     def tensorQuantizerRef(self):
@@ -198,14 +201,14 @@ cdef class QcQuantizeInfo:
         self._tensor_quantizer = btq
         if btq is not None:
             typed_btq = <BlockTensorQuantizer>btq
-            self._ptr.tensorQuantizer = typed_btq._ptr
+            deref(self._ptr).tensorQuantizer = typed_btq._ptr
         else:
-            self._ptr.tensorQuantizer.reset()
+            deref(self._ptr).tensorQuantizer.reset()
 
     @property
     def encoding(self) -> List[TfEncoding]:
         """Get encodings from tensor quantizer."""
-        cdef cpp.Encodings cpp_enc = self._ptr.getEncodings()
+        cdef cpp.Encodings cpp_enc = deref(self._ptr).getEncodings()
         return [_encoding_from_cpp(cpp_enc[i]) for i in range(cpp_enc.size())]
 
     @encoding.setter
@@ -224,81 +227,81 @@ cdef class QcQuantizeInfo:
             cpp_encoding.offset = enc.offset
             cpp_encoding.bw = enc.bw
             cpp_enc.push_back(cpp_encoding)
-        self._ptr.setEncodings(cpp_enc)
+        deref(self._ptr).setEncodings(cpp_enc)
 
     @property
     def opMode(self):
-        cdef cpp.CppTensorQuantizerOpMode cpp_mode = self._ptr.opMode
+        cdef cpp.CppTensorQuantizerOpMode cpp_mode = deref(self._ptr).opMode
         return TensorQuantizerOpMode(<int>cpp_mode)
 
     @opMode.setter
     def opMode(self, mode):
         cdef int m = int(mode)
-        self._ptr.opMode = <cpp.CppTensorQuantizerOpMode>m
+        deref(self._ptr).opMode = <cpp.CppTensorQuantizerOpMode>m
 
     @property
     def useSymmetricEncoding(self) -> bool:
-        return self._ptr.useSymmetricEncoding
+        return deref(self._ptr).useSymmetricEncoding
 
     @useSymmetricEncoding.setter
     def useSymmetricEncoding(self, bint value):
-        self._ptr.useSymmetricEncoding = value
+        deref(self._ptr).useSymmetricEncoding = value
 
     @property
     def enabled(self) -> bool:
-        return self._ptr.enabled
+        return deref(self._ptr).enabled
 
     @enabled.setter
     def enabled(self, bint value):
-        self._ptr.enabled = value
+        deref(self._ptr).enabled = value
 
     @property
     def isIntDataType(self) -> bool:
-        return self._ptr.isIntDataType
+        return deref(self._ptr).isIntDataType
 
     @isIntDataType.setter
     def isIntDataType(self, bint value):
-        self._ptr.isIntDataType = value
+        deref(self._ptr).isIntDataType = value
 
     @property
     def usePerChannelMode(self) -> bool:
-        return self._ptr.usePerChannelMode
+        return deref(self._ptr).usePerChannelMode
 
     @usePerChannelMode.setter
     def usePerChannelMode(self, bint value):
-        self._ptr.usePerChannelMode = value
+        deref(self._ptr).usePerChannelMode = value
 
     @property
     def channelAxis(self) -> int:
-        return self._ptr.channelAxis
+        return deref(self._ptr).channelAxis
 
     @channelAxis.setter
     def channelAxis(self, int value):
-        self._ptr.channelAxis = value
+        deref(self._ptr).channelAxis = value
 
     @property
     def blockAxis(self) -> int:
-        return self._ptr.blockAxis
+        return deref(self._ptr).blockAxis
 
     @blockAxis.setter
     def blockAxis(self, int value):
-        self._ptr.blockAxis = value
+        deref(self._ptr).blockAxis = value
 
     @property
     def blockSize(self) -> int:
-        return self._ptr.blockSize
+        return deref(self._ptr).blockSize
 
     @blockSize.setter
     def blockSize(self, size_t value):
-        self._ptr.blockSize = value
+        deref(self._ptr).blockSize = value
 
     @property
     def name(self) -> str:
-        return self._ptr.name.decode('utf-8')
+        return deref(self._ptr).name.decode('utf-8')
 
     @name.setter
     def name(self, str value):
-        self._ptr.name = value.encode('utf-8')
+        deref(self._ptr).name = value.encode('utf-8')
 
 
 def PtrToInt64(obj) -> int:

@@ -14,9 +14,13 @@ add_library(OnnxCppOps SHARED
         src/RegisterCustomOps.h
         src/RegisterCustomOps.cpp
         src/QcQuantizeInfo.h
+        src/QcQuantizeInfoRegistry.h
+        src/QcQuantizeInfoRegistry.cpp
         src/QcQuantizeOp.cpp
         src/OnnxOpUtils.h
 )
+
+target_compile_definitions(OnnxCppOps PRIVATE AIMET_ONNX_OPS_EXPORTS)
 
 target_include_directories(OnnxCppOps PRIVATE
         ${ONNXRUNTIME_INCLUDE_DIR}
@@ -112,6 +116,7 @@ target_include_directories(quant_info PRIVATE
 
 target_link_libraries(quant_info PUBLIC
         MoDlQuantization
+        OnnxCppOps
         )
 
 if (ENABLE_CUDA)

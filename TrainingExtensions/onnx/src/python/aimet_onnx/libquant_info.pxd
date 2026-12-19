@@ -70,3 +70,8 @@ cdef extern from "QcQuantizeInfo.h":
         int blockAxis
         size_t blockSize
         string name
+
+cdef extern from "QcQuantizeInfoRegistry.h":
+    ctypedef shared_ptr[CppQcQuantizeInfo] QcQuantizeInfoPtr "std::shared_ptr<QcQuantizeInfo>"
+    int64_t registerQcQuantizeInfo(QcQuantizeInfoPtr info)
+    void unregisterQcQuantizeInfo(int64_t handle)
