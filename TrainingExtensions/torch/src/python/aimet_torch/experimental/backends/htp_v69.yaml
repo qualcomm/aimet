@@ -408,11 +408,11 @@ ops:
       fp: {"*": null}
       a8xa8:
         self: uint8
-        mat2: int8[zero_point=0]
+        mat2: uint8[zero_point=128]
         $ret[0]: uint8
       a16xa8:
         self: uint16
-        mat2: int8[zero_point=0]
+        mat2: uint8[zero_point=128]
         $ret[0]: uint16
 
   - op_type: aten::native_layer_norm

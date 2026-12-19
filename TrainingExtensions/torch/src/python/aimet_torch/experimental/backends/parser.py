@@ -201,6 +201,42 @@ def _validate_against_aten_schema(
             )
 
 
+def merge_op_schemas(
+    parent_ops: dict[str, set[OpSchema]], child_ops: dict[str, set[OpSchema]]
+) -> dict[str, set[OpSchema]]:
+    """
+    Merge op schemas parsed from a child backend description into the op schemas of
+    the backend description it "inherits" from.
+
+    For an op_type defined in both ``parent_ops`` and ``child_ops``, schemas in
+    ``child_ops`` take precedence over schemas in ``parent_ops`` that share the same
+    quantization profile tag (e.g. "w8a16"), while schemas of other tags are carried
+    over from ``parent_ops`` unchanged. An op_type defined in only one of the two
+    mappings is carried over as-is.
+
+    Args:
+        parent_ops (dict[str, set[OpSchema]]): Op schemas of the inherited backend
+            description, keyed by fully qualified op_type (e.g. "aten::linear").
+        child_ops (dict[str, set[OpSchema]]): Op schemas defined in the inheriting
+            backend description, keyed the same way as ``parent_ops``.
+
+    Returns:
+        dict[str, set[OpSchema]]: Merged op schemas.
+    """
+    merged = {op_type: set(schemas) for op_type, schemas in parent_ops.items()}
+
+    for op_type, child_schemas in child_ops.items():
+        child_tags = {schema.signature.tag for schema in child_schemas}
+        inherited_schemas = {
+            schema
+            for schema in merged.get(op_type, set())
+            if schema.signature.tag not in child_tags
+        }
+        merged[op_type] = inherited_schemas | child_schemas
+
+    return merged
+
+
 def parse_aten_op(op_entry: dict) -> dict[str, set[OpSchema]]:
     op_type_fullname = op_entry["op_type"]
 

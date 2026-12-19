@@ -399,7 +399,7 @@ def test_compute_encodings(tmp_path: Path, device: str):
     torch.export.save(ep, tmp_path / "model.pt2")
     ep = torch.export.load(tmp_path / "model.pt2")
 
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         output = ep.module()(*example_inputs)
@@ -462,11 +462,11 @@ def test_compute_encodings(tmp_path: Path, device: str):
 
 
 @pytest.mark.parallel
-@pytest.mark.parametrize("qtzn_profile", ["w8a8", "w8a16", "w4a16"])
+@pytest.mark.parametrize("qtzn_profile", ["w8a8", "w8a16", "w4a16", "w16a16"])
 def test_configure_with_registered_qtzn_profiles(qtzn_profile: str):
     """
     Given: A model exported to ATen IR
-    When: Configured with each qtzn_profile preset registered against "htp_v69"
+    When: Configured with each qtzn_profile preset registered against "htp_v73"
     Then: configure/compute_encodings/finalize all succeed, and the inlined
     weight/activation dequantize nodes carry the dtype that preset's name promises.
     """
@@ -479,6 +479,9 @@ def test_configure_with_registered_qtzn_profiles(qtzn_profile: str):
     elif qtzn_profile == "w4a16":
         expected_weight_qmin, expected_weight_qmax = -8, 7
         expected_act_qmin, expected_act_qmax = 0, 65535
+    elif qtzn_profile == "w16a16":
+        expected_weight_qmin, expected_weight_qmax = -32768, 32767
+        expected_act_qmin, expected_act_qmax = 0, 65535
     else:
         raise ValueError(f"Unexpected qtzn_profile {qtzn_profile}")
 
@@ -487,7 +490,7 @@ def test_configure_with_registered_qtzn_profiles(qtzn_profile: str):
     ep = torch.export.export(model, example_inputs)
 
     ep = AIMETExportedProgram.from_exported_program(ep).configure(
-        qtzn_profile, "htp_v69"
+        qtzn_profile, "htp_v73"
     )
 
     with ep.compute_encodings():
@@ -587,7 +590,7 @@ def test_multi_output_grid_preserving_ops(op: Callable[[torch.Tensor], Any]):
 
     model = MyModule()
     ep = aimet_torch.experimental.export.export(model, (x,))
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         _ = ep.module()(x)
@@ -645,12 +648,12 @@ def test_compute_encodings_with_constant():
         AddConstantTensor(),
     )
     example_inputs = (torch.randn(10),)
-    sim = QuantizationSimModel(model, example_inputs, config_file="htp_v69")
+    sim = QuantizationSimModel(model, example_inputs, config_file="htp_v73")
     sim.compute_encodings(lambda model: model(*example_inputs))
 
     _ = torch.export.export(sim.model, example_inputs)
     ep = aimet_torch.experimental.export.export(sim.model, example_inputs)
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         _ = ep.module()(*example_inputs)
@@ -706,7 +709,7 @@ def test_dynamic_shape():
     for batch_size in [1, 3, 4]:
         _ = ep.module()(torch.randn(batch_size, 3, 32, 32))
 
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         # Should still work with different batch size
@@ -741,7 +744,7 @@ def test_preserve_graph_signature():
     x = torch.randn(3, 3)
     _ = torch.randn(3, 3)
     z = torch.randn(3, 3)
-    sim = aimet_torch.QuantizationSimModel(model, (x, _, z), config_file="htp_v69")
+    sim = aimet_torch.QuantizationSimModel(model, (x, _, z), config_file="htp_v73")
     sim.compute_encodings(lambda m: m(x, _, z))
 
     ep = aimet_torch.experimental.export.export(sim.model, (x, _, z))
@@ -755,7 +758,7 @@ def test_preserve_graph_signature():
     assert user_inputs[1].arg.name == "_"
     assert user_inputs[2].arg.name == "z"
 
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         _ = ep.module()(x, _, z)
@@ -778,7 +781,7 @@ def test_compute_encodings_activation_passthrough():
     model = torch.nn.Linear(10, 10, bias=False)
     x = torch.randn(1, 10)
     ep = torch.export.export(model, (x,))
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         out = ep.module()(x)

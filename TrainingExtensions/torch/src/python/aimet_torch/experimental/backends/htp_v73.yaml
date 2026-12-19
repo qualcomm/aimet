@@ -1,0 +1,83 @@
+name: HTP V73
+description: |
+  Describes all kernels supported by HTP V73.
+  HTP V73 is used in the following chipsets.
+
+  | Chipset             | Model Number |
+  |---------------------|--------------|
+  | Snapdragon 8 Gen 2  | SM8550       |
+  | Snapdragon 7+ Gen 3 | SM7675       |
+  | Snapdragon 7 Gen 3  | SM7550       |
+  | Snapdragon 6 Gen 1  | SM6450       |
+  | Snapdragon 6 Gen 3  | SM6650       |
+  | Snapdragon 7s Gen 2 | SM7635       |
+  | Snapdragon 8s Gen 3 | SM8635       |
+  | Snapdragon X Elite  | SC8380XP     |
+
+inherits: ./htp_v69.yaml
+ops:
+  - op_type: aten::_native_batch_norm_legit_no_training
+    type_constraints:
+      w16a16:
+        input: uint16
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
+        running_mean: null
+        running_var: null
+        momentum: null
+        eps: null
+        $ret[0]: uint16
+        $ret[1]: null  # ret[1] is always an empty tensor
+        $ret[2]: null  # ret[2] is always an empty tensor
+
+  - op_type: aten::conv1d | aten::conv2d | aten::conv3d
+    type_constraints:
+      w16a16:
+        input: uint16
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
+        stride: null
+        padding: null
+        dilation: null
+        groups: null
+        $ret[0]: uint16
+
+  - op_type: aten::conv_transpose1d | aten::conv_transpose2d.input | aten::conv_transpose3d.input
+    type_constraints:
+      w16a16:
+        input: uint16
+        weight: int16[channel_axis=1, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
+        stride: null
+        padding: null
+        output_padding: null
+        groups: null
+        dilation: null
+        $ret[0]: uint16
+
+  - op_type: aten::linear
+    type_constraints:
+      w16a16:
+        input: uint16
+        weight: int16[channel_axis=0, zero_point=0]
+        bias: int32[channel_axis=0, zero_point=0]
+        $ret[0]: uint16
+
+  - op_type: aten::mm | aten::bmm
+    type_constraints:
+      a16xa16:
+        self: uint16
+        mat2: uint16[zero_point=32768]
+        $ret[0]: uint16
+
+  - op_type: aten::native_layer_norm
+    type_constraints:
+      w16a16:
+        input: uint16
+        normalized_shape: null
+        weight: uint16[zero_point=32768]
+        bias: int32[zero_point=0]
+        eps: null
+        $ret[0]: uint16
+        $ret[1]: null  # ret[1] is intermediate statistics
+        $ret[2]: null  # ret[2] is intermediate statistics

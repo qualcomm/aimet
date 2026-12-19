@@ -217,10 +217,10 @@ def example_inputs(module):
 
 @pytest.fixture(scope="session")
 def w8a16_op_schemas():
-    htp_v69 = BackendDescription.from_backend_id("htp_v69")
+    htp_v73 = BackendDescription.from_backend_id("htp_v73")
     return {
         f"{domain}::{op_type}": schema
-        for (domain, op_type), schemas in htp_v69.all_ops.items()
+        for (domain, op_type), schemas in htp_v73.all_ops.items()
         for schema in schemas
         if schema.signature.tag in ("w8a16", "a16", "a16xa8")
     }
@@ -271,7 +271,7 @@ def test_fully_quantized(tmp_path, module, example_inputs, w8a16_op_schemas):
     ep = AIMETExportedProgram.from_exported_program(ep)
     ep.configure(
         qtzn_profile={"*": ["w8a16", "a16", "a16xa8"]},
-        target_backends="htp_v69",
+        target_backends="htp_v73",
     )
 
     with ep.compute_encodings():
@@ -474,7 +474,7 @@ def test_skip_already_quantized_input():
     example_inputs = (torch.randn(1, 3, 10, 10),)
 
     ep = torch.export.export(module, example_inputs)
-    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v69")
+    ep = AIMETExportedProgram.from_exported_program(ep).configure("w8a16", "htp_v73")
 
     with ep.compute_encodings():
         ep.module()(*example_inputs)

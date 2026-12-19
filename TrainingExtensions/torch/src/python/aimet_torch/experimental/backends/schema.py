@@ -192,6 +192,7 @@ class OpSignature(_OpSignature):
             "a16",
             "a8xa8",
             "a16xa8",
+            "a16xa16",
         }
 
 
@@ -417,7 +418,10 @@ class BackendDescription:
 
     @classmethod
     def from_yaml(cls, yaml_config: dict) -> "BackendDescription":
-        from aimet_torch.experimental.backends.parser import parse_aten_op
+        from aimet_torch.experimental.backends.parser import (
+            parse_aten_op,
+            merge_op_schemas,
+        )
 
         all_ops: dict[str, set[OpSchema]] = {}
 
@@ -430,7 +434,24 @@ class BackendDescription:
             if op_entry["op_type"] != "*":
                 all_ops |= parse_aten_op(op_entry)
 
-        return cls(set.union(*all_ops.values()), name=yaml_config.get("name", None))
+        name = yaml_config.get("name", None)
+
+        if "inherits" in yaml_config:
+            parent_path = (Path(__file__).parent / yaml_config["inherits"]).resolve()
+            with open(parent_path, "r") as f:
+                parent_yaml_config = yaml.safe_load(f)
+
+            parent = cls.from_yaml(parent_yaml_config)
+            parent_ops: dict[str, set[OpSchema]] = {
+                f"{domain}::{op_type}": schemas
+                for (domain, op_type), schemas in parent.all_ops.items()
+            }
+            all_ops = merge_op_schemas(parent_ops, all_ops)
+
+            if name is None:
+                name = parent.name
+
+        return cls(set.union(*all_ops.values()), name=name)
 
     def get_schema(self, op: torch._ops.OpOverload, tags: list[str]) -> OpSchema:
         """

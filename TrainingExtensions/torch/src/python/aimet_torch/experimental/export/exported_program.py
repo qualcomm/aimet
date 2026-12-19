@@ -142,9 +142,15 @@ class AIMETExportedProgram(ExportedProgram):
 
         target_backends = set(target_backends)
 
-        if target_backends != {"htp_v69"}:
+        if not (target_backends <= {"htp_v69", "htp_v73"}):
             raise NotImplementedError(
-                "Currently only 'htp_v69' backend is supported. "
+                "Currently only 'htp_v69' and 'htp_v73' backends are supported. "
+                f"Got {sorted(target_backends)}"
+            )
+
+        if len(target_backends) != 1:
+            raise NotImplementedError(
+                "Currently only one target backend is supported at a time. "
                 f"Got {sorted(target_backends)}"
             )
 
