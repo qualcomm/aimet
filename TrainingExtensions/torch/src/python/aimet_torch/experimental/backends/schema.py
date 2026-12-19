@@ -612,10 +612,11 @@ def w8a16():
         "aten::conv_transpose2d": ["w8a16"],
         "aten::conv_transpose3d": ["w8a16"],
         "aten::linear": ["w8a16"],
-        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        # HTP V69 or older don't support a16xa16 matmul. Fall back to a16xa8 in that case.
         "aten::mm": ["a16xa16", "a16xa8"],
         "aten::bmm": ["a16xa16", "a16xa8"],
-        # Some backends don't support w16a16 layer_norm
+        # HTP V69 or older don't support w16a16 batch/layer_norm
+        "aten::_native_batch_norm_legit_no_training": ["w16a16", "w8a16"],
         "aten::native_layer_norm": ["w16a16", "w8a16"],
         "*": ["w16a16", "a16"],
     }
@@ -631,10 +632,11 @@ def w4a16():
         "aten::conv_transpose2d": ["w4a16"],
         "aten::conv_transpose3d": ["w4a16"],
         "aten::linear": ["w4a16"],
-        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        # HTP V69 or older don't support a16xa16 matmul. Fall back to a16xa8 in that case.
         "aten::mm": ["a16xa16", "a16xa8"],
         "aten::bmm": ["a16xa16", "a16xa8"],
-        # Some backends don't support w16a16 layer_norm
+        # HTP V69 or older don't support w16a16 batch/layer_norm
+        "aten::_native_batch_norm_legit_no_training": ["w16a16", "w8a16"],
         "aten::native_layer_norm": ["w16a16", "w8a16"],
         "*": ["w16a16", "a16"],
     }
@@ -643,10 +645,11 @@ def w4a16():
 @register_qtzn_profile("w16a16")
 def w16a16():
     return {
-        # Some backends don't support a16xa16 matmul. Fall back to a16xa8 in that case.
+        # HTP V69 or older don't support a16xa16 matmul. Fall back to a16xa8 in that case.
         "aten::mm": ["a16xa16", "a16xa8"],
         "aten::bmm": ["a16xa16", "a16xa8"],
-        # Some backends don't support w16a16 layer_norm
+        # HTP V69 or older don't support w16a16 batch/layer_norm
+        "aten::_native_batch_norm_legit_no_training": ["w16a16", "w8a16"],
         "aten::native_layer_norm": ["w16a16", "w8a16"],
         "*": ["w16a16", "a16"],
     }

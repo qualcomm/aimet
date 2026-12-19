@@ -1,5 +1,15 @@
-name: HTP V69 config file
-description: This is a quantsim config file for HTP V69
+name: HTP V69
+description: |
+  Describes all kernels supported by HTP V69.
+  HTP V69 is used in the following chipsets.
+
+  | Chipset             | Model Number |
+  |---------------------|--------------|
+  | Snapdragon 8 Gen 1  | SM8450       |
+  | Snapdragon 8+ Gen 1 | SM8475       |
+  | Snapdragon 7 Gen 1  | SM7450       |
+  | Snapdragon 7+ Gen 2 | SM7475       |
+
 ops:
   # Wildcard for all op_types that are not explicitly listed below
   - op_type: "*"
@@ -35,17 +45,6 @@ ops:
       w8a16:
         input: uint16
         weight: int8[channel_axis=0, zero_point=0]
-        bias: int32[channel_axis=0, zero_point=0]
-        running_mean: null
-        running_var: null
-        momentum: null
-        eps: null
-        $ret[0]: uint16
-        $ret[1]: null  # ret[1] is always an empty tensor
-        $ret[2]: null  # ret[2] is always an empty tensor
-      w16a16:
-        input: uint16
-        weight: int16[channel_axis=0, zero_point=0]
         bias: int32[channel_axis=0, zero_point=0]
         running_mean: null
         running_var: null
@@ -174,15 +173,6 @@ ops:
         dilation: null
         groups: null
         $ret[0]: uint16
-      w16a16:
-        input: uint16
-        weight: int16[channel_axis=0, zero_point=0]
-        bias: int32[channel_axis=0, zero_point=0]
-        stride: null
-        padding: null
-        dilation: null
-        groups: null
-        $ret[0]: uint16
 
   - op_type: aten::conv_transpose1d | aten::conv_transpose2d.input | aten::conv_transpose3d.input
     type_constraints:
@@ -210,16 +200,6 @@ ops:
       w8a16:
         input: uint16
         weight: int8[channel_axis=1, zero_point=0]
-        bias: int32[channel_axis=0, zero_point=0]
-        stride: null
-        padding: null
-        output_padding: null
-        groups: null
-        dilation: null
-        $ret[0]: uint16
-      w16a16:
-        input: uint16
-        weight: int16[channel_axis=1, zero_point=0]
         bias: int32[channel_axis=0, zero_point=0]
         stride: null
         padding: null
@@ -405,11 +385,6 @@ ops:
         weight: int8[channel_axis=0, zero_point=0]
         bias: int32[channel_axis=0, zero_point=0]
         $ret[0]: uint16
-      w16a16:
-        input: uint16
-        weight: int16[channel_axis=0, zero_point=0]
-        bias: int32[channel_axis=0, zero_point=0]
-        $ret[0]: uint16
 
   - op_type: aten::masked_scatter
     type_constraints:
@@ -461,15 +436,6 @@ ops:
         $ret[0]: uint16
         $ret[1]: null  # ret[1] is intermediate statistics
         $ret[2]: null  # ret[2] is intermediate statistics
-      # w16a16: Not supported in HTP V69
-      #   input: uint16
-      #   normalized_shape: null
-      #   weight: int16
-      #   bias: int32
-      #   eps: null
-      #   $ret[0]: uint16
-      #   $ret[1]: null  # ret[1] is intermediate statistics
-      #   $ret[2]: null  # ret[2] is intermediate statistics
 
   - op_type: aten::relu
     type_constraints:

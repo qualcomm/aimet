@@ -462,26 +462,26 @@ def test_compute_encodings(tmp_path: Path, device: str):
 
 
 @pytest.mark.parallel
-@pytest.mark.parametrize(
-    "qtzn_profile, expected_weight_dtype, expected_act_dtype",
-    [
-        ("w8a8", torch.int8, torch.uint8),
-        ("w8a16", torch.int8, torch.uint16),
-        ("w16a16", torch.int16, torch.uint16),
-        ("w4a16", torch.int8, torch.uint16),
-    ],
-)
-def test_configure_with_registered_qtzn_profiles(
-    qtzn_profile: str,
-    expected_weight_dtype: torch.dtype,
-    expected_act_dtype: torch.dtype,
-):
+@pytest.mark.parametrize("qtzn_profile", ["w8a8", "w8a16", "w4a16"])
+def test_configure_with_registered_qtzn_profiles(qtzn_profile: str):
     """
     Given: A model exported to ATen IR
     When: Configured with each qtzn_profile preset registered against "htp_v69"
     Then: configure/compute_encodings/finalize all succeed, and the inlined
     weight/activation dequantize nodes carry the dtype that preset's name promises.
     """
+    if qtzn_profile == "w8a8":
+        expected_weight_qmin, expected_weight_qmax = -128, 127
+        expected_act_qmin, expected_act_qmax = 0, 255
+    elif qtzn_profile == "w8a16":
+        expected_weight_qmin, expected_weight_qmax = -128, 127
+        expected_act_qmin, expected_act_qmax = 0, 65535
+    elif qtzn_profile == "w4a16":
+        expected_weight_qmin, expected_weight_qmax = -8, 7
+        expected_act_qmin, expected_act_qmax = 0, 65535
+    else:
+        raise ValueError(f"Unexpected qtzn_profile {qtzn_profile}")
+
     model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU())
     example_inputs = (torch.randn(2, 8),)
     ep = torch.export.export(model, example_inputs)
@@ -511,14 +511,14 @@ def test_configure_with_registered_qtzn_profiles(
     ]
     assert len(activation_dq_nodes) == 3
 
-    *_, weight_dtype = weight_dq_node.args
-    assert weight_dtype == expected_weight_dtype
+    *_, qmin, qmax, _ = weight_dq_node.args
+    assert (qmin, qmax) == (expected_weight_qmin, expected_weight_qmax)
 
-    *_, bias_dtype = bias_dq_node.args
+    *_, qmin, qmax, bias_dtype = bias_dq_node.args
     assert bias_dtype == torch.int32
 
-    *_, act_dtype = activation_dq_nodes[0].args
-    assert act_dtype == expected_act_dtype
+    *_, qmin, qmax, _ = activation_dq_nodes[0].args
+    assert (qmin, qmax) == (expected_act_qmin, expected_act_qmax)
 
 
 @pytest.mark.parallel
