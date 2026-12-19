@@ -71,6 +71,7 @@ from aimet_onnx.common.onnx._utils import (
 )
 from aimet_onnx.graph_passes.cleanup import (
     remove_duplicate_qdq_pairs,
+    remove_requantize_pairs,
     InsertRequantizePairsPass,
 )
 from aimet_onnx.common.quantsim import (
@@ -813,6 +814,15 @@ class QuantizationSimModel:
                 "Importing floating-point QuantizeLinear/DequantizeLinear nodes (e.g. FP8, "
                 "FP4/MXFP4/NVFP4) is not supported; only integer QDQ can be imported. Found: "
                 f"{float_qdq_nodes}"
+            )
+
+        # Collapse back-to-back requantize Q/DQ pairs inserted on Concat inputs by
+        # InsertRequantizePairsPass, recovering each input's own encoding
+        removed_requantize_count, model = remove_requantize_pairs(model)
+        if removed_requantize_count > 0:
+            logger.info(
+                "Removed %d back-to-back requantize Q/DQ pairs from Concat inputs",
+                removed_requantize_count,
             )
 
         # Optimize Q->DQ->Q->DQ patterns by removing duplicate Q->DQ pairs

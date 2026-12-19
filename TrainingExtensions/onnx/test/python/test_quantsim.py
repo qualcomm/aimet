@@ -8457,6 +8457,54 @@ def test_encodings_to_onnx_qdq_concat_requantize_pairs(tmp_dir):
     )
 
 
+def test_from_onnx_qdq_concat_requantize_pairs():
+    """
+    Given:
+        -> Sigmoid -+------> Concat ->
+                    +-> Add --^
+        where Sigmoid's own encoding differs from Concat output's encoding, but
+        Add's already matches it, so to_onnx_qdq() exports a back-to-back
+        requantize Q/DQ pair on Sigmoid's path into Concat.
+    When: A sim is created from that QDQ model with from_onnx_qdq()
+    Then: Sigmoid's own encoding is recovered rather than clobbered by Concat
+          output's encoding, and the new sim matches the original exactly --
+          i.e. RemoveRequantizePairsPass correctly inverts InsertRequantizePairsPass.
+    """
+    model = sigmoid_add_concat_model()
+    dummy_input = make_dummy_input(model)
+
+    sim = QuantizationSimModel(model, dummy_input=dummy_input)
+    sim.compute_encodings([dummy_input])
+
+    enc_branch1 = sim.qc_quantize_op_dict["sigmoid_out"].get_encodings()[0]
+    enc_concat_out = sim.qc_quantize_op_dict["out"].get_encodings()[0]
+    assert (enc_branch1.delta, enc_branch1.offset) != (
+        enc_concat_out.delta,
+        enc_concat_out.offset,
+    )
+
+    qdq_model = sim.to_onnx_qdq()
+
+    """
+    Then: the exported model indeed contains the back-to-back requantize pair
+    """
+    assert sum(1 for n in qdq_model.graph.node if n.op_type == "QuantizeLinear") == 5
+
+    sim_2 = QuantizationSimModel.from_onnx_qdq(qdq_model, strict=True)
+    _assert_sim_equal(sim, sim_2)
+
+    enc_branch1_2 = sim_2.qc_quantize_op_dict["sigmoid_out"].get_encodings()[0]
+    enc_concat_out_2 = sim_2.qc_quantize_op_dict["out"].get_encodings()[0]
+    assert (enc_branch1_2.delta, enc_branch1_2.offset) != (
+        enc_concat_out_2.delta,
+        enc_concat_out_2.offset,
+    )
+
+    (out,) = sim.session.run(None, dummy_input)
+    (out2,) = sim_2.session.run(None, dummy_input)
+    assert np.array_equal(out, out2)
+
+
 @pytest.mark.parametrize("dtype", ["int4", "uint4", "int8", "uint8", "int16", "uint16"])
 @pytest.mark.parametrize("zero_point", [0, 1, 2])
 def test_encodings_to_onnx_qdq_prequantize_halfway_constants(dtype, zero_point):
