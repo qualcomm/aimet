@@ -49,7 +49,10 @@ from AIMETRegression.models.ai_hub_loader import (
     resolve_eval_dataset_cls,
 )
 from AIMETRegression.evaluation.calibration import instantiate_calibration_dataset
-from AIMETRegression.evaluation.eval_onnx import eval_onnx_model
+from AIMETRegression.evaluation.eval_onnx import (
+    disable_onnx_io_binding,
+    eval_onnx_model,
+)
 from AIMETRegression.evaluation.eval_torch import eval_pytorch_model
 from AIMETRegression.evaluation.eval_qnn import (
     compile_and_profile_qdq_model,
@@ -446,6 +449,7 @@ def run_single_config(
     eval_samples = int(config.get("eval_samples", 200))
 
     if framework == "onnx":
+        disable_onnx_io_binding()
         print(f"\n[Step 2] Creating FP32 baseline via ONNX export...")
         fp32_path = _export_torch_to_onnx_local(
             model, input_spec, model_artifacts_dir, model_name

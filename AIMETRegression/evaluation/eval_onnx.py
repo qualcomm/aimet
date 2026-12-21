@@ -18,6 +18,18 @@ Key functionality:
 import onnxruntime as ort
 from qai_hub_models.datasets import BaseDataset
 from qai_hub_models.utils.evaluate.helpers import evaluate_session_on_dataset
+from qai_hub_models.utils.onnx.helpers import IOBindingRunner
+
+
+def disable_onnx_io_binding() -> None:
+    """
+    Make qai-hub-models run ORT sessions through numpy, so outputs come back on the CPU.
+
+    Since qai-hub-models 0.69, sessions on CUDA are io-bound and their outputs stay on the
+    GPU, but its evaluators (e.g. ClassificationEvaluator) still build ground truth on the
+    CPU, so evaluation fails with a device mismatch. The numpy path gives the same outputs.
+    """
+    IOBindingRunner.make_recommended_runner = staticmethod(lambda session: None)
 
 
 def eval_onnx_model(
