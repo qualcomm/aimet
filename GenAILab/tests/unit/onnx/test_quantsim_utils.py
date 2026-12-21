@@ -83,6 +83,76 @@ class TestDisableFloatQuantizers:
         assert quantizer.enabled is True
 
 
+def _rope_sim():
+    """A real sim over a RoPE-like graph: int position_ids -> Cast -> Mul(inv_freq),
+    plus a float inv_freq that position_ids only shapes (Shape -> Expand -> Cast)."""
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from aimet_onnx.quantsim import QuantizationSimModel
+
+    inv_freq = numpy_helper.from_array(
+        np.array([1.0, 0.1, 0.01, 0.001], dtype=np.float32), "inv_freq"
+    )
+    nodes = [
+        helper.make_node("Cast", ["position_ids"], ["pos_f"], "pos_cast", to=1),
+        helper.make_node("Mul", ["pos_f", "inv_freq"], ["freqs"], "mul"),
+        helper.make_node("Cos", ["freqs"], ["cos"], "cos"),
+        helper.make_node("Shape", ["position_ids"], ["pos_shape"], "shape"),
+        helper.make_node("Expand", ["inv_freq", "pos_shape"], ["inv_exp"], "expand"),
+        helper.make_node("Cast", ["inv_exp"], ["inv_exp_f"], "float_cast", to=1),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "rope",
+        [helper.make_tensor_value_info("position_ids", TensorProto.INT64, [1, 4])],
+        [
+            helper.make_tensor_value_info("cos", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("inv_exp_f", TensorProto.FLOAT, [1, 4]),
+        ],
+        initializer=[inv_freq],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8
+    )
+    sim = QuantizationSimModel(
+        onnx.shape_inference.infer_shapes(model),
+        dummy_input={"position_ids": np.arange(4, dtype=np.int64)[None]},
+        providers=["CPUExecutionProvider"],
+    )
+    # aimet-onnx >= 2.44 enables int -> float Cast output quantizers on its own;
+    # enable everything so the test does not depend on the installed version.
+    for quantizer in sim.qc_quantize_op_dict.values():
+        quantizer.enabled = True
+    return sim
+
+
+class TestDisablePositionCastQuantizers:
+    def test_disables_only_the_position_cast_output(self):
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _disable_position_cast_quantizers,
+        )
+
+        sim = _rope_sim()
+
+        assert _disable_position_cast_quantizers(sim) == ["pos_f"]
+        assert not sim.qc_quantize_op_dict["pos_f"].enabled
+        # Downstream RoPE activations stay quantized, as does the float Cast that
+        # position_ids only shapes.
+        assert sim.qc_quantize_op_dict["freqs"].enabled
+        assert sim.qc_quantize_op_dict["inv_exp_f"].enabled
+
+    def test_graph_without_position_ids_is_untouched(self):
+        from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
+            _disable_position_cast_quantizers,
+        )
+
+        sim = _rope_sim()
+
+        assert _disable_position_cast_quantizers(sim, "missing") == []
+        assert all(q.enabled for q in sim.qc_quantize_op_dict.values())
+
+
 _TORCH_ALLOCATOR_HOOKS = {
     "gpu_external_alloc": "1",
     "gpu_external_free": "2",

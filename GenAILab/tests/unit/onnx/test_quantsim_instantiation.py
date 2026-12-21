@@ -114,3 +114,27 @@ class TestOnnxInstantiateQuantsimOrchestration:
         assert isinstance(result, SimCollection)
         # Config should be set from AutoConfig
         assert result.config is not None
+
+
+class TestQwen3ASRPositionCast:
+    def test_disables_backbone_position_cast_quantizers(self):
+        """Qwen3-ASR calibrates on prompts only, so its backbone's RoPE position
+        Cast must not be quantized (it would clamp every decoded position)."""
+        from GenAILab.qai_hub_lm.backends.onnx import vlm
+
+        if not hasattr(vlm, "Qwen3ASR_ONNX"):
+            pytest.skip("transformers without qwen3_asr")
+
+        sims = MagicMock(name="sims")
+        with (
+            patch.object(vlm.VLM_ONNX, "instantiate_quantsim", return_value=sims),
+            patch.object(
+                vlm, "_disable_position_cast_quantizers", return_value=["pos_f"]
+            ) as disable,
+        ):
+            result = vlm.Qwen3ASR_ONNX.instantiate_quantsim(
+                MagicMock(name="entry"), topology=MagicMock(name="topology")
+            )
+
+        assert result is sims
+        disable.assert_called_once_with(sims.backbone)

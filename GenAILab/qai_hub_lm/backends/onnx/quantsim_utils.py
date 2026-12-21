@@ -3,6 +3,7 @@
 
 """Utilities for configuring AIMET-ONNX. Borrowed from AI Hub Models."""
 
+import numpy as np
 import onnx_ir
 import torch
 
@@ -145,3 +146,44 @@ def _remove_disabled_quantizers(sim: QuantizationSimModel):
     sim._remove_quantizers(model, removable)
     sim._reset_model(onnx_ir.to_proto(model))
     sim._rebuild_session()
+
+
+def _disable_position_cast_quantizers(
+    sim: QuantizationSimModel, position_input: str = "position_ids"
+) -> list[str]:
+    """Disable the output quantizer of each Cast that turns position ids into floats.
+
+    aimet-onnx quantizes every int -> float Cast output regardless of config. For
+    the RoPE position Cast that calibrates the positions themselves, and since
+    calibration only runs prompts, every decoded position past the prompt is
+    clamped to the last prompt position, freezing RoPE for all generated tokens.
+
+    Walks forward from ``position_input`` through integer tensors only (Unsqueeze,
+    Reshape, int -> int Casts, ...), so float tensors merely shaped by the
+    positions (e.g. an Expand of inv_freq) are left alone, and stops at each Cast
+    out of the integer domain. Returns the names of the disabled quantizers.
+    """
+    consumers = {}
+    for node in sim.model.model.graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+
+    def is_integer(name: str) -> bool:
+        dtype = sim.activation_dtypes.get(name)
+        return dtype is not None and np.dtype(dtype).kind in "biu"
+
+    disabled = []
+    frontier, seen = [position_input], {position_input}
+    while frontier:
+        for node in consumers.get(frontier.pop(), ()):
+            if node.op_type == "Cast" and not is_integer(node.output[0]):
+                quantizer = sim.qc_quantize_op_dict.get(node.output[0])
+                if quantizer is not None and quantizer.enabled:
+                    quantizer.enabled = False
+                    disabled.append(node.output[0])
+                continue
+            for name in node.output:
+                if name and name not in seen and is_integer(name):
+                    seen.add(name)
+                    frontier.append(name)
+    return disabled

@@ -44,6 +44,7 @@ from GenAILab.qai_hub_lm.backends.onnx.export_utils import (
 )
 from GenAILab.qai_hub_lm.backends.onnx.quantsim_utils import (
     _disable_float_quantizers,
+    _disable_position_cast_quantizers,
     weight_precision_to_qspec,
     get_ort_providers,
     AttributePatch,
@@ -499,7 +500,16 @@ try:
 
     @YAMLConfigParser.register_model("qwen3_asr")
     class Qwen3ASR_ONNX(VLM_ONNX, Qwen3ASR_LM):
-        pass
+        @classmethod
+        def instantiate_quantsim(cls, *args, **kwargs) -> SimCollection:
+            sims = super().instantiate_quantsim(*args, **kwargs)
+            # Calibration only runs prompts (no transcript), so a quantized
+            # position Cast would clamp every decoded position to the last
+            # prompt position and freeze RoPE for the whole transcript.
+            disabled = _disable_position_cast_quantizers(sims.backbone)
+            if disabled:
+                print(f"Disabled RoPE position Cast output quantizers: {disabled}")
+            return sims
 
 except ImportError:
     warnings.warn(
