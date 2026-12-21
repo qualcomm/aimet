@@ -132,6 +132,27 @@ def _can_fold_param_quantizers(config) -> bool:
     )
 
 
+def _sims_to_fold(sim_collection, backbone_steps, component_steps: dict) -> dict:
+    """Sims whose param quantizers should be folded, keyed by component name.
+
+    RemoveQuantization leaves a sim with nothing to fold, and folding would still
+    calibrate its uninitialized param quantizers first, on a random dummy input
+    that value-dependent graphs (e.g. the audio tower, whose token count comes
+    from ``input_features_mask``) cannot run.
+    """
+
+    def removed_quant(steps) -> bool:
+        return any(s.recipe_name == "RemoveQuantization" for s in steps)
+
+    sims = {}
+    if not removed_quant(backbone_steps):
+        sims["backbone"] = sim_collection.backbone
+    for name in sim_collection.present_components():
+        if not removed_quant(component_steps.get(name, ())):
+            sims[name] = sim_collection.component(name)
+    return sims
+
+
 def _fold_param_quantizers(sims: dict):
     """Fold each sim's param quantizers into its weights, in place.
 
@@ -475,14 +496,9 @@ def run_experiment(
 
     # After export, so the exported model still carries the unfolded weights.
     if _can_fold_param_quantizers(config):
-        # RemoveQuantization leaves the backbone with nothing to fold, and folding
-        # would still calibrate its uninitialized param quantizers first.
-        sims = {} if backbone_removed_quant else {"backbone": sim_collection.backbone}
-        sims.update(
-            (name, sim_collection.component(name))
-            for name in sim_collection.present_components()
+        _fold_param_quantizers(
+            _sims_to_fold(sim_collection, backbone_steps, component_steps)
         )
-        _fold_param_quantizers(sims)
 
     results_folder = Path(results_dir)
     results_folder.mkdir(parents=True, exist_ok=True)

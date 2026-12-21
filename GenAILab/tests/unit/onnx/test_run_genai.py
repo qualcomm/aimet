@@ -14,6 +14,7 @@ from GenAILab.bench.onnx.run_genai import (
     _can_fold_param_quantizers,
     _fold_param_quantizers,
     _moe_eval_placement,
+    _sims_to_fold,
 )
 from GenAILab.bench.yaml_config_parser import ResolvedMetric
 from GenAILab.tests.unit.onnx.test_generator_utils import _tiny_sim
@@ -40,6 +41,50 @@ class TestCanFoldParamQuantizers:
     def test_no_metrics_skips_folding(self):
         """Nothing is evaluated, so folding would only cost time."""
         assert not _can_fold_param_quantizers(_config())
+
+
+def _steps(*recipe_names):
+    return [SimpleNamespace(recipe_name=name) for name in recipe_names]
+
+
+def _sim_collection(*components):
+    sims = {name: MagicMock(name=name) for name in components}
+    return SimpleNamespace(
+        backbone=MagicMock(name="backbone"),
+        present_components=lambda: list(sims),
+        component=sims.__getitem__,
+    )
+
+
+class TestSimsToFold:
+    def test_quantized_sims_are_folded(self):
+        sims = _sim_collection("audio")
+        assert _sims_to_fold(
+            sims, _steps("Calibration"), {"audio": _steps("Calibration")}
+        ) == {"backbone": sims.backbone, "audio": sims.component("audio")}
+
+    def test_remove_quantization_skips_every_sim(self):
+        """An all-float run folds nothing, so the audio tower is never run on the
+        random dummy input it cannot take (its token count comes from the mask)."""
+        sims = _sim_collection("audio")
+        assert not _sims_to_fold(
+            sims,
+            _steps("RemoveQuantization"),
+            {"audio": _steps("RemoveQuantization")},
+        )
+
+    def test_remove_quantization_on_component_only(self):
+        sims = _sim_collection("audio")
+        assert _sims_to_fold(
+            sims, _steps("Calibration"), {"audio": _steps("RemoveQuantization")}
+        ) == {"backbone": sims.backbone}
+
+    def test_component_without_steps_is_folded(self):
+        sims = _sim_collection("visual")
+        assert _sims_to_fold(sims, _steps("Calibration"), {}) == {
+            "backbone": sims.backbone,
+            "visual": sims.component("visual"),
+        }
 
 
 class TestFoldParamQuantizers:
