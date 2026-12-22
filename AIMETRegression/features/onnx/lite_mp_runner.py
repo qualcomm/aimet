@@ -320,7 +320,12 @@ def run_lite_mp(
     # ============ Step 8: Export and Bundle ============
     print(f"[Lite-MP] Exporting mixed-precision model...")
 
-    qdq_path = export_onnx_qdq(sim, export_dir, model_name)
+    qdq_path = export_onnx_qdq(
+        sim,
+        export_dir,
+        model_name,
+        export_int32_bias=bool(config.get("export_int32_bias", False)),
+    )
 
     # ============ Step 9: Prepare Results ============
     # Map precision symbol to string name

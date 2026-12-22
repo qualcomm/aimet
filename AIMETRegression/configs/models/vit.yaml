@@ -33,3 +33,13 @@ tests:
     # Observed 1.562% (onnx) / 1.953% (torch) drop after the eval/calibration dataset change (#7948, qai-hub-models 0.64).
     max_accuracy_drop_torch: 2.153
     max_accuracy_drop_onnx: 1.762
+
+  # AI Hub Workbench W8A16 (Workbench config, min_max, int32-bias export)
+  - name: workbench_w8a16
+    feature: quantsim
+    quant_scheme: min_max
+    param_type: int8
+    activation_type: int16
+    config_file: workbench
+    export_int32_bias: true
+    skip_torch: true

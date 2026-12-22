@@ -174,10 +174,17 @@ def run_quantsim(
     print(f"[QuantSim] Exporting QDQ ONNX and encodings...")
 
     # Export QDQ ONNX (encodings embedded) for QNN
-    qdq_path = export_onnx_qdq(sim, export_dir, model_name)
+    qdq_path = export_onnx_qdq(
+        sim,
+        export_dir,
+        model_name,
+        export_int32_bias=bool(config.get("export_int32_bias", False)),
+    )
 
     # ============ Prepare Results ============
-    technique_str = format_quantsim_technique(param_type, activation_type, quant_scheme)
+    technique_str = format_quantsim_technique(
+        param_type, activation_type, quant_scheme, aimet_cfg_file
+    )
     stats = {
         "techniques": technique_str,
         "runtime": runtime_str,

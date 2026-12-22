@@ -1,0 +1,109 @@
+{
+    "defaults": {
+      "ops": {
+        "is_output_quantized": "True"
+      },
+      "params": {
+        "is_quantized": "True",
+        "is_symmetric": "True"
+      },
+      "strict_symmetric": "False",
+      "unsigned_symmetric": "False",
+      "per_channel_quantization": "False"
+    },
+
+    "params": {
+      "bias": {
+        "is_quantized": "False"
+      }
+    },
+
+    "op_type": {
+      "Squeeze": {
+        "is_output_quantized": "True"
+      },
+      "Pad": {
+        "is_output_quantized": "True"
+      },
+      "Slice": {
+        "is_output_quantized": "False"
+      },
+      "Mean": {
+        "is_output_quantized": "False"
+      },
+      "Gemm": {
+        "per_channel_quantization": "True"
+      },
+      "Relu": {
+        "encoding_constraints": {
+          "min": 0.0
+        }
+      },
+      "Sigmoid": {
+        "encoding_constraints": {
+          "min": 0.0,
+          "max": 0.99609375
+        }
+      },
+      "Softmax": {
+        "encoding_constraints": {
+          "min": 0.0,
+          "max": 0.99609375
+        }
+      },
+      "Conv":
+      {
+        "per_channel_quantization": "True"
+      },
+      "ConvTranspose":
+      {
+        "per_channel_quantization": "True"
+      },
+      "MatMul":
+      {
+        "per_channel_quantization": "True"
+      },
+      "BatchNormalization":
+      {
+        "per_channel_quantization": "True"
+      },
+      "LayerNormalization":
+      {
+        "per_channel_quantization": "False",
+        "params": {
+          "weight": {
+            "is_symmetric": "False"
+          }
+        }
+      }
+    },
+
+    "supergroup_pass_list":
+    [
+      "MatmulAdd"
+    ],
+
+    "supergroups": [
+      {
+        "op_list": ["Conv", "Relu"]
+      },
+      {
+        "op_list": ["Conv", "Clip"]
+      },
+      {
+        "op_list": ["Conv", "BatchNormalization", "Relu"]
+      },
+      {
+        "op_list": ["Add", "Relu"]
+      },
+      {
+        "op_list": ["Gemm", "Relu"]
+      }
+    ],
+
+    "model_input": {
+      "is_input_quantized": "True"
+    },
+
+    "model_output": {}
+  }

@@ -22,3 +22,15 @@ tests:
     # Aligned with the torch threshold; observed drop is 1.693% while eval runs on coco_voc_seg instead of pascal_voc.
     max_accuracy_drop_onnx: 2.1
     skip_torch: true
+
+  # AI Hub Workbench W8A16 (Workbench config, min_max, int32-bias export)
+  - name: workbench_w8a16
+    feature: quantsim
+    quant_scheme: min_max
+    param_type: int8
+    activation_type: int16
+    config_file: workbench
+    export_int32_bias: true
+    # Observed drop is 1.437% (run 50906277687), with eval on coco_voc_seg instead of pascal_voc.
+    max_accuracy_drop_onnx: 2.0
+    skip_torch: true

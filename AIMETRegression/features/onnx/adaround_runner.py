@@ -305,7 +305,12 @@ def run_adaround(
     print(f"[AdaRound] Exporting optimized model...")
 
     # Export QDQ ONNX (encodings embedded) for QNN
-    qdq_path = export_onnx_qdq(sim, export_dir, model_name)
+    qdq_path = export_onnx_qdq(
+        sim,
+        export_dir,
+        model_name,
+        export_int32_bias=bool(config.get("export_int32_bias", False)),
+    )
 
     # ============ Step 9: Prepare Results ============
     quantsim_desc = format_quantsim_technique(param_type, activation_type, quant_scheme)

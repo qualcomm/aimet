@@ -33,7 +33,11 @@ def disable_onnx_io_binding() -> None:
 
 
 def eval_onnx_model(
-    session_or_path, model, dataset_cls: type[BaseDataset], num_samples: int = 200
+    session_or_path,
+    model,
+    dataset_cls: type[BaseDataset],
+    num_samples: int = 200,
+    cpu_only: bool = False,
 ) -> float:
     """
     Evaluate ONNX model accuracy on a dataset.
@@ -48,6 +52,7 @@ def eval_onnx_model(
         model: QAI Hub model instance (provides pre/post-processing)
         dataset_cls: Dataset class to evaluate on (e.g., ImagenetDataset)
         num_samples: Number of samples to evaluate (default: 200)
+        cpu_only: Create the session on CPUExecutionProvider even if CUDA is available
 
     Returns:
         Top-1 accuracy as float in range [0, 1]
@@ -67,7 +72,7 @@ def eval_onnx_model(
 
     # Determine execution providers - prefer CUDA if available
     providers = ["CPUExecutionProvider"]
-    if "CUDAExecutionProvider" in ort.get_available_providers():
+    if not cpu_only and "CUDAExecutionProvider" in ort.get_available_providers():
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
     # Create session if path was provided

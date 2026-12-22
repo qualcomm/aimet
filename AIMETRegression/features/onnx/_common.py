@@ -51,6 +51,12 @@ __all__ = [
     "clean_dir",
 ]
 
+# Copy of the AIMET config AI Hub Workbench quantizes with
+# (tetracode src/www/python/tetrai/celery/utils/aimet/default_config.json).
+_WORKBENCH_CONFIG = (
+    Path(__file__).resolve().parents[2] / "configs/aimet/workbench_default_config.json"
+)
+
 
 # ==================== ORT Provider Management ====================
 
@@ -134,12 +140,16 @@ def make_session(
 
 
 def format_quantsim_technique(
-    param_type: str, activation_type: str, scheme: str
+    param_type: str,
+    activation_type: str,
+    scheme: str,
+    config_file: Optional[str] = None,
 ) -> str:
     """Describe a QuantSim configuration for the results report."""
-    return (
-        f"quantsim(param={param_type}, activation={activation_type}, scheme={scheme})"
-    )
+    # The baseline keys results on this string, so tag Workbench tests to keep them
+    # apart from same-precision tests on an htp config.
+    config = ", config=workbench" if config_file == "workbench" else ""
+    return f"quantsim(param={param_type}, activation={activation_type}, scheme={scheme}{config})"
 
 
 def build_quantsim(
@@ -173,7 +183,8 @@ def build_quantsim(
         param_type: Parameter/weight precision (e.g., "int8", "float8e4m3fn")
         activation_type: Activation precision (e.g., "int16", "float8e5m2")
         config_file: Optional path to AIMET JSON configuration file
-                    (for advanced per-layer settings)
+                    (for advanced per-layer settings), a built-in name such as
+                    "htp_v79", or "workbench" for the AI Hub Workbench config
         providers: Ordered ONNX Runtime execution providers for simulation
 
     Returns:
@@ -193,6 +204,9 @@ def build_quantsim(
 
     model_proto = onnx.load(str(fp32_or_fpN_onnx_path))
 
+    if config_file == "workbench":
+        config_file = _WORKBENCH_CONFIG
+
     # Build QuantSim with in-memory model
     # IMPORTANT: Pass ModelProto object, not file path
     return QuantizationSimModel(
@@ -209,7 +223,10 @@ def build_quantsim(
 
 
 def export_onnx_qdq(
-    sim: QuantizationSimModel, export_dir: Union[str, Path], model_name: str
+    sim: QuantizationSimModel,
+    export_dir: Union[str, Path],
+    model_name: str,
+    export_int32_bias: bool = False,
 ) -> Path:
     """
     Export AIMET ONNX QuantSim as QDQ ONNX.
@@ -221,6 +238,7 @@ def export_onnx_qdq(
         sim: QuantizationSimModel after compute_encodings() has been called
         export_dir: Parent directory for exports
         model_name: Model name used for file naming
+        export_int32_bias: Export biases as int32 QDQ, as AI Hub Workbench does
 
     Returns:
         Path to the exported QDQ ONNX model
@@ -228,7 +246,9 @@ def export_onnx_qdq(
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    qdq_model = sim.to_onnx_qdq(prequantize_constants=False)
+    qdq_model = sim.to_onnx_qdq(
+        prequantize_constants=False, export_int32_bias=export_int32_bias
+    )
     qdq_path = export_dir / f"{model_name}_qdq.onnx"
     onnx.save(qdq_model, str(qdq_path))
 

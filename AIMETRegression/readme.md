@@ -163,7 +163,8 @@ The `framework` field at suite level is a shorthand that overrides `_defaults.ya
 | `quant_scheme` | min_max | Quantization scheme |
 | `param_type` | int8 | Weight precision: int4, int8, int16 |
 | `activation_type` | int8 | Activation precision: int8, int16 |
-| `config_file` | htp_v79 | HTP config: htp_v79, htp_v81 |
+| `config_file` | htp_v79 | HTP config: htp_v79, htp_v81, or `workbench` for the AI Hub Workbench config (`configs/aimet/workbench_default_config.json`, a copy of tetracode `src/www/python/tetrai/celery/utils/aimet/default_config.json`; re-sync it when that file changes). ONNX only |
+| `export_int32_bias` | false | Export biases as int32 QDQ and evaluate the QDQ model on CPU, as Workbench does (ONNX) |
 | `calib_samples` | 256 | Calibration samples |
 | `eval_samples` | 200 | Evaluation samples |
 | `qnn_eval_samples` | 50 | On-device evaluation samples (0 to disable) |

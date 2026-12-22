@@ -576,8 +576,14 @@ def run_single_config(
     else:
         print(f"[Step 4] ❌ ERROR: ONNX file not found at {aimet_onnx_path}")
 
+    # Workbench and the scorecard evaluate int32-bias QDQ on CPU: ORT's CUDA
+    # DequantizeLinear rejects the rank-1 inputs of quantized biases.
     qdq_acc = eval_onnx_model(
-        str(aimet_onnx_path), model, dataset_cls, num_samples=eval_samples
+        str(aimet_onnx_path),
+        model,
+        dataset_cls,
+        num_samples=eval_samples,
+        cpu_only=bool(config.get("export_int32_bias", False)),
     )
     print(f"[Step 4] QDQ Accuracy: {qdq_acc:.4f}")
 

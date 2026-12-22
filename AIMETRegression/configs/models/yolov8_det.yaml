@@ -18,3 +18,13 @@ tests:
     config_file: htp_v81
     max_accuracy_drop_torch: 2.1
     skip_onnx: true
+
+  # AI Hub Workbench W8A16 (Workbench config, min_max, int32-bias export)
+  - name: workbench_w8a16
+    feature: quantsim
+    quant_scheme: min_max
+    param_type: int8
+    activation_type: int16
+    config_file: workbench
+    export_int32_bias: true
+    skip_torch: true

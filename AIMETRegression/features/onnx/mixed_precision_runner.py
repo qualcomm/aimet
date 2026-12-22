@@ -346,7 +346,12 @@ def run_mixed_precision(
     print(f"[AMP] Runtime: {runtime_str}, Memory: {memory_str}")
 
     print(f"[AMP] Step 7: Exporting mixed-precision model...")
-    qdq_path = export_onnx_qdq(sim, export_dir, model_name)
+    qdq_path = export_onnx_qdq(
+        sim,
+        export_dir,
+        model_name,
+        export_int32_bias=bool(config.get("export_int32_bias", False)),
+    )
 
     fp32_acc = config.get("_fp32_acc", None)
     if fp32_acc is not None:
