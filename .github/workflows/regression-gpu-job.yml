@@ -207,6 +207,12 @@ jobs:
           unzip -q "${IMAGENET_DIR}/imagenet.zip" -d "$IMAGENET_DIR"
           rm "${IMAGENET_DIR}/imagenet.zip"
 
+          # qai-hub-models extracts these archives itself on first use.
+          COCO_DIR="${DATASET_ROOT}/coco/v3"
+          mkdir -p "$COCO_DIR"
+          aws s3 cp "s3://${BUCKET}/coco/val2017.zip" "${COCO_DIR}/val2017.zip"
+          aws s3 cp "s3://${BUCKET}/coco/annotations_trainval2017.zip" "${COCO_DIR}/annotations_trainval2017.zip"
+
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:

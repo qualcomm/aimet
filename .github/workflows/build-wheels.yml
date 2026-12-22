@@ -35,6 +35,13 @@ jobs:
 
       - name: "Build AIMET (${{ matrix.id }})"
         uses: ./.github/actions/build
+        env:
+          # Authenticate github.com clones (CMake FetchContent of googletest): GitHub intermittently
+          # rejects anonymous clones from the runners' shared egress ("could not read Username").
+          # Passed via env so the token is never written to a gitconfig file.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
         with:
           id: ${{ matrix.id }}
           platform: ${{ matrix.platform }}

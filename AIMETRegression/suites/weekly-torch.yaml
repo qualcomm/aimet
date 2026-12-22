@@ -33,18 +33,22 @@ models:
   - models/nasnet.yaml
   - models/efficientnet_b4.yaml
   - models/efficientnet_v2_s.yaml
+  - models/gpunet.yaml
   # Classification - transformers
   - models/vit.yaml
   - models/swin_tiny.yaml
   - models/beit.yaml
   - models/sequencer2d.yaml
   - models/mobile_vit.yaml
+  - models/levit.yaml
   # Detection
   - models/yolov5.yaml
   - models/yolov8_det.yaml
   - models/yolov8_seg.yaml
   - models/yolov11_det.yaml
   - models/yolov3.yaml
+  - models/yolov7.yaml
+  - models/yolox.yaml
 
   # Segmentation
   - models/deeplabv3_plus_mobilenet.yaml

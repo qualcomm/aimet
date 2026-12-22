@@ -300,6 +300,31 @@ def _register_ignored_modules() -> None:
     except (ImportError, ModuleNotFoundError):
         pass
 
+    # YOLOX: SiLU is an export-friendly x * sigmoid(x) whose output must be quantized.
+    # IOUloss is a training loss held by the head; it never runs at inference.
+    try:
+        from yolox.models.losses import IOUloss
+        from yolox.models.network_blocks import SiLU as YoloxSiLU
+
+        QuantizationMixin.ignore(IOUloss)
+        if YoloxSiLU not in QuantizationMixin.cls_to_qcls:
+
+            @QuantizationMixin.implements(YoloxSiLU)
+            class QuantizedYoloxSiLU(QuantizationMixin, YoloxSiLU):
+                def forward(self, x):  # pylint: disable=arguments-differ
+                    if self.input_quantizers[0]:
+                        x = self.input_quantizers[0](x)
+                    out = super().forward(x)
+                    if self.output_quantizers[0]:
+                        out = self.output_quantizers[0](out)
+                    return out
+
+            print(
+                f"[QuantSim Torch] Registered quantized YOLOX SiLU, ignoring YOLOX IOUloss"
+            )
+    except ImportError:
+        pass
+
 
 # ==================== AIMET QuantSim Construction ====================
 

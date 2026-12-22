@@ -47,6 +47,7 @@ models:
   - models/nasnet.yaml
   - models/efficientnet_b4.yaml
   - models/efficientnet_v2_s.yaml
+  - models/gpunet.yaml
   # Classification - transformers
   - models/vit.yaml
   - models/swin_tiny.yaml
@@ -61,6 +62,8 @@ models:
   - models/yolov11_det.yaml
   - models/yolov3.yaml
   - models/yolov10_det.yaml
+  - models/yolov7.yaml
+  - models/yolox.yaml
 
   # Segmentation
   - models/deeplabv3_plus_mobilenet.yaml

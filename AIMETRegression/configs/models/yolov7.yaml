@@ -3,9 +3,9 @@ qnn_options: "--target_runtime qnn_dlc --qairt_version 2.43 --output_names boxes
 apply_bn_fold: False
 
 tests:
-  - name: quantsim_int8_v79
+  - name: quantsim_int8_int16
     feature: quantsim
     quant_scheme: min_max
     param_type: int8
-    activation_type: int8
+    activation_type: int16
     config_file: htp_v79
