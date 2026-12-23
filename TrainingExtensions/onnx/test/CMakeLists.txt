@@ -3,8 +3,12 @@
 
 add_executable(OnnxCppOpsTest
         TestFp8QcQuantizeRuntime.cpp
+        TestQcQuantizeInfoRegistry.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/AimetOpUtils.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/QcQuantizeInfoRegistry.cpp
         )
+
+target_compile_definitions(OnnxCppOpsTest PRIVATE AIMET_ONNX_OPS_EXPORTS)
 
 target_include_directories(OnnxCppOpsTest PRIVATE
         ${ONNXRUNTIME_INCLUDE_DIR}
