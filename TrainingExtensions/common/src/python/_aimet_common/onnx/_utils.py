@@ -751,8 +751,9 @@ def _dequantize_const_ir(
     if output_dtype == "bfloat16":
         raise RuntimeError("Unsupported data type: {}")
 
-    const_q = to_array_ir(const_q)
-    # Always dequantize in float32
+    # NVFP4 needs fractional FP8 scales. Widen integer scales to avoid wraparound.
+    dtype = np.float32 if const_q.const_value.dtype.is_floating_point() else np.int64
+    const_q = to_array_ir(const_q).astype(dtype)
     y_scale = y_scale.astype(np.float32)
 
     if per_block_int_scale is not None:
@@ -770,11 +771,7 @@ def _dequantize_const_ir(
         else np.zeros(y_scale.shape, dtype=np.int32)
     )
 
-    const_q = const_q.astype(np.int64)
-    y_scale = y_scale.astype(np.float32)
-    y_zero_point = y_zero_point.astype(np.int64)
-
-    const_dq = (const_q - y_zero_point) * y_scale
+    const_dq = (const_q - y_zero_point.astype(dtype)) * y_scale
     tensor = onnx_ir.tensor(const_dq.astype(output_dtype), name=name)
     return onnx_ir.Value(name=name, const_value=tensor)
 
