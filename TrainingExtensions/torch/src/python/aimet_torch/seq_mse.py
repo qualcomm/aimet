@@ -447,11 +447,8 @@ class SequentialMse(SequentialMseBase):
             xqwq = xqwq.permute(1, 2, 0)  # (N, C_out, NUM_BLK)
 
             loss_fn = params.get_loss_fn()
-            return (
-                loss_fn(xqwq, xw, reduction="none")
-                .sum(0)
-                .view(out_channels, num_blocks)
-            )
+            loss = loss_fn(xqwq, xw, reduction="none")
+            return loss.sum(0, dtype=torch.promote_types(loss.dtype, torch.float32))
 
         # CPU fallback using batched matmul (vectorized helper)
         if x.device.type == "cpu":

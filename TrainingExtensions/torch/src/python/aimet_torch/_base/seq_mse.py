@@ -715,7 +715,8 @@ class SequentialMseBase(ABC):
         channel_dim = xqwq.shape[-1]
         xqwq = xqwq.reshape(-1, channel_dim)
         xw = xw.reshape(-1, channel_dim)
-        loss = loss_fn(xqwq, xw, reduction="none").sum(0)
+        loss = loss_fn(xqwq, xw, reduction="none")
+        loss = loss.sum(0, dtype=torch.promote_types(loss.dtype, torch.float32))
         assert loss.size() == torch.Size([channel_dim])
         return loss
 
