@@ -4,6 +4,8 @@
 
 # pylint: disable=all
 
+import functools
+
 from .manual_mixed_precision import MixedPrecisionConfigurator
 from .utils import Precision, SupportedDType
 
@@ -14,8 +16,7 @@ from aimet_torch.quantsim import QuantizationSimModel
 from aimet_torch.amp.utils import _mock_v1_quantizers
 
 
+@functools.wraps(_choose_mixed_precision, assigned=("__doc__",))
 def choose_mixed_precision(sim: QuantizationSimModel, *args, **kwargs):
-    __doc__ = _choose_mixed_precision.__doc__  # pylint: disable=redefined-builtin, unused-variable
-
     with _mock_v1_quantizers(sim):
         return _choose_mixed_precision(sim, *args, **kwargs)
