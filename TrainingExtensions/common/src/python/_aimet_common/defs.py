@@ -524,7 +524,7 @@ class qtype(abc.ABC):
             # Default to float8e4m3fn, the OCP E4M3 format (finite, no infinities)
             return QTYPE_ALIASES["float8e4m3fn"]
         raise ValueError(
-            "float data type is only supported with bitwidth of 8, 16, or 32, got {bitwidth}"
+            f"float data type is only supported with bitwidth of 8, 16, or 32, got {bitwidth}"
         )
 
     @staticmethod
