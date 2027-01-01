@@ -5,9 +5,9 @@
 import pytest
 
 try:
-    from aimet_onnx.common.defs import qtype, QTYPE_ALIASES
+    from aimet_onnx.common.defs import qtype, QTYPE_ALIASES, QuantizationDataType
 except ImportError:
-    from aimet_torch.common.defs import qtype, QTYPE_ALIASES
+    from aimet_torch.common.defs import qtype, QTYPE_ALIASES, QuantizationDataType
 
 
 def test_qtypes():
@@ -52,3 +52,8 @@ def test_as_qtype():
 
     with pytest.raises(ValueError):
         qtype.as_qtype("invalid alias")
+
+
+def test_from_legacy_repr_reports_unsupported_bitwidth():
+    with pytest.raises(ValueError, match="got 12$"):
+        qtype.from_legacy_repr(QuantizationDataType.float, 12)
