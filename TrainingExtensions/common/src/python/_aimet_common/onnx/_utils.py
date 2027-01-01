@@ -178,7 +178,7 @@ def _add_onnx_qdq_nodes_ir(
     """
     if onnx_opset < 10:
         raise RuntimeError(
-            "ONNX opset {} cannot represent QuantizeLinear and DequantizeLinear nodes."
+            f"ONNX opset {onnx_opset} cannot represent QuantizeLinear and DequantizeLinear nodes. "
             "So not able to export model as ONNX QDQ graph"
         )
 
@@ -709,7 +709,7 @@ def _dequantize_const(
     base_dir: str = "",
 ) -> TensorProto:
     if output_dtype == "bfloat16":
-        raise RuntimeError("Unsupported data type: {}")
+        raise RuntimeError(f"Unsupported data type: {output_dtype}")
 
     const_q = to_array(const_q, base_dir=base_dir)
     # Always dequantize in float32
@@ -749,7 +749,7 @@ def _dequantize_const_ir(
     per_block_int_scale: Optional[np.ndarray],
 ) -> onnx_ir.Value:
     if output_dtype == "bfloat16":
-        raise RuntimeError("Unsupported data type: {}")
+        raise RuntimeError(f"Unsupported data type: {output_dtype}")
 
     const_q = to_array_ir(const_q)
     # Always dequantize in float32
