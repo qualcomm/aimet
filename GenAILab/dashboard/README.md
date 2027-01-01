@@ -33,7 +33,6 @@ public **Application Load Balancer**.
 | [`lambda/ingest/`](./lambda/ingest/) | Ingest Lambda source + build script |
 | [`lambda/cleanup/`](./lambda/cleanup/) | Cleanup Lambda (expires old exports) source + build script |
 | [`diagrams/`](./diagrams/) | SVG source for the diagram embedded above |
-| [`ops/`](./ops/) | Operations runbook (Metabase upgrade, backup, recovery) |
 
 ## Data pipeline summary
 
@@ -58,8 +57,8 @@ public **Application Load Balancer**.
 - **Build / deploy the cleanup Lambda:** same flow with
   `lambda/cleanup/build.sh` — see
   [`lambda/cleanup/README.md`](./lambda/cleanup/README.md).
-- **Operate Metabase (upgrade, backup, recover):** see
-  [`ops/operations-runbook.md`](./ops/operations-runbook.md).
+- **Operate Metabase (upgrade, backup, recover):** see the
+  [Operations Runbook](#operations-runbook) section below.
 - **Refresh the infrastructure inventory:** see the internal infrastructure
   documentation for the read-only AWS discovery scripts.
 
