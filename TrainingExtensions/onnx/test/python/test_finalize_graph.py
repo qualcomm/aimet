@@ -13,7 +13,11 @@ import onnx.numpy_helper
 import onnx_ir
 import pytest
 
-from aimet_onnx.common.onnx._utils import _add_onnx_qdq_nodes, _finalize_graph_changes
+from aimet_onnx.common.onnx._utils import (
+    _add_onnx_qdq_nodes,
+    _dequantize_const,
+    _finalize_graph_changes,
+)
 
 # --- Measurement primitives -------------------------------------------------
 #
@@ -676,3 +680,34 @@ def test_add_onnx_qdq_nodes_ir_version(ir_version, expected_ir_version):
 
     assert model.ir_version == expected_ir_version
     onnx.checker.check_model(model)
+
+
+def test_unsupported_export_errors_name_the_value():
+    """
+    Given: An opset or a data type that cannot be exported
+    When: The QDQ export helpers reject it
+    Then: The error message contains the rejected value
+    """
+    with pytest.raises(RuntimeError, match="ONNX opset 9 cannot represent"):
+        _add_onnx_qdq_nodes(
+            _make_small_model(),
+            ["w"],
+            ["w_qdq"],
+            ["w"],
+            [{"output_dtype": "int8", "y_scale": 0.01, "y_zero_point": 0}],
+            [np.float32],
+            onnx_opset=9,
+            prequantize_constants=False,
+        )
+
+    with pytest.raises(RuntimeError, match="Unsupported data type: bfloat16"):
+        _dequantize_const(
+            onnx.numpy_helper.from_array(np.zeros(1, dtype=np.int8)),
+            "w",
+            np.ones(1),
+            None,
+            axis=None,
+            block_size=None,
+            output_dtype="bfloat16",
+            per_block_int_scale=None,
+        )
